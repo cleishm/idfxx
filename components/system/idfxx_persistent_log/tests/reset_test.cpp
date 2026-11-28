@@ -50,7 +50,17 @@ struct fake_dump {
     std::string panic_reason;
     // How often the image's CRC was asked for.
     int crc_reads = 0;
+    // What RTC memory said about a fault being recorded when the image's CRC was last asked for:
+    // 1 or 0, or -1 when the record in RTC memory wasn't valid.
+    int recording_at_crc = -1;
 };
+
+// What RTC memory says about a fault being recorded: 1 or 0, or -1 when the record in RTC memory
+// isn't valid.
+int recording_now() {
+    const auto& f = internal::rtc().faults;
+    return internal::valid(f) ? static_cast<int>(f.recording) : -1;
+}
 
 fake_dump s_fake;
 
@@ -64,6 +74,7 @@ esp_err_t fake_check() {
 
 idfxx::result<uint32_t> fake_crc() {
     ++s_fake.crc_reads;
+    s_fake.recording_at_crc = recording_now();
     if (s_fake.crc_fails) {
         return idfxx::error(idfxx::errc::fail);
     }
@@ -130,8 +141,12 @@ void xtensa_dump(uint32_t crc) {
     s.elf_sha256 = app_sha();
 }
 
+// What RTC memory said about a fault being recorded at the last erase of a shared_store, as
+// recording_now() gives it.
+int s_recording_at_erase = -1;
+
 // A store that passes each call on to a RAM store that the test keeps, so that the RAM store
-// outlives a stop.
+// outlives a stop. At each erase, it notes what RTC memory says about a fault being recorded.
 class shared_store final : public pl::sector_store {
 public:
     explicit shared_store(std::shared_ptr<pl::ram_sector_store> ram)
@@ -149,6 +164,7 @@ private:
         return _ram->try_write(offset, src);
     }
     idfxx::result<void> do_erase_sector(size_t index) override {
+        s_recording_at_erase = recording_now();
         return _ram->try_erase_sector(index);
     }
 
@@ -811,4 +827,287 @@ TEST_CASE("persistent_log start uses a new dump after a power cycle", "[persiste
     TEST_ASSERT_EQUAL_size_t(3, got.back().frames().size());
     TEST_ASSERT_EQUAL_UINT32(1, internal::rtc().faults.has_core_dump_crc);
     TEST_ASSERT_EQUAL_UINT32(174, internal::rtc().faults.core_dump_crc);
+}
+
+// =============================================================================
+// A reset while a fault is recorded
+// =============================================================================
+
+namespace {
+
+// Leaves RTC memory as a reset in the middle of a fault record leaves it.
+void reset_while_recording() {
+    (void)pl::try_stop();
+    internal::rtc().faults.recording = 1;
+    internal::seal(internal::rtc().faults);
+}
+
+constexpr std::string_view interrupted_line =
+    " W persistent_log: fault not recorded kind=panic the previous boot reset while recording a "
+    "fault\n";
+
+} // namespace
+
+TEST_CASE("persistent_log start notes a reset fault's record in RTC memory", "[persistent_log]") {
+    start_clean();
+    xtensa_dump(180);
+    start_after(reset_reason::panic);
+    // The note is set while the dump is read, and cleared once the fault is recorded.
+    TEST_ASSERT_EQUAL_INT(1, s_fake.recording_at_crc);
+    TEST_ASSERT_EQUAL_INT(0, recording_now());
+    TEST_ASSERT_TRUE(only_fault("panic").task() == "pl_task");
+    // A repeat clears it too.
+    s_fake.crc = 181;
+    start_after(reset_reason::panic);
+    TEST_ASSERT_EQUAL_INT(1, s_fake.recording_at_crc);
+    TEST_ASSERT_EQUAL_INT(0, recording_now());
+    // A record that fails clears it too.
+    start_after(reset_reason::software);
+    auto ram = std::make_shared<pl::ram_sector_store>(8, 1024);
+    auto c = reset_config();
+    c.storage = std::make_unique<shared_store>(ram);
+    c.faults = pl::fault_config{.slot_size = 1024, .slot_count = 2};
+    ram->cut_after(0);
+    s_fake.crc = 182;
+    start_after(reset_reason::panic, std::move(c));
+    ram->restore_power();
+    TEST_ASSERT_EQUAL_size_t(0, faults().size());
+    TEST_ASSERT_EQUAL_INT(1, s_fake.recording_at_crc);
+    TEST_ASSERT_EQUAL_INT(0, recording_now());
+}
+
+TEST_CASE(
+    "persistent_log start doesn't record a fault reset that occurred while a fault was recorded",
+    "[persistent_log]"
+) {
+    start_clean();
+    xtensa_dump(183);
+    reset_while_recording();
+    start_after(reset_reason::panic);
+    // Nothing is recorded, and the dump isn't read. The note is cleared, and an entry says that the
+    // reset is not recorded.
+    TEST_ASSERT_EQUAL_size_t(0, faults().size());
+    TEST_ASSERT_EQUAL_INT(0, s_fake.crc_reads);
+    TEST_ASSERT_EQUAL_INT(0, recording_now());
+    std::string all = read_all();
+    TEST_ASSERT_EQUAL_size_t(1, occurrences(all, interrupted_line));
+    TEST_ASSERT_EQUAL_size_t(0, occurrences(all, "fault kind=panic"));
+    TEST_ASSERT_EQUAL_size_t(0, occurrences(all, "reset reason="));
+    // The reset's kind is suppressed, so another panic is a repeat.
+    start_after(reset_reason::brownout);
+    s_fake.crc = 184;
+    start_after(reset_reason::panic);
+    TEST_ASSERT_EQUAL_size_t(1, faults().size());
+    TEST_ASSERT_TRUE(faults().back().kind() == "brownout");
+    all = read_all();
+    TEST_ASSERT_EQUAL_size_t(1, occurrences(all, " W persistent_log: fault repeat kind=panic "));
+    TEST_ASSERT_EQUAL_size_t(1, occurrences(all, interrupted_line));
+    // After a reset that isn't a fault, the next panic is recorded as usual.
+    start_after(reset_reason::software);
+    s_fake.crc = 185;
+    start_after(reset_reason::panic);
+    auto got = faults();
+    TEST_ASSERT_EQUAL_size_t(2, got.size());
+    TEST_ASSERT_TRUE(got.back().kind() == "panic");
+    TEST_ASSERT_TRUE(got.back().task() == "pl_task");
+    TEST_ASSERT_EQUAL_UINT32(185, internal::rtc().faults.core_dump_crc);
+}
+
+TEST_CASE(
+    "persistent_log start takes another reset as usual after one during a fault record",
+    "[persistent_log]"
+) {
+    start_clean();
+    start_after(reset_reason::panic);
+    TEST_ASSERT_EQUAL_size_t(1, faults().size());
+    // The note is cleared. The reset is logged by name and lifts the suppression of the fault
+    // resets' kinds.
+    reset_while_recording();
+    start_after(reset_reason::software);
+    TEST_ASSERT_EQUAL_INT(0, recording_now());
+    std::string all = read_all();
+    TEST_ASSERT_EQUAL_size_t(1, occurrences(all, " I persistent_log: reset reason=software\n"));
+    TEST_ASSERT_EQUAL_size_t(0, occurrences(all, "fault not recorded"));
+    start_after(reset_reason::panic);
+    TEST_ASSERT_EQUAL_size_t(2, faults().size());
+    // A wake from deep sleep clears the note and adds nothing.
+    TEST_ASSERT_TRUE(pl::try_clear().has_value());
+    reset_while_recording();
+    start_after(reset_reason::deep_sleep);
+    TEST_ASSERT_EQUAL_INT(0, recording_now());
+    TEST_ASSERT_TRUE(read_all().empty());
+    // Without fault slots, a fault reset clears the note and is only logged by name.
+    start_clean();
+    reset_while_recording();
+    auto c = reset_config();
+    c.faults = std::nullopt;
+    start_after(reset_reason::brownout, std::move(c));
+    TEST_ASSERT_EQUAL_INT(0, recording_now());
+    all = read_all();
+    TEST_ASSERT_EQUAL_size_t(1, occurrences(all, " I persistent_log: reset reason=brownout\n"));
+    TEST_ASSERT_EQUAL_size_t(0, occurrences(all, "fault not recorded"));
+}
+
+TEST_CASE("persistent_log record_fault notes its record in RTC memory", "[persistent_log]") {
+    start_clean();
+    auto ram = std::make_shared<pl::ram_sector_store>(8, 1024);
+    auto c = reset_config();
+    c.storage = std::make_unique<shared_store>(ram);
+    c.faults = pl::fault_config{.slot_size = 1024, .slot_count = 2};
+    start_after(reset_reason::deep_sleep, std::move(c));
+    // The note is set while the slot is erased, and cleared once the fault is recorded.
+    s_recording_at_erase = -1;
+    TEST_ASSERT_TRUE(pl::try_record_fault("pl_k", pl::suppress_repeats).value_or(false));
+    TEST_ASSERT_EQUAL_INT(1, s_recording_at_erase);
+    TEST_ASSERT_EQUAL_INT(0, recording_now());
+    // A repeat, a kind that is not valid, and a record that fails clear it too.
+    TEST_ASSERT_FALSE(pl::try_record_fault("pl_k").value_or(true));
+    TEST_ASSERT_EQUAL_INT(0, recording_now());
+    TEST_ASSERT_TRUE(pl::try_record_fault("bad kind").error() == idfxx::errc::invalid_arg);
+    TEST_ASSERT_EQUAL_INT(0, recording_now());
+    ram->cut_after(0);
+    TEST_ASSERT_FALSE(pl::try_record_fault("pl_j").has_value());
+    ram->restore_power();
+    TEST_ASSERT_EQUAL_INT(0, recording_now());
+    // A note that a reset left, and that start has not yet taken, stays set through a record.
+    internal::rtc().faults.recording = 1;
+    internal::seal(internal::rtc().faults);
+    s_recording_at_erase = -1;
+    TEST_ASSERT_TRUE(pl::try_record_fault("pl_j").value_or(false));
+    TEST_ASSERT_EQUAL_INT(1, s_recording_at_erase);
+    TEST_ASSERT_EQUAL_INT(1, recording_now());
+    internal::rtc().faults.recording = 0;
+    internal::seal(internal::rtc().faults);
+}
+
+namespace {
+
+// The fault record as it was before it held the note of a record and the reset kinds' bits.
+struct old_fault_record {
+    static constexpr uint32_t record_magic = internal::fault_record::record_magic;
+
+    uint32_t magic;
+    uint32_t has_core_dump_crc;
+    uint32_t core_dump_crc;
+    pl::fault_memory<CONFIG_IDFXX_PERSISTENT_LOG_SUPPRESSED_FAULTS> suppressed;
+    uint32_t crc;
+};
+static_assert(sizeof(old_fault_record) < sizeof(internal::fault_record));
+
+} // namespace
+
+TEST_CASE("persistent_log start rejects a fault record of an older layout", "[persistent_log]") {
+    (void)pl::try_stop();
+    old_fault_record old{};
+    old.has_core_dump_crc = 1;
+    old.core_dump_crc = 190;
+    old.suppressed.clear();
+    old.suppressed.remember(0x1234);
+    internal::seal(old);
+    TEST_ASSERT_TRUE(internal::sealed(old));
+    // The magic is the same, but the CRC covers more words, and is read further on.
+    auto& record = internal::rtc().faults;
+    std::memset(&record, 0, sizeof record);
+    std::memcpy(&record, &old, sizeof old);
+    TEST_ASSERT_FALSE(internal::sealed(record));
+    // The check finds the record not valid, and zeroes it.
+    internal::check_rtc(false);
+    TEST_ASSERT_TRUE(internal::valid(record));
+    TEST_ASSERT_EQUAL_UINT32(0, record.has_core_dump_crc);
+    TEST_ASSERT_EQUAL_UINT32(0, record.core_dump_crc);
+    TEST_ASSERT_EQUAL_UINT32(0, record.recording);
+    TEST_ASSERT_EQUAL_UINT32(0, record.reset_kinds);
+    TEST_ASSERT_FALSE(record.suppressed.holds(0x1234));
+}
+
+// =============================================================================
+// The reset kinds' own suppression
+// =============================================================================
+
+TEST_CASE(
+    "persistent_log reset kinds and other kinds don't take each other's room",
+    "[persistent_log]"
+) {
+    constexpr int most = CONFIG_IDFXX_PERSISTENT_LOG_SUPPRESSED_FAULTS;
+    char kind[16];
+    // Other kinds fill the room for suppressed kinds, and more. The panic stays suppressed.
+    start_clean();
+    start_after(reset_reason::panic);
+    for (int i = 0; i <= most; ++i) {
+        std::snprintf(kind, sizeof kind, "pl_k%d", i);
+        TEST_ASSERT_TRUE(pl::try_record_fault(kind, pl::suppress_repeats).value_or(false));
+    }
+    start_after(reset_reason::panic);
+    TEST_ASSERT_EQUAL_size_t(
+        1, occurrences(read_all(), " W persistent_log: fault repeat kind=panic\n")
+    );
+    // Every reset kind is suppressed after other kinds fill the room. The other kinds all stay
+    // suppressed.
+    start_clean();
+    start_after(reset_reason::deep_sleep);
+    for (int i = 0; i < most; ++i) {
+        std::snprintf(kind, sizeof kind, "pl_k%d", i);
+        TEST_ASSERT_TRUE(pl::try_record_fault(kind, pl::suppress_repeats).value_or(false));
+    }
+    for (auto reason : {
+             reset_reason::panic,
+             reset_reason::interrupt_watchdog,
+             reset_reason::task_watchdog,
+             reset_reason::watchdog,
+             reset_reason::brownout,
+             reset_reason::power_glitch,
+             reset_reason::cpu_lockup,
+         }) {
+        start_after(reason);
+    }
+    TEST_ASSERT_EQUAL_HEX32(0x7f, internal::rtc().faults.reset_kinds);
+    for (int i = 0; i < most; ++i) {
+        std::snprintf(kind, sizeof kind, "pl_k%d", i);
+        TEST_ASSERT_FALSE(pl::try_record_fault(kind).value_or(true));
+    }
+}
+
+TEST_CASE(
+    "persistent_log app faults of a reset kind use the reset kind's bit",
+    "[persistent_log]"
+) {
+    start_clean();
+    start_after(reset_reason::deep_sleep);
+    TEST_ASSERT_TRUE(pl::try_record_fault("panic", pl::suppress_repeats).value_or(false));
+    TEST_ASSERT_EQUAL_HEX32(1, internal::rtc().faults.reset_kinds);
+    for (const auto& slot : internal::rtc().faults.suppressed.slots) {
+        TEST_ASSERT_EQUAL_HEX32(0, slot.kind);
+    }
+    // A panic reset is then a repeat.
+    start_after(reset_reason::panic);
+    TEST_ASSERT_EQUAL_size_t(1, faults().size());
+    TEST_ASSERT_EQUAL_size_t(
+        1, occurrences(read_all(), " W persistent_log: fault repeat kind=panic\n")
+    );
+}
+
+TEST_CASE(
+    "persistent_log lift_suppression and other resets lift a reset kind's suppression",
+    "[persistent_log]"
+) {
+    start_clean();
+    start_after(reset_reason::panic);
+    start_after(reset_reason::brownout);
+    TEST_ASSERT_EQUAL_HEX32(0x11, internal::rtc().faults.reset_kinds);
+    pl::lift_suppression("panic");
+    TEST_ASSERT_EQUAL_HEX32(0x10, internal::rtc().faults.reset_kinds);
+    TEST_ASSERT_EQUAL_size_t(
+        1, occurrences(read_all(), " I persistent_log: fault suppression lifted kind=panic\n")
+    );
+    start_after(reset_reason::panic);
+    TEST_ASSERT_EQUAL_size_t(3, faults().size());
+    // A reset that isn't a fault lifts the suppression of every reset kind.
+    start_after(reset_reason::software);
+    TEST_ASSERT_EQUAL_HEX32(0, internal::rtc().faults.reset_kinds);
+    TEST_ASSERT_TRUE(internal::valid(internal::rtc().faults));
+    // A clear of the faults lifts it too.
+    start_after(reset_reason::cpu_lockup);
+    TEST_ASSERT_EQUAL_HEX32(0x40, internal::rtc().faults.reset_kinds);
+    TEST_ASSERT_TRUE(pl::try_clear_faults().has_value());
+    TEST_ASSERT_EQUAL_HEX32(0, internal::rtc().faults.reset_kinds);
 }
