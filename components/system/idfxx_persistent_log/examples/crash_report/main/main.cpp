@@ -57,7 +57,7 @@ extern "C" void app_main() {
 
     logger.info("started; reading the sensor once a second");
     // A sensor that stays down would fill the fault slots with copies of the same fault, one for
-    // each failed read. So the example records the first failure with its repeats suppressed. The
+    // each failed read. The example records the first failure with its repeats suppressed. The
     // repeats are only logged, and the suppression is lifted once the sensor answers again.
     for (int read = 0; read < sensor_reads; ++read) {
         if (sensor_answers(boot, read)) {

@@ -325,7 +325,7 @@ idfxx::result<bool> flash_log::_try_hint(const position& hint) {
     if (!here->valid || here->seq != hint.seq) {
         return false;
     }
-    // A writer that moved on wrote the next sector with the next sequence number. So an
+    // A writer that moved on wrote the next sector with the next sequence number, so an
     // out-of-date hint fails here, even when its sector's records end where the hint says.
     auto next = read_header(*_store, (hint.sector + 1) % _sectors);
     if (!next) {
@@ -392,7 +392,7 @@ idfxx::result<void> flash_log::_start_sector(uint16_t flags) {
     uint32_t sector = _has_head ? (_head + 1) % _sectors : 0;
     uint32_t seq = _has_head ? _seq + 1 : 0;
     // On failure, the state stays as it was, so the next try starts the same sector again with
-    // the same sequence number. So the chain of sequence numbers never has a gap.
+    // the same sequence number. The chain of sequence numbers never has a gap.
     //
     // A sector in use is retired before it is erased. A power cut can stop an erase in the middle
     // and leave the sector's header and some of its text. Without the retire mark, that sector
@@ -633,7 +633,7 @@ idfxx::result<void> flash_log::try_read_tail(size_t want, std::optional<tail_rea
 
     // Work with the bytes as the reader returns them. After a gap, they differ from the records'
     // text, because the reader ends a line that was cut short and skips the lines after it that
-    // start with a tab. So the bytes kept are the last of the bytes that the reader returns. Count
+    // start with a tab. The bytes kept are the last of the bytes that the reader returns. Count
     // them, then read up to the last `want` of them, and on to the first entry that begins within
     // them. The last `want` bytes begin a line when the byte before them ends a line, or when they
     // begin at a start that clear() made. The tail reader starts at the chunk that the tail begins
@@ -864,8 +864,8 @@ void flash_log::reader::_leave_sector() {
 }
 
 idfxx::result<void> flash_log::reader::_resume(std::span<std::byte> scratch) {
-    // A sector keeps its sequence number until it is erased and started again with a higher one.
-    // So the same number means the same records. A CRC alone wouldn't be enough. A sector started
+    // A sector keeps its sequence number until it is erased and started again with a higher one,
+    // so the same number means the same records. A CRC alone wouldn't be enough. A sector started
     // again with lines of the same lengths has records at the same offsets, each with a good CRC.
     auto h = read_header(*_store, _sector);
     if (!h) {

@@ -23,7 +23,7 @@
  *
  * Sizes are em sizes. Capitals are roughly three quarters of the size tall.
  * Medium is the heavier weight. At 16 pixels, its stems are 2 pixels wide,
- * and Regular's stems are 1 pixel wide. So Medium is easier to read as small
+ * and Regular's stems are 1 pixel wide. Medium is easier to read as small
  * text on low-resolution or ePaper displays. Each font is in its own
  * translation unit, so a size that an application never references is
  * dropped at link time.

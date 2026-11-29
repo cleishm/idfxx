@@ -113,7 +113,7 @@ ssl_server::ssl_server(
 esp_err_t ssl_server::_ssl_session_open_trampoline(httpd_handle_t hd, int sockfd) {
     esp_err_t err = _session_open_trampoline(hd, sockfd);
     if (err != ESP_OK) {
-        // esp_https_server ignores the result of the open function and keeps the session. So shut
+        // esp_https_server ignores the result of the open function and keeps the session, so shut
         // the socket down instead. Nothing more can be read from it, and the server closes the
         // session when it next polls the socket.
         ::shutdown(sockfd, SHUT_RDWR);

@@ -387,9 +387,9 @@ void deliver_joined(const line_header& head, const char* line, size_t n) noexcep
         deliver_line(lvl, tag_text, without_line_end({line + from, a.size - from}));
         return;
     }
-    // The line continues in later calls, whose tag pointers may differ from this one. So a copy of
-    // the tag, shortened to max_tag, is stored before the message, and the tag and the message
-    // together fit in max_line.
+    // The line continues in later calls, whose tag pointers may differ from this one. A copy of the
+    // tag, shortened to max_tag, is stored before the message, and the tag and the message together
+    // fit in max_line.
     const size_t tag_size = utf8_prefix(tag_text, max_tag).size();
     size_t n = a.size - from;
     bool full = a.full;

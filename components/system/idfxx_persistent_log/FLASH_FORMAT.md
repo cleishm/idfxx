@@ -53,11 +53,11 @@ together.
 
 ## Writes and flash encryption
 
-Every write starts at a multiple of 16 bytes and covers whole blocks. So the same layout works on a
+Every write starts at a multiple of 16 bytes and covers whole blocks, so the same layout works on a
 partition with flash encryption.
 
 On an encrypted partition, the device reads most bytes decrypted. Erased bytes do not read as
-`0xFF` after decryption. So the device makes two tests on the bytes as stored, without decryption:
+`0xFF` after decryption, so the device makes two tests on the bytes as stored, without decryption:
 
 - whether a log sector's retire block is erased
 - whether the first block of a record is erased
@@ -170,7 +170,7 @@ A decoder makes these tests on each log sector, in this order:
    erasing it, and a power cut can have stopped the erase before it was complete.
 
 A sector that passes all three tests is valid. The device checks the CRC before it reads the
-version. So the device recognizes a newer layout only when that layout keeps the magic, the
+version, so the device recognizes a newer layout only when that layout keeps the magic, the
 version and the CRC at the offsets above.
 
 ### Record layout
@@ -291,8 +291,8 @@ A single space follows each of `<boot>.<wake>`, `+<uptime_ms>` and `<wall>`. The
 65 bytes. The device's parser accepts a stamp of at most 72 bytes (`max_prefix_size`).
 
 Each later line of an entry starts with a tab. The device drops empty lines from an entry's text.
-So within an entry, every `\n` except the last is followed by `\t`. To get the original text,
-remove the stamp and replace each `\n\t` with `\n`.
+Within an entry, every `\n` except the last is followed by `\t`. To get the original text, remove
+the stamp and replace each `\n\t` with `\n`.
 
 ### Entry text
 
@@ -420,8 +420,8 @@ Each entry sets the two fields as follows:
 - When the fault region holds no entry, an entry that took no details from a core dump writes the
   flag and the CRC as 0.
 
-So the newest entry holds the CRC of the last core dump that a recorded fault took details from.
-This is true whether a clear hides the newest entry or not.
+The newest entry holds the CRC of the last core dump that a recorded fault took details from. This
+is true whether a clear hides the newest entry or not.
 
 After a panic, an interrupt watchdog reset or a task watchdog reset, the device compares the CRC of
 the core dump in the core dump partition with this value. When they match, the dump belongs to a
@@ -443,7 +443,7 @@ A decoder makes these tests on each slot header, in this order:
    decoder does not report it.
 
 A slot that passes both tests holds a fault entry. The device checks the CRC before it reads the
-version. So the device recognizes a newer layout only when that layout keeps the magic, the version
+version, so the device recognizes a newer layout only when that layout keeps the magic, the version
 and the CRC at the offsets above.
 
 A fault entry is damaged when either of these is true:
@@ -467,7 +467,7 @@ A decoder reads at most 16 frames, even when the frame count is greater than 16.
    order lists the oldest entry first.
 
 The listing never includes a cleared entry, because the newest cleared entry's sequence number is
-the floor. The device writes entries in slot order and never skips a slot. So slot order from the
+the floor. The device writes entries in slot order and never skips a slot, so slot order from the
 slot after the newest entry is the order in which the entries were recorded.
 
 ### Recording and clearing
@@ -574,10 +574,10 @@ count the unflushed text that a clear removes from a valid ring. When a flush or
 ring not valid, it counts the ring's unflushed bytes, up to `N`, as lost. At start, the device
 resets a ring that isn't valid and counts nothing, because after power-on the ring holds random
 bytes. `write_failures` is the number of appends to the log region that failed. When
-the device sets the wake count to 0, it also sets the counts to 0. So the counts cover the wakes
-since the last reset that isn't a wake from deep sleep. Such a reset keeps the ring. The counts
-after the reset include the ring's text and its loss from before the reset, when a flush writes
-or reports them.
+the device sets the wake count to 0, it also sets the counts to 0. The counts cover the wakes since
+the last reset that isn't a wake from deep sleep. Such a reset keeps the ring. The counts after the
+reset include the ring's text and its loss from before the reset, when a flush writes or reports
+them.
 
 The suppressed fault kinds hold the other suppressed kinds. They are
 `CONFIG_IDFXX_PERSISTENT_LOG_SUPPRESSED_FAULTS` pairs of `kind` and `order`, then `next_order`.

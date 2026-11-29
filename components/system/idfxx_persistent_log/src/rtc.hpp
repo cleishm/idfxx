@@ -109,8 +109,8 @@ inline constexpr size_t fault_reset_count = 7;
 /// other, which is kept across a power cycle. A fault that is suppressed as a repeat writes nothing
 /// to flash, so a dump taken only by a suppressed repeat is noted only here.
 ///
-/// The service sets `recording` before it records a fault, and clears it once the record ends. So
-/// when a start finds it set, the previous boot reset while it recorded a fault.
+/// The service sets `recording` before it records a fault, and clears it once the record ends. When
+/// a start finds it set, the previous boot reset while it recorded a fault.
 struct fault_record {
     static constexpr uint32_t record_magic = 0x31464c50; // "PLF1"
 

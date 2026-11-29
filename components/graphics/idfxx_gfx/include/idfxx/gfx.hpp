@@ -112,8 +112,8 @@ using wide = std::int64_t;
 // The bound that every drawable rectangle stays within. clip_of clamps a
 // plain surface's rectangle to [0, coordinate_limit). Canvases and windows
 // clamp their coordinate spaces to it. Rotated views clamp their turned
-// rectangle to it. So a position saturated to INT_MAX is off every surface,
-// and no clip coordinate is more than 2^32 - 1 from an int position.
+// rectangle to it. A position saturated to INT_MAX is off every surface, and
+// no clip coordinate is more than 2^32 - 1 from an int position.
 inline constexpr size_t coordinate_limit = static_cast<size_t>(std::numeric_limits<int>::max());
 
 // Returns an extent clamped to coordinate_limit.
@@ -174,7 +174,7 @@ struct unit_span {
 //
 // The offsets are at most hi - pos and at most count * scale. Every caller
 // passes either pos >= INT_MIN or a glyph-sized run. hi stays within
-// coordinate_limit. So the offsets are below 2^32 and fit a 32-bit size_t.
+// coordinate_limit. The offsets are below 2^32 and fit a 32-bit size_t.
 [[nodiscard, gnu::noinline]] inline unit_span
 clip_units(wide pos, size_t count, unsigned scale, size_t lo, size_t hi) noexcept {
     const interval v = clip_span(pos, static_cast<uint64_t>(count) * scale, lo, hi);
@@ -986,11 +986,11 @@ void draw_ellipse(
  *
  * Fills the circle of @p radius pixels around the pixel (@p cx, @p cy). This
  * circle is defined as the ellipse that @ref fill_ellipse fills in the
- * square box of `2 * radius + 1` pixels centered on that pixel. So its
- * pixels are those whose centers are within `radius + 0.5` of the center
- * pixel's center. A radius of 0 fills only the center pixel. A radius of 1
- * fills the 3 x 3 square around it. A radius past `INT_MAX` is treated as
- * `INT_MAX`. Any part falling outside the surface is clipped.
+ * square box of `2 * radius + 1` pixels centered on that pixel. Its pixels
+ * are those whose centers are within `radius + 0.5` of the center pixel's
+ * center. A radius of 0 fills only the center pixel. A radius of 1 fills the
+ * 3 x 3 square around it. A radius past `INT_MAX` is treated as `INT_MAX`.
+ * Any part falling outside the surface is clipped.
  *
  * @tparam Surface The surface type (satisfies @ref pixel_surface).
  * @param surface The surface to draw on.
@@ -1044,7 +1044,7 @@ void draw_circle(
  *
  * The rectangle's top-left corner is at (@p x, @p y) and it spans @p width
  * columns and @p height rows. Each corner is a quadrant of the ellipse that
- * @ref fill_ellipse fills in a `2 * radius` square box. So
+ * @ref fill_ellipse fills in a `2 * radius` square box.
  * `fill_round_rect(s, x, y, 2 * r, 2 * r, r, ink)` fills the same pixels as
  * `fill_ellipse(s, x, y, 2 * r, 2 * r, ink)`. A radius of 0 fills the plain
  * rectangle. The radius is clamped to half the shorter side. Small radii
@@ -1115,7 +1115,7 @@ namespace detail {
 
 // The state of filling a triangle inside a clip, one row at a time. Surface
 // rows [row, end) remain. The vertices are sorted by row and, within a row,
-// by column (top, middle, bottom). So each edge runs from its upper endpoint
+// by column (top, middle, bottom). Each edge runs from its upper endpoint
 // (the left one for a horizontal edge), in the direction that draw_triangle
 // draws it. long_left is true when the top-to-bottom edge bounds the rows on
 // the left, that is, when the middle vertex is right of that edge.
@@ -1153,9 +1153,9 @@ struct column_run {
 // draws from (x0, y0) to (x1, y1). The result is empty when the line does
 // not cross the row. The line's walk steps once along the major (longer)
 // axis for each pixel. Its step k is at the minor step that skip_line
-// computes for it. So a row at minor step t of an x-major line holds the
-// steps from the first step at minor step t up to the step before the first
-// step at t + 1. A row of a y-major line holds the one pixel at major step t.
+// computes for it. A row at minor step t of an x-major line holds the steps
+// from the first step at minor step t up to the step before the first step at
+// t + 1. A row of a y-major line holds the one pixel at major step t.
 [[nodiscard]] constexpr column_run line_row(wide x0, wide y0, wide x1, wide y1, wide y) noexcept {
     if (y < std::min(y0, y1) || y > std::max(y0, y1)) {
         return {1, 0};
@@ -1276,7 +1276,7 @@ start_triangle(const clip_rect& clip, int x0, int y0, int x1, int y1, int x2, in
 // bottom, each from its upper endpoint. In each row, the columns of the two
 // parts overlap or are next to each other, because a line's pixels in a row
 // include the floor or the ceiling of the edge's exact column in that row.
-// So together they form one run from the leftmost column to the rightmost.
+// Together they form one run from the leftmost column to the rightmost.
 [[nodiscard, gnu::noinline]] inline bool next_triangle(void* state, row_spans& out) noexcept {
     triangle_walk& w = *static_cast<triangle_walk*>(state);
     if (w.row >= w.end) {
@@ -1328,9 +1328,9 @@ start_triangle(const clip_rect& clip, int x0, int y0, int x1, int y1, int x2, in
  * triangle's edges run between the centers of those pixels. A pixel is
  * filled when its center is inside the triangle or on one of its edges.
  * Every pixel that @ref draw_triangle draws for the same vertices is also
- * filled. So the fill covers the outline. Every fill pixel that has a
- * horizontal or vertical neighbor outside the fill is an outline pixel. So
- * a filled triangle lines up with a border that @ref draw_triangle draws.
+ * filled, so the fill covers the outline. Every fill pixel that has a
+ * horizontal or vertical neighbor outside the fill is an outline pixel. A
+ * filled triangle lines up with a border that @ref draw_triangle draws.
  * Neither the fill nor the outline depends on the order in which the
  * vertices are given. Triangles that share an edge have no gap between
  * them. A degenerate triangle (all vertices on one line) fills the pixels
@@ -2088,9 +2088,8 @@ size_t draw_text_box(
  * @brief A drawing view that combines a pixel surface with the drawing primitives.
  *
  * A canvas holds a reference to a surface and provides the drawing
- * primitives as members. So a sequence of drawing calls is a set of
- * operations on one object, not a set of free functions that each take the
- * surface:
+ * primitives as members. A sequence of drawing calls is a set of operations
+ * on one object, not a set of free functions that each take the surface:
  *
  * @code
  * idfxx::lcd::rgb565_framebuffer band(240, 40);
@@ -2115,11 +2114,11 @@ size_t draw_text_box(
  * A canvas can also place its surface within a larger drawing-coordinate
  * space. A canvas constructed with an origin and the space's size, as in
  * `canvas(band, 0, y, DISPLAY_W, DISPLAY_H)`, places the surface's top-left
- * corner at (0, y) in a DISPLAY_W x DISPLAY_H space. So a frame taller than
- * the surface can be drawn once in full-screen coordinates and rendered
- * band by band. Everything outside the band is clipped on all four sides.
- * For glyphs and lines that cross a band edge, exactly their visible part
- * is drawn. @ref width / @ref height report the full screen in every band:
+ * corner at (0, y) in a DISPLAY_W x DISPLAY_H space. A frame taller than the
+ * surface can be drawn once in full-screen coordinates and rendered band by
+ * band. Everything outside the band is clipped on all four sides. For glyphs
+ * and lines that cross a band edge, exactly their visible part is drawn.
+ * @ref width / @ref height report the full screen in every band:
  *
  * @code
  * idfxx::lcd::rgb565_framebuffer band(DISPLAY_W, BAND_H);
@@ -2437,9 +2436,9 @@ public:
      * Fills the ellipse inscribed in the box whose top-left corner is at
      * (@p x, @p y) and which spans @p width columns and @p height rows. A
      * pixel of the box is filled when its center is inside the ellipse or
-     * on it. So the ellipse is symmetric, and boxes of even and odd sizes
-     * work the same way. A zero @p width or @p height draws nothing. Any
-     * part falling outside the canvas is clipped.
+     * on it. The ellipse is symmetric, and boxes of even and odd sizes work
+     * the same way. A zero @p width or @p height draws nothing. Any part
+     * falling outside the canvas is clipped.
      *
      * @param x      Left edge of the bounding box, in pixels; may be negative or off the canvas.
      * @param y      Top edge of the bounding box, in pixels; may be negative or off the canvas.
@@ -2563,7 +2562,7 @@ public:
      * Each vertex names a pixel, as a @ref draw_line endpoint does. A pixel
      * is filled when its center is inside the triangle or on one of its
      * edges. Every pixel that @ref draw_triangle draws for the same vertices,
-     * in any order, is also filled. So a filled triangle lines up with its
+     * in any order, is also filled. A filled triangle lines up with its
      * border, and triangles that share an edge have no gap between them. Any
      * part falling outside the canvas is clipped.
      *
@@ -3099,8 +3098,8 @@ try_render_banded(Surface& band, Dest& dest, size_t frame_height, DrawFn&& draw)
  *
  * Content outside the pass's band is clipped before drawing, not discarded
  * pixel by pixel. For content that crosses band edges, exactly its visible
- * part is drawn. So the assembled frame is identical to a frame drawn
- * through a full-frame buffer.
+ * part is drawn. The assembled frame is identical to a frame drawn through a
+ * full-frame buffer.
  *
  * The callback is called once for each band and must draw the complete
  * frame each time, as a pure function of the scene state. Compute any state
@@ -3151,8 +3150,8 @@ void render_banded(Surface& band, Dest& dest, size_t frame_height, DrawFn&& draw
  *
  * Content outside the pass's band is clipped before drawing, not discarded
  * pixel by pixel. For content that crosses band edges, exactly its visible
- * part is drawn. So the assembled frame is identical to a frame drawn
- * through a full-frame buffer.
+ * part is drawn. The assembled frame is identical to a frame drawn through a
+ * full-frame buffer.
  *
  * The callback is called once for each band and must draw the complete
  * frame each time, as a pure function of the scene state. Compute any state

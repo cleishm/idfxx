@@ -432,7 +432,7 @@ private:
     // Data left over from a previous `try_recv(byte_span)` whose caller buffer
     // was smaller than the segment that lwIP delivered. lwIP has no way to
     // consume only part of the netbuf that the netbuf-returning `try_recv`
-    // receives. So when the segment does not fit, we keep the netbuf alive here
+    // receives. When the segment does not fit, we keep the netbuf alive here
     // and copy the remainder out on subsequent buffer-recv calls. Cleared on
     // close/shutdown and moved along with the channel.
     buffer _pending;

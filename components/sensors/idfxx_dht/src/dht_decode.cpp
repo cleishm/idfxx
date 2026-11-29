@@ -10,7 +10,7 @@ namespace {
 // The capture's phase depends on the line level at the instant RMT RX starts.
 // If the line was high, symbols arrive as (low, high) pairs. If RX started
 // during the tail of the host's start pulse (seen on the XIAO ESP32-S3),
-// symbols arrive as (high, low) pairs. So the decoder reads the symbols as one
+// symbols arrive as (high, low) pairs. The decoder reads the symbols as one
 // flat sequence of halves and does not assume either pairing. A duration of 0
 // means the line held that level until the idle threshold. This happens only
 // in the capture's final half.

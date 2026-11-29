@@ -209,7 +209,7 @@ TEST_CASE("panel write_rows sends one page-aligned mono transfer", "[idfxx][lcd]
     TEST_ASSERT_FALSE(overflow.has_value());
     TEST_ASSERT_EQUAL(std::to_underlying(idfxx::errc::invalid_arg), overflow.error().value());
 
-    // So is a destination row inside a page.
+    // A destination row inside a page is also rejected.
     auto unaligned = display.try_write_rows(*fb, 26, 30, 0, 4);
     TEST_ASSERT_FALSE(unaligned.has_value());
     TEST_ASSERT_EQUAL(std::to_underlying(idfxx::errc::invalid_arg), unaligned.error().value());
@@ -263,7 +263,7 @@ TEST_CASE("panel write_region sends one mono transfer per page", "[idfxx][lcd]")
     TEST_ASSERT_FALSE(overflow.has_value());
     TEST_ASSERT_EQUAL(std::to_underlying(idfxx::errc::invalid_arg), overflow.error().value());
 
-    // So is a destination row inside a page.
+    // A destination row inside a page is also rejected.
     auto unaligned = display.try_write_region(*fb, 3, 10, 5, 26, 0, 20);
     TEST_ASSERT_FALSE(unaligned.has_value());
     TEST_ASSERT_EQUAL(std::to_underlying(idfxx::errc::invalid_arg), unaligned.error().value());

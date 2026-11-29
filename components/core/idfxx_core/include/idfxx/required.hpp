@@ -107,7 +107,7 @@ inline constexpr bool is_required_v<required<T>> = true;
  * `.range = std::pair{1, 2}`.
  *
  * Access the stored value with get(), `*` or `->`. These follow the value
- * category of the `required<T>`. So a move-only value such as a
+ * category of the `required<T>`, so a move-only value such as a
  * `std::move_only_function` can be called through a non-const lvalue and
  * moved out of an rvalue (`std::move(cfg.callback).get()`). The implicit
  * conversion yields a `const T&`, so a `required<T>` can be passed wherever a

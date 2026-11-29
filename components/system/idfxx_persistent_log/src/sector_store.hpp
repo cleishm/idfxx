@@ -39,8 +39,8 @@ inline constexpr size_t block_size = 16;
  * @brief A sector store in RAM with NOR flash rules, for tests.
  *
  * The store starts erased. A write stores the AND of the old and new bytes, as flash does. The
- * store counts every byte that a write stores over a byte that wasn't `0xFF` (@ref overwrites). So
- * a missing erase, or a second write to the same bytes, shows up in that count.
+ * store counts every byte that a write stores over a byte that wasn't `0xFF` (@ref overwrites). A
+ * missing erase, or a second write to the same bytes, shows up in that count.
  *
  * @ref cut_after simulates a power cut. It takes a number of bytes, counted across every write from
  * then on. Once that many bytes have been written, the write in progress stops there and fails.
@@ -49,7 +49,7 @@ inline constexpr size_t block_size = 16;
  * left, is also cut, and it erases only the second half of the sector.
  *
  * A store made with @ref encrypted behaves as an encrypted partition. Its @ref write_size is 16.
- * The stored bytes are the written bytes XORed with a keystream that depends on their address. So
+ * The stored bytes are the written bytes XORed with a keystream that depends on their address.
  * @ref try_read returns noise for erased bytes rather than `0xFF`, and only @ref try_read_raw shows
  * them as erased. A power cut, or a write over bytes that weren't erased, can leave a 16-byte block
  * partly written. Such a block reads back as noise across all 16 bytes, as a block cipher's output

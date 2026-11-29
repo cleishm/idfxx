@@ -228,6 +228,9 @@ fact and must not need to read a sentence twice.
   "shortened". A level, option or setting is not an actor: write "a line that is more verbose than
   the level", not "a line that the level hides".
 - Keep "that" and "which": "a line that the sink receives", not "a line the sink receives".
+- Do not start a sentence with "So". State the result directly, join it to its cause, or start
+  with "As a result,": "As a result, the reader can return old entries", not "So the reader can
+  return old entries".
 - Do not use figurative or personified wording ("costs no formatting", "the level lets it"),
   idioms, inverted sentences ("Not given are…"), invented noun phrases, or clipped asides ("and the
   like", "say", "short of").

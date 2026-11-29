@@ -33,7 +33,7 @@ auto measure(Fn&& fn) {
 
 // Whether `fn` ever completes without the tick count advancing.
 //
-// A tick interrupt can occur inside the measurement window whatever `fn` does. So a single
+// A tick interrupt can occur inside the measurement window whatever `fn` does, so a single
 // zero-tick measurement is not guaranteed, even for a call that never blocks. This is common
 // under QEMU, where guest timers follow the host clock, and a stalled host appears in the
 // guest as elapsed ticks. Retry rather than tolerate a tick. A call that returns immediately

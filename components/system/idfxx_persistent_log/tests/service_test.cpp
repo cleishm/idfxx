@@ -702,7 +702,7 @@ TEST_CASE("persistent_log cuts a captured entry at the longest kept", "[persiste
     // idfxx::log shortens the formatted line to `given` bytes, including its 15-byte prefix
     // "W (1) pl_long: ", and then removes the prefix before the sink receives the line. The entry,
     // which is the 11-byte head "W pl_long: " followed by the message, is then shortened to `most`
-    // bytes. So the message kept is the shorter of `given` - 15 and `most` - 11.
+    // bytes. The message kept is the shorter of `given` - 15 and `most` - 11.
     esp_log_write(ESP_LOG_WARN, "pl_long", "W (%d) %s: %s\n", 1, "pl_long", body.c_str());
     std::string message = message_after(head);
     TEST_ASSERT_EQUAL(std::min(given - 15, most - head.size()), message.size());
@@ -1889,8 +1889,8 @@ TEST_CASE(
     // ESP_LOGW, which nothing wraps without all_lines.
     const size_t esp_logw = stack_to_log(message.c_str(), logged_with::esp_logw);
     // The console prints the line before idfxx::log passes it to the sinks, and printing can use
-    // more stack than capture does. So the same lines are measured again with a console that
-    // prints nothing, where capture's own stack shows.
+    // more stack than capture does. The same lines are measured again with a console that prints
+    // nothing, where capture's own stack shows.
     idfxx::test::run_after_each_test(restore_vprintf);
     s_other_previous = esp_log_set_vprintf(silent_vprintf);
     s_other_installed = true;

@@ -170,8 +170,8 @@ TEST_CASE("sdcard formatters", "[idfxx][sdcard]") {
 
 // =============================================================================
 // SPI configuration validation
-// These fail before the card is contacted, or fail because there is no card. So
-// they run without a card (and, unless tagged [hw], in QEMU), on an SPI2 bus with
+// These fail before the card is contacted, or fail because there is no card.
+// They run without a card (and, unless tagged [hw], in QEMU), on an SPI2 bus with
 // no pins.
 // =============================================================================
 

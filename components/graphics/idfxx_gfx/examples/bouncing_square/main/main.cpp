@@ -9,7 +9,7 @@
 // moves over the whole display.
 //
 // Nothing here is band-aligned. The square is at an arbitrary position
-// every frame and almost always crosses a band boundary. So it is assembled
+// every frame and almost always crosses a band boundary. It is assembled
 // from the two (or three) passes whose bands it crosses. render_banded's
 // four-side clipping is made for this case.
 

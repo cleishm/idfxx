@@ -357,7 +357,7 @@ as it was written is listed with `damaged()` set.
   forgotten, and its next fault is recorded again. The kinds of the reset faults (`panic`,
   `interrupt_watchdog`, `task_watchdog`, `watchdog`, `brownout`, `power_glitch`, `cpu_lockup`)
   are kept apart from these kinds. Each of them has a place of its own, whether `start()` or
-  `record_fault()` suppressed it. So they never replace other kinds, and other kinds never replace
+  `record_fault()` suppressed it. They never replace other kinds, and other kinds never replace
   them. Deep sleep and resets keep the suppressed kinds. A power cut, a start that finds them
   invalid, and `clear_faults()` forget them.
 - **Reset faults are stamped when `start()` finds them.** The first `start()` of a boot records a
@@ -387,7 +387,7 @@ as it was written is listed with `damaged()` set.
   panic reason, the detail is the exception's cause and address, and for a panic also its PC
   (`exccause=28 excvaddr=0x00000000 pc=0x42001234`, or on RISC-V `mcause=… mtval=… pc=…`). The
   dump is never erased. Both the fault store in flash and RTC memory record that the dump has been
-  used. A dump whose fault was suppressed as a repeat is recorded only in RTC memory. So after RTC
+  used. A dump whose fault was suppressed as a repeat is recorded only in RTC memory. After RTC
   memory is lost (a power cycle), a later panic or watchdog reset that wrote no new dump can take
   its details from that dump. The same can happen after RTC memory is lost if the fault store holds
   no entry. That is the case when the fault store was never written, when it was erased, or when it
@@ -400,8 +400,8 @@ as it was written is listed with `damaged()` set.
   above 16 MiB. On ESP32-S3, the experimental option `CONFIG_BOOTLOADER_CACHE_32BIT_ADDR_QUAD_FLASH`
   lets it map quad flash above 16 MiB too.
 - **Fault slots add to the time of each start.** With fault slots, every `start()` reads the
-  header of every fault slot. This includes the start after a wake from deep sleep. So each slot
-  adds to the time that `start()` takes.
+  header of every fault slot. This includes the start after a wake from deep sleep. Each slot adds
+  to the time that `start()` takes.
 - **`status()` counts since the last reset that isn't a wake.** The log keeps
   `log_status::bytes_written`, `dropped` and `write_failures` in RTC memory. They continue across a
   wake from deep sleep, and across `stop()` and `start()`. A reset that isn't a wake from deep
@@ -412,18 +412,18 @@ as it was written is listed with `damaged()` set.
   changed its memory, counts as lost, whether a flush or a clear finds it.
   `bytes_written` counts the text that reached flash, not the room that its records take. A reset
   keeps the lines in RTC memory that no flush has written, and the loss that no flush has
-  reported. They count in the span in which a flush writes or reports them. So the counts after a
+  reported. They count in the span in which a flush writes or reports them, so the counts after a
   reset can include lines and losses from before it.
 - **`status()` and `fault_count()` may wait.** They usually read no flash, but they take the log's
-  lock. So they may wait for a flush, a fault record or a clear in progress, for up to about one
-  slot erase. `started()` takes no lock.
+  lock. They may wait for a flush, a fault record or a clear in progress, for up to about one slot
+  erase. `started()` takes no lock.
 - **Readers stay valid.** An `entry_reader`, `text_reader` or `fault_reader` can be kept while the
   log is written, flushed or cleared, and any task can call it. A reader ends where the log (or the
   list of faults) ended when the reader was created. A `fault_reader` leaves out a fault that is
   overwritten before the reader reaches it. Once every slot is in use, recording a fault or calling
   `clear_faults()` overwrites the oldest fault. A `text_reader`, and `next_context_text(out)`,
   never return text that was overwritten after the reader checked it. An `entry_reader`, and
-  `next_context(e)`, read more text into their buffer than they return. So they can return entries
+  `next_context(e)`, read more text into their buffer than they return, so they can return entries
   whose text in flash was overwritten after they read it. When they reach text that was
   overwritten before they read it, the entry that they were in is cut short there, and they resume
   at the next entry. Stopping the log ends the reader.

@@ -109,7 +109,7 @@ include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 idf_build_set_property(IDFXX_TESTS "${_idfxx_tests}")
 project(idfxx)
 
-# Formatting. Different versions of clang-format lay out code differently. So the format targets
+# Formatting. Different versions of clang-format lay out code differently, so the format targets
 # run only with the major version that CI checks with, which is esp-clang from CI's ESP-IDF
 # (.github/workflows/build.yml). Update this version when CI's ESP-IDF changes.
 set(IDFXX_CLANG_FORMAT_MAJOR 21)

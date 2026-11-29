@@ -604,13 +604,13 @@ if (!op && op.error() == std::errc::not_supported) {
   `make(key)` fails, if the key permits another algorithm, or permits neither computing nor
   checking tags. `mac::operation(key)` and `mac::operation::make(key)` check the same against the
   algorithm that the key permits, and refuse a key that permits no MAC algorithm. Neither sets
-  anything up in the crypto library. So a key size that the chip can't use (see AES-192 above) is
+  anything up in the crypto library. A key size that the chip can't use (see AES-192 above) is
   reported when a message starts, by its first `update()`, `finish()` or `verify()`. Otherwise,
   with a key that passes these checks, `update()` fails only on a fault in the crypto library or
   hardware.
 - **Threads.** A hasher, `hash::operation`, authenticator or `mac::operation` is not safe to use
   from several tasks at once. Separate objects can be used concurrently, and can share a key. For
-  keys and MACs, concurrent use needs the mbedTLS threading layer. So including
+  keys and MACs, concurrent use needs the mbedTLS threading layer. Including
   `<idfxx/crypto/key>` (which `<idfxx/crypto/mac>` includes) is a compile error without
   `CONFIG_MBEDTLS_THREADING_C=y`. ESP-IDF 6.x enables it by default. On ESP-IDF 5.5, it is off by
   default. Its default implementation (`CONFIG_MBEDTLS_THREADING_ALT`) has working locks only in

@@ -296,7 +296,7 @@ idfxx::log::info("HTTP", "Status: {}", c.status_code());
   → `fetch_headers()`. Fetching headers before `finish()` is a usage error. The writer refers to its
   client, which must outlive it
 - **Chunked write failures**: A `write()` or `finish()` that times out fails with `eagain`. Any
-  other send failure is `write_data`. Either way, part of the chunk may already have been sent. So
+  other send failure is `write_data`. Either way, part of the chunk may already have been sent, so
   the writer sends nothing more, and later calls fail with `invalid_state`
 - **Abandoned chunked requests**: Destroying a writer before `finish()` completes (including after a
   failure) abandons the request. Nothing more is sent, so the body stays unterminated. A warning is

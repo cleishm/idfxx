@@ -255,7 +255,7 @@ public:
      * @ref idfxx_persistent_log_line).
      *
      * The bytes are copied out a small piece at a time. The CRC of each piece and the write of
-     * that piece both use the copy. So the context may be in memory that other tasks write to
+     * that piece both use the copy, so the context may be in memory that other tasks write to
      * during the record.
      *
      * @param f       The fault.
@@ -287,7 +287,7 @@ public:
      * @ref idfxx_persistent_log_line).
      *
      * The bytes are copied out a small piece at a time. The CRC of each piece and the write of
-     * that piece both use the copy. So the context may be in memory that other tasks write to
+     * that piece both use the copy, so the context may be in memory that other tasks write to
      * during the record.
      *
      * @param f       The fault.
@@ -435,9 +435,9 @@ public:
      *
      * Each entry holds the CRC of the last dump that any fault took up to and including that entry,
      * not only a dump that the entry's own fault took. An entry whose fault took no dump, and an
-     * entry that @ref clear records, keep the CRC that the entry before them held. So the CRC is
-     * kept across a clear, a reopen and the ring wrapping. @ref open reads it from the entry with
-     * the highest sequence number, whether or not a clear hides that entry.
+     * entry that @ref clear records, keep the CRC that the entry before them held. The CRC is kept
+     * across a clear, a reopen and the ring wrapping. @ref open reads it from the entry with the
+     * highest sequence number, whether or not a clear hides that entry.
      *
      * @return The CRC, or `std::nullopt` when no entry holds one.
      */

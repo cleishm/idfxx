@@ -158,10 +158,10 @@ constexpr size_t max_sectors_per_cluster = 128;
 constexpr size_t small_flash_volume_sectors = 128;
 
 // Serializes mounting and unmounting between all volumes and images. Drive allocation, FatFs's
-// drive table and the FAT VFS registrations are global and unlocked. So is the mount ID that
-// f_mount() increments. (A FatFs call that remounts a volume on its own also increments it, outside
-// this lock.) Also guards `claimed`, and the writes to `card_image_drives` and
-// `flash_probe_handles`.
+// drive table and the FAT VFS registrations are global and unlocked. The mount ID that f_mount()
+// increments is also global and unlocked. (A FatFs call that remounts a volume on its own also
+// increments it, outside this lock.) Also guards `claimed`, and the writes to `card_image_drives`
+// and `flash_probe_handles`.
 //
 // Lock order: a volume's own mutex (volume::state::mutex) first, then mount_mutex. close() takes
 // mount_mutex itself, so it is never called with mount_mutex held. Unmounting a volume (its

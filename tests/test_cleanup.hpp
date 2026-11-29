@@ -23,7 +23,7 @@ inline std::vector<cleanup_fn>& cleanups() {
 
 /// Registers fn to run after every test from now on, whether the test passed or failed. Registering
 /// the same function again makes it the most recently registered function, and it still runs only
-/// once. Cleanup runs in reverse order of registration. So if a test registers a cleanup as it
+/// once. Cleanup runs in reverse order of registration, so if a test registers a cleanup as it
 /// creates each thing, the things are cleaned up in the reverse order of creation. fn must do
 /// nothing when there is nothing to clean up.
 inline void run_after_each_test(cleanup_fn fn) {
