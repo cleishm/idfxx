@@ -500,6 +500,8 @@ TEST_CASE("persistent_log is idle before start", "[persistent_log]") {
     TEST_ASSERT_TRUE(fails_with(pl::try_read_newest(1), idfxx::errc::invalid_state));
     TEST_ASSERT_TRUE(fails_with(pl::try_copy_newest(buf), idfxx::errc::invalid_state));
     TEST_ASSERT_TRUE(fails_with(pl::try_clear(), idfxx::errc::invalid_state));
+    TEST_ASSERT_TRUE(fails_with(pl::try_status(), idfxx::errc::invalid_state));
+    TEST_ASSERT_FALSE(pl::started());
     pl::append("pl dropped before start");
     TEST_ASSERT_FALSE(contains(ring_text(), "pl dropped before start"));
 }
@@ -2150,6 +2152,42 @@ TEST_CASE("persistent_log checks each RTC record on its own", "[persistent_log]"
     TEST_ASSERT_EQUAL_UINT32(1, rtc.wake.wake);
     TEST_ASSERT_EQUAL_MEMORY(&kept, &rtc.hint, sizeof kept);
 
+    // A wake keeps the counts, and a count carries into its high word.
+    rtc.counters.write_failures = 3;
+    rtc.counters.dropped.add(0xFFFFFFFF);
+    rtc.counters.dropped.add(2);
+    internal::seal(rtc.counters);
+    internal::check_rtc(true);
+    TEST_ASSERT_EQUAL_UINT32(2, rtc.wake.wake);
+    TEST_ASSERT_EQUAL_UINT32(3, rtc.counters.write_failures);
+    TEST_ASSERT_EQUAL_UINT32(1, rtc.counters.dropped.low);
+    TEST_ASSERT_EQUAL_UINT32(1, rtc.counters.dropped.high);
+
+    // Torn counts are zeroed, and the hint, the wake count and the fault words stay.
+    rtc.faults.core_dump_crc = 0x12345678;
+    internal::seal(rtc.faults);
+    rtc.counters.write_failures ^= 1;
+    internal::check_rtc(true);
+    TEST_ASSERT_TRUE(internal::valid(rtc.counters));
+    TEST_ASSERT_EQUAL_UINT32(0, rtc.counters.write_failures);
+    TEST_ASSERT_EQUAL_UINT32(0, rtc.counters.dropped.low);
+    TEST_ASSERT_EQUAL_UINT32(0, rtc.counters.dropped.high);
+    TEST_ASSERT_EQUAL_UINT32(3, rtc.wake.wake);
+    TEST_ASSERT_EQUAL_UINT32(0x12345678, rtc.faults.core_dump_crc);
+    TEST_ASSERT_EQUAL_MEMORY(&kept, &rtc.hint, sizeof kept);
+
+    // A torn wake count clears the counts too, as the wake count and the counts cover the same
+    // boot.
+    rtc.counters.write_failures = 4;
+    rtc.counters.bytes_written.add(10);
+    internal::seal(rtc.counters);
+    rtc.wake.wake ^= 0x100;
+    internal::check_rtc(true);
+    TEST_ASSERT_EQUAL_UINT32(0, rtc.wake.wake);
+    TEST_ASSERT_TRUE(internal::valid(rtc.counters));
+    TEST_ASSERT_EQUAL_UINT32(0, rtc.counters.write_failures);
+    TEST_ASSERT_EQUAL_UINT32(0, rtc.counters.bytes_written.low);
+
     // Leave the records as a boot other than a wake leaves them.
     internal::check_rtc(false);
 }
@@ -2162,3 +2200,302 @@ TEST_CASE("persistent_log runs without fault slots", "[persistent_log]") {
     TEST_ASSERT_TRUE(contains(read_all(), "pl whole partition\n"));
     stop_checked();
 }
+
+// =============================================================================
+// Status
+// =============================================================================
+
+namespace {
+
+pl::log_status status_now() {
+    auto st = pl::try_status();
+    TEST_ASSERT_TRUE(st.has_value());
+    return *st;
+}
+
+// The difference between two counts, which the tests keep small.
+uint32_t grown(uint64_t before, uint64_t after) {
+    TEST_ASSERT_TRUE(after >= before);
+    return static_cast<uint32_t>(after - before);
+}
+
+// The count in the first `dropped <n> bytes` entry of `all`, or 0 if `all` has none.
+uint32_t reported_drop(std::string_view all) {
+    constexpr std::string_view label = " - W persistent_log: dropped ";
+    const size_t at = all.find(label);
+    if (at == std::string_view::npos) {
+        return 0;
+    }
+    return static_cast<uint32_t>(std::strtoul(all.data() + at + label.size(), nullptr, 10));
+}
+
+// What a started_probe_store saw: the number of calls to it, and whether pl::started() returned
+// true during any of them. It is kept apart from the store, because stop destroys the store.
+struct started_probe {
+    size_t calls = 0;
+    bool started = false;
+};
+
+// A store in RAM that notes in a started_probe what pl::started() returns during each call to it.
+class started_probe_store final : public pl::sector_store {
+public:
+    started_probe_store(size_t sectors, size_t sector_size, started_probe& probe)
+        : started_probe_store(
+              std::make_unique<pl::ram_sector_store>(sectors, sector_size), probe
+          ) {}
+
+private:
+    started_probe_store(std::unique_ptr<pl::ram_sector_store> ram, started_probe& probe)
+        : sector_store(ram->size(), ram->sector_size(), ram->write_size())
+        , _ram(std::move(ram))
+        , _probe(&probe) {}
+
+    void note() const {
+        ++_probe->calls;
+        _probe->started = _probe->started || pl::started();
+    }
+
+    idfxx::result<void> do_read(size_t offset, idfxx::byte_span dst) const override {
+        note();
+        return _ram->try_read(offset, dst);
+    }
+    idfxx::result<void> do_read_raw(size_t offset, idfxx::byte_span dst) const override {
+        note();
+        return _ram->try_read_raw(offset, dst);
+    }
+    idfxx::result<void> do_write(size_t offset, idfxx::byte_view src) override {
+        note();
+        return _ram->try_write(offset, src);
+    }
+    idfxx::result<void> do_erase_sector(size_t index) override {
+        note();
+        return _ram->try_erase_sector(index);
+    }
+
+    std::unique_ptr<pl::ram_sector_store> _ram;
+    started_probe* _probe;
+};
+
+} // namespace
+
+TEST_CASE("persistent_log status reports the log's geometry", "[persistent_log]") {
+    auto part = idfxx::partition::try_find("log");
+    TEST_ASSERT_TRUE(part.has_value());
+    start_clean(quiet_config());
+    const pl::fault_config slots{};
+    auto st = status_now();
+    TEST_ASSERT_EQUAL_UINT32(7, st.boot);
+    TEST_ASSERT_EQUAL_UINT32(internal::rtc().wake.wake, st.wake);
+    TEST_ASSERT_EQUAL_size_t(part->size() - slots.slot_count * slots.slot_size, st.log_size);
+    TEST_ASSERT_EQUAL_size_t(slots.slot_count, st.fault_slots);
+    TEST_ASSERT_EQUAL_size_t(slots.slot_size, st.fault_slot_size);
+    TEST_ASSERT_EQUAL_size_t(CONFIG_IDFXX_PERSISTENT_LOG_RTC_RING_SIZE, st.rtc_ring_size);
+    TEST_ASSERT_EQUAL_size_t(0, st.unflushed);
+    auto faults = pl::try_fault_count();
+    TEST_ASSERT_TRUE(faults.has_value());
+    TEST_ASSERT_EQUAL_size_t(*faults, st.faults);
+    stop_checked();
+    TEST_ASSERT_TRUE(fails_with(pl::try_status(), idfxx::errc::invalid_state));
+
+    // Without fault slots, the log has the whole partition.
+    auto c = quiet_config();
+    c.boot_count = 8;
+    c.faults = std::nullopt;
+    start_clean(std::move(c));
+    st = status_now();
+    TEST_ASSERT_EQUAL_UINT32(8, st.boot);
+    TEST_ASSERT_EQUAL_size_t(part->size(), st.log_size);
+    TEST_ASSERT_EQUAL_size_t(0, st.fault_slots);
+    TEST_ASSERT_EQUAL_size_t(0, st.fault_slot_size);
+    TEST_ASSERT_EQUAL_size_t(0, st.faults);
+    TEST_ASSERT_EQUAL_size_t(CONFIG_IDFXX_PERSISTENT_LOG_RTC_RING_SIZE, st.rtc_ring_size);
+    stop_checked();
+}
+
+TEST_CASE("persistent_log status counts the bytes waiting and written", "[persistent_log]") {
+    start_clean(quiet_config());
+    const auto before = status_now();
+    TEST_ASSERT_EQUAL_size_t(0, before.unflushed);
+    const uint32_t head = internal::rtc_ring().head;
+    pl::append("pl status line\ncontinued");
+    pl::append("pl status line 2");
+    const size_t added = appended_since(head);
+    const auto waiting = status_now();
+    TEST_ASSERT_EQUAL_size_t(added, waiting.unflushed);
+    TEST_ASSERT_EQUAL_UINT32(0, grown(before.bytes_written, waiting.bytes_written));
+
+    TEST_ASSERT_TRUE(pl::try_flush().has_value());
+    const auto flushed = status_now();
+    TEST_ASSERT_EQUAL_size_t(0, flushed.unflushed);
+    TEST_ASSERT_EQUAL_UINT32(added, grown(before.bytes_written, flushed.bytes_written));
+    TEST_ASSERT_EQUAL_UINT32(0, grown(before.dropped, flushed.dropped));
+    TEST_ASSERT_EQUAL_UINT32(before.write_failures, flushed.write_failures);
+    stop_checked();
+}
+
+TEST_CASE(
+    "persistent_log status counts the bytes dropped and not yet reported",
+    "[persistent_log]"
+) {
+    start_clean(quiet_config());
+    auto& ring = internal::rtc_ring();
+    const auto before = status_now();
+    // Write twice what the ring holds, with no writer to flush it, so the oldest lines are
+    // dropped.
+    const std::string filler(60, 'o');
+    constexpr int lines = 2 * CONFIG_IDFXX_PERSISTENT_LOG_RTC_RING_SIZE / 64;
+    for (int i = 0; i < lines; ++i) {
+        pl::append("pl status overrun " + std::to_string(i) + " " + filler);
+    }
+    const uint32_t pending = ring.dropped - ring.dropped_at_flush;
+    TEST_ASSERT_GREATER_THAN_UINT32(0, pending);
+    const auto waiting = status_now();
+    TEST_ASSERT_EQUAL_UINT32(pending, grown(before.dropped, waiting.dropped));
+    TEST_ASSERT_EQUAL_size_t(ring.unflushed(), waiting.unflushed);
+
+    // The flush reports the loss, with the bytes of the line that the loss cut.
+    const std::string all = read_all();
+    const uint32_t reported = reported_drop(all);
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(pending, reported);
+    const auto flushed = status_now();
+    TEST_ASSERT_EQUAL_UINT32(reported, grown(before.dropped, flushed.dropped));
+    TEST_ASSERT_EQUAL_UINT32(all.size(), grown(before.bytes_written, flushed.bytes_written));
+    TEST_ASSERT_EQUAL_size_t(0, flushed.unflushed);
+
+    // A ring that isn't valid holds a loss of up to its size, which counts before a flush reports
+    // it.
+    ring.flushed = ring.begin;
+    ring.head = ring_index(ring.begin, sizeof ring.data + 1);
+    const auto torn = status_now();
+    TEST_ASSERT_EQUAL_UINT32(sizeof ring.data, grown(flushed.dropped, torn.dropped));
+    TEST_ASSERT_EQUAL_size_t(0, torn.unflushed);
+    TEST_ASSERT_TRUE(pl::try_flush().has_value());
+    TEST_ASSERT_EQUAL_UINT32(sizeof ring.data, grown(flushed.dropped, status_now().dropped));
+    stop_checked();
+}
+
+TEST_CASE("persistent_log status counts each failed write", "[persistent_log]") {
+    auto store = std::make_unique<write_failing_store>(8, 1024);
+    auto* raw = store.get();
+    auto c = quiet_config();
+    c.storage = std::move(store);
+    c.faults = std::nullopt;
+    start_clean(std::move(c));
+    const auto before = status_now();
+    pl::append("pl lost to a failed write");
+    const size_t first = status_now().unflushed;
+    raw->fail_writes(true);
+    TEST_ASSERT_FALSE(pl::try_flush().has_value());
+    // The lines that the flush didn't write are lost.
+    const auto failed = status_now();
+    TEST_ASSERT_EQUAL_UINT32(before.write_failures + 1, failed.write_failures);
+    TEST_ASSERT_EQUAL_UINT32(0, grown(before.bytes_written, failed.bytes_written));
+    TEST_ASSERT_EQUAL_UINT32(first, grown(before.dropped, failed.dropped));
+    TEST_ASSERT_EQUAL_size_t(0, failed.unflushed);
+
+    // Each failed flush counts again.
+    pl::append("pl lost to a second failed write");
+    const size_t second = status_now().unflushed;
+    TEST_ASSERT_FALSE(pl::try_flush().has_value());
+    const auto again = status_now();
+    TEST_ASSERT_EQUAL_UINT32(before.write_failures + 2, again.write_failures);
+    TEST_ASSERT_EQUAL_UINT32(first + second, grown(before.dropped, again.dropped));
+
+    // A flush that succeeds counts its bytes, and no failure.
+    raw->fail_writes(false);
+    const uint32_t head = internal::rtc_ring().head;
+    pl::append("pl stored after the failures");
+    const size_t added = appended_since(head);
+    TEST_ASSERT_TRUE(pl::try_flush().has_value());
+    const auto stored = status_now();
+    TEST_ASSERT_EQUAL_UINT32(before.write_failures + 2, stored.write_failures);
+    TEST_ASSERT_EQUAL_UINT32(added, grown(before.bytes_written, stored.bytes_written));
+    TEST_ASSERT_EQUAL_UINT32(first + second, grown(before.dropped, stored.dropped));
+
+    // A flush after an overrun makes two appends, the `dropped` entry and the lines, and each
+    // failure counts. The loss stays counted when its entry isn't written, and the lines that the
+    // flush didn't write are counted with it.
+    const std::string filler(60, 'o');
+    constexpr int lines = 2 * CONFIG_IDFXX_PERSISTENT_LOG_RTC_RING_SIZE / 64;
+    for (int i = 0; i < lines; ++i) {
+        pl::append("pl status failed overrun " + std::to_string(i) + " " + filler);
+    }
+    const auto overrun = status_now();
+    const uint32_t pending = grown(stored.dropped, overrun.dropped);
+    TEST_ASSERT_GREATER_THAN_UINT32(0, pending);
+    raw->fail_writes(true);
+    TEST_ASSERT_FALSE(pl::try_flush().has_value());
+    raw->fail_writes(false);
+    const auto lost = status_now();
+    TEST_ASSERT_EQUAL_UINT32(stored.write_failures + 2, lost.write_failures);
+    TEST_ASSERT_EQUAL_UINT32(pending + overrun.unflushed, grown(stored.dropped, lost.dropped));
+    TEST_ASSERT_EQUAL_UINT32(0, grown(stored.bytes_written, lost.bytes_written));
+    stop_checked();
+}
+
+TEST_CASE("persistent_log status keeps the dropped bytes across a clear", "[persistent_log]") {
+    start_clean(quiet_config());
+    const auto before = status_now();
+    const std::string filler(60, 'o');
+    constexpr int lines = 2 * CONFIG_IDFXX_PERSISTENT_LOG_RTC_RING_SIZE / 64;
+    for (int i = 0; i < lines; ++i) {
+        pl::append("pl status cleared overrun " + std::to_string(i) + " " + filler);
+    }
+    const auto overrun = status_now();
+    const uint32_t pending = grown(before.dropped, overrun.dropped);
+    TEST_ASSERT_GREATER_THAN_UINT32(0, pending);
+    // The clear empties the ring, and the bytes that it dropped stay counted. The lines that the
+    // clear removes are not counted.
+    TEST_ASSERT_TRUE(pl::try_clear().has_value());
+    const auto cleared = status_now();
+    TEST_ASSERT_EQUAL_size_t(0, cleared.unflushed);
+    TEST_ASSERT_EQUAL_UINT32(pending, grown(before.dropped, cleared.dropped));
+    // A flush after the clear reports nothing more.
+    pl::append("pl after the clear");
+    TEST_ASSERT_TRUE(pl::try_flush().has_value());
+    TEST_ASSERT_EQUAL_UINT32(pending, grown(before.dropped, status_now().dropped));
+    TEST_ASSERT_EQUAL_size_t(0, reported_drop(read_all()));
+    stop_checked();
+}
+
+TEST_CASE("persistent_log started is true while the log takes lines", "[persistent_log]") {
+    idfxx::test::run_after_each_test(stop_log);
+    (void)pl::try_stop();
+    TEST_ASSERT_FALSE(pl::started());
+    started_probe probe;
+    auto c = quiet_config();
+    c.storage = std::make_unique<started_probe_store>(8, 1024, probe);
+    c.faults = std::nullopt;
+    TEST_ASSERT_TRUE(pl::try_start(std::move(c)).has_value());
+    // Start opens the log before the log takes lines.
+    TEST_ASSERT_GREATER_THAN_size_t(0, probe.calls);
+    TEST_ASSERT_FALSE(probe.started);
+    TEST_ASSERT_TRUE(pl::started());
+
+    // Stop's final flush writes once the log no longer takes lines.
+    pl::append("pl written by the final flush");
+    probe = {};
+    stop_checked();
+    TEST_ASSERT_GREATER_THAN_size_t(0, probe.calls);
+    TEST_ASSERT_FALSE(probe.started);
+    TEST_ASSERT_FALSE(pl::started());
+    TEST_ASSERT_TRUE(fails_with(pl::try_status(), idfxx::errc::invalid_state));
+}
+
+#ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
+TEST_CASE("persistent_log status throws what try_status returns", "[persistent_log]") {
+    idfxx::test::run_after_each_test(stop_log);
+    (void)pl::try_stop();
+    bool threw = false;
+    try {
+        (void)pl::status();
+    } catch (const std::system_error& e) {
+        threw = e.code() == idfxx::errc::invalid_state;
+    }
+    TEST_ASSERT_TRUE(threw);
+    start_clean(quiet_config());
+    const auto st = pl::status();
+    TEST_ASSERT_EQUAL_UINT32(7, st.boot);
+    stop_checked();
+}
+#endif

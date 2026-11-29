@@ -510,6 +510,37 @@ TEST_CASE("flash_log moves on from a record a power cut tore", "[persistent_log]
     TEST_ASSERT_EQUAL_size_t(0, store.overwrites());
 }
 
+TEST_CASE("flash_log gives the part of a failed append that is in the log", "[persistent_log]") {
+    ram_sector_store store(8, small_sector);
+    auto flash = open_log(store);
+    // A whole append gives all of its text.
+    size_t appended = 0;
+    const std::string first = lines(0, 3);
+    TEST_ASSERT_TRUE(flash.try_append(first, appended).has_value());
+    TEST_ASSERT_EQUAL_size_t(first.size(), appended);
+
+    // Text that takes several records, with the power cut in the second sector. The records
+    // before the cut are in the log.
+    const std::string text = lines(100, 60);
+    store.cut_after(small_sector);
+    TEST_ASSERT_FALSE(flash.try_append(text, appended).has_value());
+    store.restore_power();
+    TEST_ASSERT_GREATER_THAN_size_t(0, appended);
+    TEST_ASSERT_LESS_THAN_size_t(text.size(), appended);
+    // The reader ends the line that the torn record cut.
+    std::string kept = first + text.substr(0, appended);
+    if (!kept.ends_with('\n')) {
+        kept += '\n';
+    }
+    assert_same(kept, read_all(open_log(store)));
+
+    // An append that fails before it writes anything gives 0.
+    store.cut_after(0);
+    TEST_ASSERT_FALSE(flash.try_append(text, appended).has_value());
+    store.restore_power();
+    TEST_ASSERT_EQUAL_size_t(0, appended);
+}
+
 TEST_CASE("flash_log reads on from a torn record at the start of a line", "[persistent_log]") {
     for (size_t chunk : {1, 3, 7, 64}) {
         ram_sector_store store(8, small_sector);

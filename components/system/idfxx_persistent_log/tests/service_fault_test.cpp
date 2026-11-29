@@ -190,6 +190,24 @@ TEST_CASE("persistent_log fault calls need fault slots", "[persistent_log]") {
     TEST_ASSERT_TRUE(fails_with(pl::try_fault_count(), idfxx::errc::not_supported));
 }
 
+TEST_CASE("persistent_log status reports the stored faults", "[persistent_log]") {
+    start_clean();
+    auto st = pl::try_status();
+    TEST_ASSERT_TRUE(st.has_value());
+    TEST_ASSERT_EQUAL_size_t(0, st->faults);
+    TEST_ASSERT_EQUAL_size_t(pl::fault_config{}.slot_count, st->fault_slots);
+    record("pl_status");
+    record("pl_status");
+    st = pl::try_status();
+    TEST_ASSERT_TRUE(st.has_value());
+    TEST_ASSERT_EQUAL_size_t(2, st->faults);
+    TEST_ASSERT_EQUAL_size_t(count(), st->faults);
+    TEST_ASSERT_TRUE(pl::try_clear_faults().has_value());
+    st = pl::try_status();
+    TEST_ASSERT_TRUE(st.has_value());
+    TEST_ASSERT_EQUAL_size_t(0, st->faults);
+}
+
 TEST_CASE("persistent_log record_fault refuses a bad kind, and logs nothing", "[persistent_log]") {
     start_clean();
     for (std::string_view kind :

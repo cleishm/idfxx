@@ -264,12 +264,51 @@ size_t ring_unflushed() noexcept {
     return n;
 }
 
+// What the next flush would find in the ring: the bytes that it would write, and the bytes lost
+// that no flush has reported yet.
+struct ring_counts {
+    size_t unflushed = 0;
+    uint32_t lost = 0;
+};
+
+// Returns what count_ring() returns. Call it with s_ring_lock held.
+ring_counts count_ring_locked() noexcept {
+    if (!s_ring.valid()) {
+        // A flush counts what a ring that isn't valid holds as lost (see flush_locked()).
+        return {.lost = static_cast<uint32_t>(std::min(s_ring.unflushed(), ring_size))};
+    }
+    return {.unflushed = s_ring.unflushed(), .lost = s_ring.dropped - s_ring.dropped_at_flush};
+}
+
+ring_counts count_ring() noexcept {
+    portENTER_CRITICAL_SAFE(&s_ring_lock);
+    const ring_counts c = count_ring_locked();
+    portEXIT_CRITICAL_SAFE(&s_ring_lock);
+    return c;
+}
+
+// Counts in RTC memory bytes of lines that were lost before they reached flash. Call it with
+// s_flash held.
+void count_dropped(uint64_t lost) noexcept {
+    if (lost > 0) {
+        s_rtc.counters.dropped.add(lost);
+        internal::seal(s_rtc.counters);
+    }
+}
+
 size_t stamp(std::span<char> out);
 
-// Appends text to the log in flash, and logs an error if the append fails. Call it with s_flash
-// held.
-idfxx::result<void> append_to_log(std::string_view text) {
-    auto written = s_log->try_append(text);
+// Appends text to the log in flash, and counts in RTC memory the bytes that reached flash. If the
+// append fails, it counts the failure, and logs an error. @p appended is set to the number of
+// bytes at the start of @p text that reached flash, which is all of them on success. Call it with
+// s_flash held.
+idfxx::result<void> append_to_log(std::string_view text, size_t& appended) {
+    auto written = s_log->try_append(text, appended);
+    s_rtc.counters.bytes_written.add(appended);
+    if (!written) {
+        ++s_rtc.counters.write_failures;
+    }
+    internal::seal(s_rtc.counters);
     if (!written) {
         ESP_LOGE(
             TAG,
@@ -293,7 +332,8 @@ idfxx::result<void> append_loss(uint64_t lost) {
         static_cast<unsigned long>(std::min<uint64_t>(lost, std::numeric_limits<uint32_t>::max()))
     );
     n += printed(m, sizeof s_loss_line - n);
-    return append_to_log({s_loss_line, n});
+    size_t appended = 0;
+    return append_to_log({s_loss_line, n}, appended);
 }
 
 // Copies the ring's pending bytes @p p to the start of s_flush_buffer, and returns the number of
@@ -337,12 +377,19 @@ idfxx::result<void> flush_locked() {
         // bytes in a separate line. The lines after it that start with a tab continue its entry, so
         // they are left out and counted with it.
         from = detail::entry_start([](size_t i) { return s_flush_buffer[i]; }, 0, size, false);
-        written = append_loss(uint64_t{p.lost} + from);
+        // The ring has marked the loss as reported, so it is counted now, whether or not the line
+        // that reports it is written.
+        const uint64_t lost = uint64_t{p.lost} + from;
+        count_dropped(lost);
+        written = append_loss(lost);
     }
     if (from < size) {
-        auto appended = append_to_log({s_flush_buffer + from, size - from});
+        size_t appended = 0;
+        auto lines = append_to_log({s_flush_buffer + from, size - from}, appended);
+        // The ring has marked the bytes as flushed, so the bytes that didn't reach flash are lost.
+        count_dropped(size - from - appended);
         if (written) {
-            written = appended;
+            written = lines;
         }
     }
     save_hint();
@@ -1617,9 +1664,15 @@ internal::rtc_state& internal::rtc() noexcept {
 void internal::check_rtc(bool deep_sleep_wake) noexcept {
     (void)keep_or_reset(s_rtc.hint);
     (void)keep_or_reset(s_rtc.faults);
-    const bool counted = keep_or_reset(s_rtc.wake);
-    s_rtc.wake.wake = counted && deep_sleep_wake ? s_rtc.wake.wake + 1 : 0;
+    (void)keep_or_reset(s_rtc.counters);
+    const bool woke = keep_or_reset(s_rtc.wake) && deep_sleep_wake;
+    s_rtc.wake.wake = woke ? s_rtc.wake.wake + 1 : 0;
     internal::seal(s_rtc.wake);
+    // The counts cover the same boot as the wake count, so they are cleared with it.
+    if (!woke) {
+        std::memset(&s_rtc.counters, 0, sizeof s_rtc.counters);
+        internal::seal(s_rtc.counters);
+    }
 }
 
 // =============================================================================
@@ -1644,6 +1697,10 @@ idfxx::result<void> try_stop() {
         return idfxx::error(idfxx::errc::invalid_state);
     }
     return shut_down(true);
+}
+
+bool started() noexcept {
+    return s_running.load();
 }
 
 void append(std::string_view text) noexcept {
@@ -1906,9 +1963,13 @@ idfxx::result<void> try_clear() {
     // copy_newest_in_memory() returns them. The ring is emptied before the flash is cleared, even
     // though a failed clear then loses its lines. Lines are kept without s_flash, so emptying the
     // ring afterward would drop the lines kept while the flash was erased.
+    // The bytes lost that no flush has reported are counted before the ring forgets them. The
+    // unflushed lines are cleared, not lost, so they are not counted.
     portENTER_CRITICAL_SAFE(&s_ring_lock);
+    const uint32_t lost = count_ring_locked().lost;
     s_ring.reset();
     portEXIT_CRITICAL_SAFE(&s_ring_lock);
+    count_dropped(lost);
     auto cleared = s_log->try_clear();
     save_hint();
     return cleared;
@@ -2096,6 +2157,35 @@ idfxx::result<size_t> try_fault_count() {
         return idfxx::error(open.error());
     }
     return s_faults->try_count();
+}
+
+idfxx::result<log_status> try_status() {
+    flash_lock lock;
+    if (!s_log) {
+        return idfxx::error(idfxx::errc::invalid_state);
+    }
+    log_status st{
+        .boot = s_boot,
+        .wake = s_wake,
+        .log_size = s_log_region->size(),
+        .rtc_ring_size = ring_size,
+    };
+    if (s_faults) {
+        auto n = s_faults->try_count();
+        if (!n) {
+            return idfxx::error(n.error());
+        }
+        st.fault_slots = s_faults->slots();
+        st.fault_slot_size = s_faults->slot_size();
+        st.faults = *n;
+    }
+    const ring_counts ring = count_ring();
+    const auto& counters = s_rtc.counters;
+    st.unflushed = ring.unflushed;
+    st.bytes_written = counters.bytes_written.value();
+    st.dropped = counters.dropped.value() + ring.lost;
+    st.write_failures = counters.write_failures;
+    return st;
 }
 
 } // namespace idfxx::persistent_log

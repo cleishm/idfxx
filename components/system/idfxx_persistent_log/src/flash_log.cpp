@@ -456,6 +456,12 @@ idfxx::result<void> flash_log::_write_record(size_t at, std::string_view text) {
 }
 
 idfxx::result<void> flash_log::try_append(std::string_view text) {
+    size_t appended = 0;
+    return try_append(text, appended);
+}
+
+idfxx::result<void> flash_log::try_append(std::string_view text, size_t& appended) {
+    appended = 0;
     if (text.empty()) {
         return {};
     }
@@ -489,6 +495,7 @@ idfxx::result<void> flash_log::try_append(std::string_view text) {
             return r;
         }
         _offset += static_cast<uint32_t>(record_span(n));
+        appended += n;
         text.remove_prefix(n);
     }
     return {};

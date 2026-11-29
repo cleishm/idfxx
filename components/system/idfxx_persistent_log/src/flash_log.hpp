@@ -194,6 +194,41 @@ public:
 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
     /**
+     * @brief Appends text to the log, and gives the number of its bytes that are in the log.
+     *
+     * It appends as @ref append(std::string_view) does.
+     *
+     * @param text     The bytes to append. They may be any bytes, though the log is meant for
+     *                 text.
+     * @param appended Set to the number of bytes at the start of @p text that are in the log in
+     *                 whole records. It is set before the function returns or throws. It is the
+     *                 size of @p text when the append succeeds. It doesn't count the newline
+     *                 that ends the last line first (see the note on @ref append).
+     *
+     * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
+     * @throws std::system_error with the store's error if a read, write or erase fails.
+     */
+    void append(std::string_view text, size_t& appended) { unwrap(try_append(text, appended)); }
+#endif
+
+    /**
+     * @brief Appends text to the log, and gives the number of its bytes that are in the log.
+     *
+     * It appends as @ref try_append(std::string_view) does.
+     *
+     * @param text     The bytes to append. They may be any bytes, though the log is meant for
+     *                 text.
+     * @param appended Set to the number of bytes at the start of @p text that are in the log in
+     *                 whole records. It is set before the function returns. It is the size of
+     *                 @p text when the append succeeds. It doesn't count the newline that ends
+     *                 the last line first (see the note on @ref try_append(std::string_view)).
+     *
+     * @return Success, or the store's error.
+     */
+    [[nodiscard]] idfxx::result<void> try_append(std::string_view text, size_t& appended);
+
+#ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
+    /**
      * @brief Ends the last line, if it was cut short.
      *
      * A power cut can come between the appends that make up a line. It can also tear the header

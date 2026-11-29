@@ -536,7 +536,7 @@ The ring holds log text that is waiting to be written to flash. Its size `N` is
 
 The indices count modulo the largest multiple of `N` that is at most 2^32.
 
-The other state is in three RTC records. An RTC record is not a record of the log. Each RTC
+The other state is in four RTC records. An RTC record is not a record of the log. Each RTC
 record ends with a CRC-32 (as in [Byte order and CRC](#byte-order-and-crc)) of the words before it.
 An RTC record with a wrong magic, a wrong CRC, a flag greater than 1, or a bit set in
 `reset_kinds` above bit 6 is not valid. The device sets such an RTC record to zeros, and then
@@ -547,6 +547,7 @@ writes its magic and its CRC.
 | Hint | `0x31484C50` (`PLH1`) | `magic`, `has_hint` (0 or 1), `sector_size`, `size` (the log region's size in bytes), `sector`, `offset`, `seq`, `crc` |
 | Wake | `0x31574C50` (`PLW1`) | `magic`, `wake` (the wake count), `crc` |
 | Fault | `0x31464C50` (`PLF1`) | `magic`, `has_core_dump_crc` (0 or 1), `core_dump_crc`, `recording` (0 or 1), `reset_kinds`, the suppressed fault kinds, `crc` |
+| Counter | `0x31434C50` (`PLC1`) | `magic`, `bytes_written_low`, `bytes_written_high`, `dropped_low`, `dropped_high`, `write_failures`, `crc` |
 
 The hint holds the position of the log's writer: the head sector, the offset of the next record
 in that sector (the sector size when the next record goes in a new sector), and the head's sequence
@@ -558,6 +559,16 @@ still matches it.
 suppressed kinds of the reset faults, one bit for each kind: bit 0 is `panic`, then
 `interrupt_watchdog`, `task_watchdog`, `watchdog`, `brownout`, `power_glitch`, and bit 6 is
 `cpu_lockup`. A set bit means that the kind is suppressed.
+
+The counter record holds the counts that the device reports in its status. Each of
+`bytes_written` and `dropped` is a `u64` held as two `u32` words, the low word first.
+`bytes_written` is the number of bytes of log entry text that reached the log region in whole
+records. Record headers and padding are not counted. `dropped` is the number of bytes of log text
+that were lost before they reached the log region. It counts a loss when a flush reports it, and
+when a clear discards it before a flush reports it. It also counts the bytes that a failed flush
+didn't write. `write_failures` is the number of appends to the log region that failed. When the
+device sets the wake count to 0, it also sets the counts to 0. So the counts cover the wakes since
+the last reset that isn't a wake from deep sleep.
 
 The suppressed fault kinds hold the other suppressed kinds. They are
 `CONFIG_IDFXX_PERSISTENT_LOG_SUPPRESSED_FAULTS` pairs of `kind` and `order`, then `next_order`.
