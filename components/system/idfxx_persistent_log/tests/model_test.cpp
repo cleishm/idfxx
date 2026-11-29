@@ -37,7 +37,6 @@
 #include "../src/rtc.hpp"
 #include "../src/sector_store.hpp"
 #include "../src/service.hpp"
-#include "entry_helpers.hpp"
 #include "idfxx/persistent_log"
 #include "qemu_log_cache.hpp"
 #include "sdkconfig.h"
@@ -52,11 +51,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <format>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -182,8 +183,9 @@ struct model {
     // The run number that each entry's id carries.
     uint32_t run = 0;
     // The entries since the last clear, except those that no read can return again. They are in
-    // order of `n` and of `flush`.
-    std::vector<entry> entries;
+    // order of `n` and of `flush`. A deque holds them, so that they never need one large free
+    // block of the heap.
+    std::deque<entry> entries;
     // The flush attempts of the run from `base` on, indexed by attempt number minus `base`. The
     // entries since the last flush attempt are in the ring.
     std::vector<flush_attempt> flushes;
@@ -737,6 +739,13 @@ verdict check(std::string_view text, const model& m, uint32_t done) {
         v.error = "the read doesn't end with a newline";
         return v;
     }
+    // Each line that starts with a stamp starts a token. The tokens are reserved first, so that
+    // the vector doesn't grow in steps.
+    size_t stamped = 0;
+    for (size_t at = 0; at < text.size(); at = text.find('\n', at) + 1) {
+        stamped += text[at] >= '0' && text[at] <= '9' ? 1 : 0;
+    }
+    v.tokens.reserve(stamped);
     for (size_t at = 0; at < text.size();) {
         const size_t end = text.find('\n', at);
         const char c = text[at];
@@ -884,20 +893,41 @@ verdict check(std::string_view text, const model& m, uint32_t done) {
 }
 
 // The read with a token taken out, doubled, or, for a marker, with its count changed by `by`.
+// Each is built in one string that is reserved to its size, so that it takes one block of the
+// heap.
 std::string without_token(std::string_view text, const token& t) {
-    return std::string(text.substr(0, t.at)) + std::string(text.substr(t.at + t.size));
+    std::string out;
+    out.reserve(text.size() - t.size);
+    out.append(text.substr(0, t.at));
+    out.append(text.substr(t.at + t.size));
+    return out;
 }
 
 std::string doubled(std::string_view text, const token& t) {
-    return std::string(text.substr(0, t.at + t.size)) + std::string(text.substr(t.at, t.size)) +
-        std::string(text.substr(t.at + t.size));
+    std::string out;
+    out.reserve(text.size() + t.size);
+    out.append(text.substr(0, t.at + t.size));
+    out.append(text.substr(t.at, t.size));
+    out.append(text.substr(t.at + t.size));
+    return out;
 }
 
 std::string recounted(std::string_view text, const token& t, int by) {
-    const std::string line = std::string(t.text.substr(0, t.text.size() - t.body.size())) +
-        std::string(marker_head) + std::to_string(static_cast<int64_t>(t.count) + by) +
-        std::string(marker_tail) + "\n";
-    return std::string(text.substr(0, t.at)) + line + std::string(text.substr(t.at + t.size));
+    const std::string count = std::to_string(static_cast<int64_t>(t.count) + by);
+    const std::string_view head = t.text.substr(0, t.text.size() - t.body.size());
+    std::string out;
+    out.reserve(
+        text.size() - t.size + head.size() + marker_head.size() + count.size() +
+        marker_tail.size() + 1
+    );
+    out.append(text.substr(0, t.at));
+    out.append(head);
+    out.append(marker_head);
+    out.append(count);
+    out.append(marker_tail);
+    out += '\n';
+    out.append(text.substr(t.at + t.size));
+    return out;
 }
 
 // =============================================================================
@@ -1083,6 +1113,9 @@ struct faults_model {
     [[nodiscard]] size_t room() const { return slot_size - 512; }
 };
 
+// The most bytes of the last full read that a run keeps for a failure's report.
+constexpr size_t last_read_most = 2048;
+
 struct run {
     uint32_t seed = 0;
     prng rng{0};
@@ -1101,8 +1134,11 @@ struct run {
     // can take.
     uint64_t pending_lo = 0;
     uint64_t pending_hi = 0;
-    // The last full read checked, for a failure's report.
+    // The end of the last full read checked, for a failure's report. It holds at most
+    // `last_read_most` bytes, from the start of a line.
     std::string last_read;
+    // The size of the last full read checked.
+    size_t last_read_size = 0;
     // The number of sectors that the log has. The fault slots, if any, take the rest.
     size_t log_sectors = 0;
     faults_model f;
@@ -1175,11 +1211,20 @@ struct run {
             static_cast<long long>(f.ms_hi)
         );
     }
-    std::printf(
-        "---- last full read (%u bytes) ----\n%s---- end ----\n",
-        unsigned(r.last_read.size()),
-        r.last_read.c_str()
-    );
+    if (r.last_read.size() < r.last_read_size) {
+        std::printf(
+            "---- last full read (%u bytes), its last %u bytes ----\n%s---- end ----\n",
+            unsigned(r.last_read_size),
+            unsigned(r.last_read.size()),
+            r.last_read.c_str()
+        );
+    } else {
+        std::printf(
+            "---- last full read (%u bytes) ----\n%s---- end ----\n",
+            unsigned(r.last_read_size),
+            r.last_read.c_str()
+        );
+    }
     // The store's sectors as stored, when they aren't encrypted.
     if (!r.encrypted) {
         const auto bytes = r.ram->bytes();
@@ -1445,6 +1490,18 @@ void stop_op(run& r, outcome out = outcome::ok) {
     expect(r, ok || out == outcome::lost, "try_stop failed");
 }
 
+// Keeps the end of a full read for a failure's report: the lines that start in its last
+// `last_read_most` bytes. The string keeps its capacity, so that a read doesn't allocate a copy.
+void keep_tail(run& r, std::string_view text) {
+    size_t from = 0;
+    if (text.size() > last_read_most) {
+        from = text.find('\n', text.size() - last_read_most - 1) + 1;
+    }
+    r.last_read.reserve(last_read_most);
+    r.last_read.assign(text.substr(from));
+    r.last_read_size = text.size();
+}
+
 // Checks a read, then checks that the checker rejects it with a kept entry taken out, doubled, or
 // a marker's count off by one. Returns the id of the last entry kept, or -1.
 int64_t check_read(run& r, const std::string& text, bool full) {
@@ -1477,6 +1534,7 @@ int64_t check_read(run& r, const std::string& text, bool full) {
         }
         if (v.kept > 0) {
             std::vector<size_t> kept;
+            kept.reserve(v.kept);
             for (size_t i = 0; i < v.tokens.size(); ++i) {
                 if (is(v.tokens[i], token::kept)) {
                     kept.push_back(i);
@@ -1497,7 +1555,7 @@ int64_t check_read(run& r, const std::string& text, bool full) {
 
     // Nothing earlier than the read's start can be read again.
     if (full) {
-        r.last_read = text;
+        keep_tail(r, text);
         const uint32_t below = v.lowest_flush;
         std::erase_if(r.m.entries, [below](const entry& e) { return e.flush < below; });
         r.m.floor = std::max(r.m.floor, below);
@@ -1515,9 +1573,11 @@ std::string formatted(const pl::entry& e) {
 #endif
 }
 
-// The stored text of each entry that a reader returns.
-std::vector<std::string> stored_entries(run& r, pl::entry_reader& entries) {
+// The stored text of each entry that a reader returns. `expected` is the number of entries that
+// the reader should return, which the vector reserves.
+std::vector<std::string> stored_entries(run& r, pl::entry_reader& entries, size_t expected) {
     std::vector<std::string> out;
+    out.reserve(expected);
     pl::entry e;
     while (true) {
         auto more = entries.try_next(e);
@@ -1547,34 +1607,55 @@ pl::entry parsed(const std::string& stored) {
 // newlines that the text doesn't have. No entry in a run is that long, and the check also checks
 // that.
 void check_entries(run& r, std::string_view text, const std::vector<std::string>& entries) {
-    std::string joined;
-    for (const auto& stored : entries) {
+    // The entries, joined, are compared with the text a byte at a time, so that the check makes
+    // no copy of either. A copy of a long read needs a large free block, which the heap may not
+    // have.
+    size_t at = 0;
+    bool at_line = true;
+    // The text's next byte that isn't part of an empty line, or nothing at the text's end.
+    auto next_wanted = [&]() -> std::optional<char> {
+        while (at < text.size()) {
+            const char c = text[at++];
+            if (at_line && c == '\n') {
+                ++s_tally.empty_lines;
+                continue;
+            }
+            at_line = c == '\n';
+            return c;
+        }
+        return std::nullopt;
+    };
+    auto differ = [&](size_t entry) {
+        fail(
+            r,
+            "the entries, joined, differ from the text at entry " + std::to_string(entry) +
+                ", text offset " + std::to_string(at),
+            text
+        );
+    };
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const std::string& stored = entries[i];
         const pl::entry e = parsed(stored);
         const std::string one = formatted(e);
         expect(r, one == stored, "an entry formats as other than it is stored");
         expect(r, one.size() < pl::max_entry_size, "an entry is longer than the longest entry");
-        joined += one;
-        joined += '\n';
+        if (i > 0 && next_wanted() != '\n') {
+            differ(i);
+        }
+        for (char c : one) {
+            if (next_wanted() != c) {
+                differ(i);
+            }
+        }
         ++s_tally.entries;
     }
-    if (!joined.empty()) {
-        joined.pop_back();
-    }
-    std::string want;
-    bool at_line = true;
-    for (char c : text) {
-        if (at_line && c == '\n') {
-            ++s_tally.empty_lines;
-            continue;
+    // Only the newline at the text's end, and empty lines, may follow the last entry.
+    if (auto c = next_wanted(); c == '\n') {
+        if (next_wanted()) {
+            differ(entries.size());
         }
-        want += c;
-        at_line = c == '\n';
-    }
-    if (!want.empty() && want.back() == '\n') {
-        want.pop_back();
-    }
-    if (joined != want) {
-        fail(r, "the entries, joined, differ from the text: " + joined, text);
+    } else if (c) {
+        differ(entries.size());
     }
 
     std::string_view rest = text;
@@ -1603,7 +1684,8 @@ void check_newest(run& r, const std::vector<std::string>& all) {
     for (size_t count : counts) {
         auto newest = pl::try_read_newest(count);
         expect(r, newest.has_value(), "try_read_newest failed");
-        if (stored_entries(r, *newest) != pl::testing::last_of(all, count)) {
+        const auto want = std::span(all).last(std::min(count, all.size()));
+        if (!std::ranges::equal(stored_entries(r, *newest, want.size()), want)) {
             fail(r, "read_newest(" + std::to_string(count) + ") isn't the newest entries");
         }
         ++s_tally.newest_reads;
@@ -1615,7 +1697,10 @@ int64_t read_op(run& r) {
     auto reader = pl::try_read_text();
     end_flush(r, f, outcome::ok);
     expect(r, reader.has_value(), "try_read_text failed");
+    // The text is reserved to the size of the log's sectors, so that a long read doesn't grow in
+    // steps, each of which needs the old block and one about twice its size at once.
     std::string text;
+    text.reserve(r.log_sectors * r.sector_size);
     {
         std::vector<char> buf(512);
         bool short_seen = false;
@@ -1638,9 +1723,14 @@ int64_t read_op(run& r) {
     // log since, so the entry readers read the same log. They and their entries are freed before
     // the text is checked, because the check needs memory of its own.
     {
+        size_t count = 0;
+        std::string_view rest = text;
+        for (pl::entry e; pl::next_entry(rest, e);) {
+            ++count;
+        }
         auto entries = pl::try_read();
         expect(r, entries.has_value(), "try_read failed");
-        const auto all = stored_entries(r, *entries);
+        const auto all = stored_entries(r, *entries, count);
         check_entries(r, text, all);
         if (r.rng.chance(10)) {
             check_newest(r, all);

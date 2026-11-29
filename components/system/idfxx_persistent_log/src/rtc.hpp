@@ -61,19 +61,32 @@ struct wake_record {
     uint32_t crc;
 };
 
-/// The state for the fault layer. It holds the CRC of the image of the last core dump that was
-/// taken, and the memory of the faults whose repeats are suppressed, with room for
-/// CONFIG_IDFXX_PERSISTENT_LOG_SUPPRESSED_FAULTS kinds.
+/// The number of reset kinds that are faults. Each has a bit of its own in
+/// fault_record::reset_kinds.
+inline constexpr size_t fault_reset_count = 7;
+
+/// The state for the fault layer. It holds:
+/// - the CRC of the image of the last core dump that was taken,
+/// - whether a fault is being recorded,
+/// - the suppressed kinds of the resets that are faults, as one bit for each kind,
+/// - the memory of the other suppressed kinds, with room for
+///   CONFIG_IDFXX_PERSISTENT_LOG_SUPPRESSED_FAULTS kinds.
 ///
 /// The CRC is one of two notes of the last dump taken. The fault store's entries in flash hold the
 /// other, which is kept across a power cycle. A fault that is suppressed as a repeat writes nothing
 /// to flash, so a dump taken only by a suppressed repeat is noted only here.
+///
+/// The service sets `recording` before it records a fault, and clears it once the record ends. So
+/// when a start finds it set, the previous boot reset while it recorded a fault.
 struct fault_record {
     static constexpr uint32_t record_magic = 0x31464c50; // "PLF1"
 
     uint32_t magic;
     uint32_t has_core_dump_crc;
     uint32_t core_dump_crc;
+    uint32_t recording;
+    // Bit i is set when the kind of the i-th reset that is a fault is suppressed.
+    uint32_t reset_kinds;
     fault_memory<CONFIG_IDFXX_PERSISTENT_LOG_SUPPRESSED_FAULTS> suppressed;
     // The CRC of the words before it.
     uint32_t crc;
@@ -123,7 +136,8 @@ inline bool valid(const wake_record& r) noexcept {
 }
 
 inline bool valid(const fault_record& r) noexcept {
-    return sealed(r) && r.has_core_dump_crc <= 1;
+    return sealed(r) && r.has_core_dump_crc <= 1 && r.recording <= 1 &&
+        r.reset_kinds < (uint32_t{1} << fault_reset_count);
 }
 
 /// The service's records in RTC memory. The tests change them while the log is stopped.

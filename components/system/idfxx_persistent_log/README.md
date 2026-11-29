@@ -349,9 +349,13 @@ as it was written is listed with `damaged()` set.
   taking the log's lock. When the kind is suppressed, it takes the log's lock to forget the kind.
   It may therefore wait for a flush or a fault record in progress, for up to about one slot erase.
 - **Suppressed kinds are kept in RTC memory.** RTC memory holds up to
-  `CONFIG_IDFXX_PERSISTENT_LOG_SUPPRESSED_FAULTS` suppressed kinds (8 by default). When all of
-  them are in use, the kind recorded longest ago is forgotten, and its next fault is recorded
-  again. Deep sleep and resets keep the suppressed kinds. A power cut, a start that finds them
+  `CONFIG_IDFXX_PERSISTENT_LOG_SUPPRESSED_FAULTS` suppressed kinds (8 by default), other than the
+  kinds of the reset faults. When all of them are in use, the kind recorded longest ago is
+  forgotten, and its next fault is recorded again. The kinds of the reset faults (`panic`,
+  `interrupt_watchdog`, `task_watchdog`, `watchdog`, `brownout`, `power_glitch`, `cpu_lockup`)
+  are kept apart from these kinds. Each of them has a place of its own, whether `start()` or
+  `record_fault()` suppressed it. So they never replace other kinds, and other kinds never replace
+  them. Deep sleep and resets keep the suppressed kinds. A power cut, a start that finds them
   invalid, and `clear_faults()` forget them.
 - **Reset faults are stamped when `start()` finds them.** The first `start()` of a boot records a
   reset caused by a fault (`panic`, `interrupt_watchdog`, `task_watchdog`, `watchdog`, `brownout`,
@@ -361,21 +365,40 @@ as it was written is listed with `damaged()` set.
   same place or another). A repeat only logs `W persistent_log: fault repeat kind=<kind> <detail>`,
   until a reset that isn't caused by a fault. A deep-sleep wake adds nothing. Any other reset logs
   `I persistent_log: reset reason=<name>` and lifts the suppression of the reset faults' kinds.
-- **Core dumps add detail.** With `CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH` (ELF format) and a
-  `coredump` partition, the fault recorded for a panic or watchdog reset gets the task, program
-  counter and backtrace from the core dump. On RISC-V, the backtrace holds only the PC and return
-  address. The dump is used only if it is complete, comes from the running build, and has not been
-  used before. The log remembers the last dump it used in the fault store in flash, so this holds
-  across a power cycle and a clear of the faults. The fault's detail is the panic reason (an
-  abort's or the task watchdog's). Without a panic reason, the detail is the exception's cause and
-  address, and for a panic also its PC (`exccause=28 excvaddr=0x00000000 pc=0x42001234`, or on
-  RISC-V `mcause=… mtval=… pc=…`). The dump is never erased. Both the fault store in flash and RTC
-  memory record that the dump has been used. A dump whose fault was suppressed as a repeat is
-  recorded only in RTC memory. So after RTC memory is lost (a power cycle), a later panic or
-  watchdog reset that wrote no new dump can take its details from that dump. The same can happen
-  after RTC memory is lost if the fault store holds no entry. That is the case when the fault store
-  was never written, when it was erased, or when it has a single slot and power was cut while that
-  slot was rewritten.
+- **A reset during a fault record is not recorded.** While `record_fault()` or `start()` records
+  a fault, RTC memory notes that a fault is being recorded. A reset during the record, such as a
+  panic or a watchdog reset that the record causes, leaves the note set. The next `start()` finds
+  the note and clears it. If that reset is caused by a fault, `start()` doesn't record it, because
+  recording it again can cause the same reset at every boot. `start()` doesn't read the core dump.
+  It suppresses the reset's kind, and it logs
+  `W persistent_log: fault not recorded kind=<kind> the previous boot reset while recording a fault`.
+  Any other reset is handled as usual.
+- **Core dumps add detail.** With `CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH` and a `coredump`
+  partition, the fault recorded for a panic or watchdog reset gets the task, program counter and
+  backtrace from the core dump. On ESP-IDF 5.5, the core dump must use the ELF format
+  (`CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF`, the default). From ESP-IDF 6.0, ELF is the only format.
+  On RISC-V, the backtrace holds only the PC and return address. The dump is used only if it is
+  complete, comes from the running build, and has not been used before. The log remembers the last
+  dump it used in the fault store in flash, so this holds across a power cycle and a clear of the
+  faults. The fault's detail is the panic reason (an abort's or the task watchdog's). Without a
+  panic reason, the detail is the exception's cause and address, and for a panic also its PC
+  (`exccause=28 excvaddr=0x00000000 pc=0x42001234`, or on RISC-V `mcause=… mtval=… pc=…`). The
+  dump is never erased. Both the fault store in flash and RTC memory record that the dump has been
+  used. A dump whose fault was suppressed as a repeat is recorded only in RTC memory. So after RTC
+  memory is lost (a power cycle), a later panic or watchdog reset that wrote no new dump can take
+  its details from that dump. The same can happen after RTC memory is lost if the fault store holds
+  no entry. That is the case when the fault store was never written, when it was erased, or when it
+  has a single slot and power was cut while that slot was rewritten.
+- **Put the `coredump` partition in flash that can be mapped.** The log reads the dump's summary
+  and panic reason through a memory mapping of the `coredump` partition. ESP-IDF's
+  `esp_core_dump_get_summary()` and `esp_core_dump_get_panic_reason()` map the partition with
+  `esp_partition_mmap()`. With quad flash larger than 16 MiB, ESP-IDF maps only the first 16 MiB
+  by default, so place the partition in the first 16 MiB. On ESP32-S3, ESP-IDF can map octal flash
+  above 16 MiB. On ESP32-S3, the experimental option `CONFIG_BOOTLOADER_CACHE_32BIT_ADDR_QUAD_FLASH`
+  lets it map quad flash above 16 MiB too.
+- **Fault slots add to the time of each start.** With fault slots, every `start()` reads the
+  header of every fault slot. This includes the start after a wake from deep sleep. So each slot
+  adds to the time that `start()` takes.
 - **Readers stay valid.** An `entry_reader`, `text_reader` or `fault_reader` can be kept while the
   log is written, flushed or cleared, and any task can call it. A reader ends where the log (or the
   list of faults) ended when the reader was created. A `fault_reader` leaves out a fault that is

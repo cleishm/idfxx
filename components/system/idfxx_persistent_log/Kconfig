@@ -77,5 +77,7 @@ menu "IDFXX persistent log"
         help
             The maximum number of fault kinds with suppressed repeats that RTC memory holds at the
             same time. RTC memory holds these kinds so that a repeat of a suppressed fault is not
-            recorded again.
+            recorded again. The kinds of the reset faults (panic, interrupt_watchdog,
+            task_watchdog, watchdog, brownout, power_glitch and cpu_lockup) are not counted. RTC
+            memory keeps them apart, each in a place of its own.
 endmenu

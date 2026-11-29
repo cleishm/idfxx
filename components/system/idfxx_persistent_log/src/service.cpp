@@ -757,6 +757,44 @@ private:
 // Faults
 // =============================================================================
 
+// idfxx::reset_reason's enumerator names, by value.
+constexpr std::array<std::string_view, 16> reset_names = {
+    "unknown",
+    "power_on",
+    "external",
+    "software",
+    "panic",
+    "interrupt_watchdog",
+    "task_watchdog",
+    "watchdog",
+    "deep_sleep",
+    "brownout",
+    "sdio",
+    "usb",
+    "jtag",
+    "efuse",
+    "power_glitch",
+    "cpu_lockup",
+};
+static_assert(static_cast<int>(idfxx::reset_reason::panic) == 4);
+static_assert(static_cast<int>(idfxx::reset_reason::deep_sleep) == 8);
+static_assert(static_cast<int>(idfxx::reset_reason::cpu_lockup) == 15);
+
+// The resets that are faults. Each is recorded as a fault whose kind is the reset's name, with its
+// repeats suppressed. The suppression of the kind of the i-th reset is bit i of
+// fault_record::reset_kinds.
+constexpr std::array<idfxx::reset_reason, internal::fault_reset_count> fault_resets = {
+    idfxx::reset_reason::panic,
+    idfxx::reset_reason::interrupt_watchdog,
+    idfxx::reset_reason::task_watchdog,
+    idfxx::reset_reason::watchdog,
+    idfxx::reset_reason::brownout,
+    idfxx::reset_reason::power_glitch,
+    idfxx::reset_reason::cpu_lockup,
+};
+// Each entry is given, so none is left as the array's default.
+static_assert(std::ranges::find(fault_resets, idfxx::reset_reason::unknown) == fault_resets.end());
+
 // The heads of the log entries that faults add. Each head is followed by the kind and, after a
 // space, the kept detail, as in "E persistent_log: fault kind=<kind> <detail>".
 constexpr std::string_view fault_head = "E persistent_log: fault kind=";
@@ -939,6 +977,78 @@ uint32_t kind_crc(std::string_view kind) noexcept {
     return crc != 0 ? crc : 1;
 }
 
+// The bit that suppresses @p kind in fault_record::reset_kinds, when @p kind is the name of a reset
+// that is a fault. It is 0 for any other kind.
+uint32_t reset_kind_bit(std::string_view kind) noexcept {
+    for (size_t i = 0; i < fault_resets.size(); ++i) {
+        if (reset_names[static_cast<size_t>(fault_resets[i])] == kind) {
+            return uint32_t{1} << i;
+        }
+    }
+    return 0;
+}
+
+// Whether @p kind is suppressed. The kind of a reset that is a fault is suppressed by its bit in
+// fault_record::reset_kinds. Every other kind is suppressed by an entry in
+// fault_record::suppressed. This reads single words only, so it may be called without s_flash, as
+// fault_memory::holds may.
+bool is_suppressed(std::string_view kind) noexcept {
+    if (const uint32_t bit = reset_kind_bit(kind); bit != 0) {
+        return (s_rtc.faults.reset_kinds & bit) != 0;
+    }
+    return s_rtc.faults.suppressed.holds(kind_crc(kind));
+}
+
+// Suppresses @p kind. The caller seals s_rtc.faults. Call it with s_flash held.
+void suppress(std::string_view kind) noexcept {
+    if (const uint32_t bit = reset_kind_bit(kind); bit != 0) {
+        s_rtc.faults.reset_kinds |= bit;
+    } else {
+        s_rtc.faults.suppressed.remember(kind_crc(kind));
+    }
+}
+
+// Lifts the suppression of @p kind. Returns true if the kind was suppressed. The caller seals
+// s_rtc.faults. Call it with s_flash held.
+bool unsuppress(std::string_view kind) noexcept {
+    if (const uint32_t bit = reset_kind_bit(kind); bit != 0) {
+        const bool was = (s_rtc.faults.reset_kinds & bit) != 0;
+        s_rtc.faults.reset_kinds &= ~bit;
+        return was;
+    }
+    return s_rtc.faults.suppressed.forget(kind_crc(kind));
+}
+
+// Notes in RTC memory that a fault is being recorded, for as long as the guard exists. When it is
+// created, it sets fault_record::recording and seals the record. When it is destroyed, on every
+// path out of the record, it clears the flag and seals the record again. If the flag is already
+// set, the guard does nothing. Then either another guard has set the flag, or the previous boot
+// reset while it recorded a fault, and take_reset() has not yet handled that. In both cases, the
+// flag stays set until the code that set it clears it. Use it with s_flash held.
+class recording_guard {
+public:
+    recording_guard() noexcept
+        : _set(s_rtc.faults.recording == 0) {
+        if (_set) {
+            s_rtc.faults.recording = 1;
+            internal::seal(s_rtc.faults);
+        }
+    }
+
+    ~recording_guard() {
+        if (_set) {
+            s_rtc.faults.recording = 0;
+            internal::seal(s_rtc.faults);
+        }
+    }
+
+    recording_guard(const recording_guard&) = delete;
+    recording_guard& operator=(const recording_guard&) = delete;
+
+private:
+    bool _set;
+};
+
 // Records a fault of a kind that recordable_kind() accepts, with @p what as its kept detail, unless
 // its kind is suppressed. Once the fault is recorded, this suppresses its kind if
 // @p suppress_repeats is true. If storing the fault fails, this adds an entry that says that the
@@ -949,9 +1059,7 @@ idfxx::result<bool> record_unless_repeat_locked(
     bool suppress_repeats,
     const fault_place* place = nullptr
 ) {
-    const uint32_t kc = kind_crc(kind);
-    auto& memory = s_rtc.faults.suppressed;
-    if (memory.repeats(kc)) {
+    if (is_suppressed(kind)) {
         keep_fault_line(now(), repeat_head, kind, what);
         return false;
     }
@@ -962,7 +1070,7 @@ idfxx::result<bool> record_unless_repeat_locked(
         return idfxx::error(recorded.error());
     }
     if (suppress_repeats) {
-        memory.remember(kc);
+        suppress(kind);
         internal::seal(s_rtc.faults);
     }
     return true;
@@ -980,7 +1088,8 @@ idfxx::result<void> faults_open() {
 }
 
 // The work that every form of try_record_fault does. It makes the checks that every fault call
-// makes, then records the fault.
+// makes, then records the fault. While it records the fault, RTC memory notes that a fault is being
+// recorded. So if the record causes a fault reset, the next boot does not record that reset.
 idfxx::result<bool>
 record_fault_checked(std::string_view kind, std::string_view detail, bool suppress_repeats) {
     flash_lock lock;
@@ -990,47 +1099,13 @@ record_fault_checked(std::string_view kind, std::string_view detail, bool suppre
     if (!recordable_kind(kind)) {
         return idfxx::error(idfxx::errc::invalid_arg);
     }
+    recording_guard recording;
     return record_unless_repeat_locked(kind, kept_detail(detail), suppress_repeats);
 }
 
 // =============================================================================
 // The reset before start
 // =============================================================================
-
-// idfxx::reset_reason's enumerator names, by value.
-constexpr std::array<std::string_view, 16> reset_names = {
-    "unknown",
-    "power_on",
-    "external",
-    "software",
-    "panic",
-    "interrupt_watchdog",
-    "task_watchdog",
-    "watchdog",
-    "deep_sleep",
-    "brownout",
-    "sdio",
-    "usb",
-    "jtag",
-    "efuse",
-    "power_glitch",
-    "cpu_lockup",
-};
-static_assert(static_cast<int>(idfxx::reset_reason::panic) == 4);
-static_assert(static_cast<int>(idfxx::reset_reason::deep_sleep) == 8);
-static_assert(static_cast<int>(idfxx::reset_reason::cpu_lockup) == 15);
-
-// The resets that are faults. Each is recorded as a fault whose kind is the reset's name, with its
-// repeats suppressed.
-constexpr std::array<idfxx::reset_reason, 7> fault_resets = {
-    idfxx::reset_reason::panic,
-    idfxx::reset_reason::interrupt_watchdog,
-    idfxx::reset_reason::task_watchdog,
-    idfxx::reset_reason::watchdog,
-    idfxx::reset_reason::brownout,
-    idfxx::reset_reason::power_glitch,
-    idfxx::reset_reason::cpu_lockup,
-};
 
 // The log entry that a reset adds when it isn't recorded as a fault:
 // "I persistent_log: reset reason=<name>".
@@ -1196,8 +1271,10 @@ bool s_reset_taken = false;
 // Records the fault reset @p r as a fault of its kind, with its repeats suppressed and with the
 // detail from a core dump. A recorded fault notes the dump as taken in the fault store. Once the
 // fault is recorded or suppressed as a repeat, this also notes the dump as taken in RTC memory.
+// While it reads the dump and records the fault, RTC memory notes that a fault is being recorded.
 // Call it with s_flash held and with the fault store open.
 void record_reset_fault(idfxx::reset_reason r) {
+    recording_guard recording;
     const reset_name name = name_of(r);
     const auto dump = take_dump(r);
     const fault_place place = dump ? dump->place() : fault_place{};
@@ -1228,13 +1305,48 @@ void record_reset_fault(idfxx::reset_reason r) {
 // measured on esp32s3 in QEMU. This size leaves more than 1.5 KiB to spare.
 constexpr size_t reset_task_stack = 7168;
 
+// The detail of the entry that a fault reset adds when the previous boot reset while it recorded a
+// fault: "W persistent_log: fault not recorded kind=<name> <detail>".
+constexpr std::string_view interrupted_detail = "the previous boot reset while recording a fault";
+
+// Handles a reset that occurred while a fault was being recorded, as RTC memory notes. It clears
+// the note. A fault reset is then not recorded, because recording it can cause the same reset at
+// every boot. Its kind is suppressed instead, and an entry says that it is not recorded. Returns
+// true if it handled the reset in this way, and false when the reset is to be taken as usual. Call
+// it with s_flash held.
+bool take_interrupted_record(idfxx::reset_reason r) {
+    if (s_rtc.faults.recording == 0) {
+        return false;
+    }
+    s_rtc.faults.recording = 0;
+    // Without fault slots, a fault reset is not recorded, so it is only logged by name as usual.
+    if (!is_fault_reset(r) || !s_faults) {
+        internal::seal(s_rtc.faults);
+        return false;
+    }
+    const reset_name name = name_of(r);
+    suppress(name.view());
+    internal::seal(s_rtc.faults);
+    keep_fault_line(now(), not_recorded_head, name.view(), interrupted_detail);
+    return true;
+}
+
 // Takes the reset before this boot into account. Start calls it once per boot, guarded by
 // s_reset_taken. A fault reset is recorded as a fault of its kind, with its repeats suppressed and
-// with the detail from a core dump. A deep-sleep reset adds nothing. Any other reset adds an entry
-// with its name, and lifts the suppression of the fault resets' kinds. Call it with s_lifecycle
-// held and the log open, but without s_flash, because it takes s_flash itself.
+// with the detail from a core dump, unless the previous boot reset while it recorded a fault (see
+// take_interrupted_record()). A deep-sleep reset adds nothing. Any other reset adds an entry with
+// its name, and lifts the suppression of the fault resets' kinds. Call it with s_lifecycle held and
+// the log open, but without s_flash, because it takes s_flash itself.
 [[gnu::noinline]] void take_reset() {
     const idfxx::reset_reason r = internal::reset_hooks().reason();
+    // This checks first without the lock, because the check reads a single word, and the flag is
+    // almost never set. So a start after a wake from deep sleep doesn't take the lock here.
+    if (s_rtc.faults.recording != 0) {
+        flash_lock lock;
+        if (take_interrupted_record(r)) {
+            return;
+        }
+    }
     if (r == idfxx::reset_reason::deep_sleep) {
         return;
     }
@@ -1279,11 +1391,8 @@ constexpr size_t reset_task_stack = 7168;
     if (is_fault_reset(r)) {
         return;
     }
-    bool forgot = false;
-    for (const auto k : fault_resets) {
-        forgot = s_rtc.faults.suppressed.forget(kind_crc(name_of(k).view())) || forgot;
-    }
-    if (forgot) {
+    if (s_rtc.faults.reset_kinds != 0) {
+        s_rtc.faults.reset_kinds = 0;
         internal::seal(s_rtc.faults);
     }
 }
@@ -1954,14 +2063,13 @@ void lift_suppression(std::string_view kind) noexcept {
     if (xPortInIsrContext() || !s_running.load()) {
         return;
     }
-    // This checks first without the lock, because the check reads only a word per slot, and most
-    // kinds are not remembered.
-    const uint32_t kc = kind_crc(kind);
-    if (!s_rtc.faults.suppressed.holds(kc)) {
+    // This checks first without the lock, because the check reads only single words, and most
+    // kinds are not suppressed.
+    if (!is_suppressed(kind)) {
         return;
     }
     flash_lock lock;
-    if (!s_log || !s_rtc.faults.suppressed.forget(kc)) {
+    if (!s_log || !unsuppress(kind)) {
         return;
     }
     internal::seal(s_rtc.faults);
@@ -1977,6 +2085,7 @@ idfxx::result<void> try_clear_faults() {
     // middle may have erased the record of a remembered fault. Forgetting first leaves no kind
     // remembered, so each fault is recorded again.
     s_rtc.faults.suppressed.clear();
+    s_rtc.faults.reset_kinds = 0;
     internal::seal(s_rtc.faults);
     return s_faults->try_clear();
 }

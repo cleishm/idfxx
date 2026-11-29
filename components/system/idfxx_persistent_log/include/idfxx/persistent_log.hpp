@@ -618,7 +618,9 @@ struct fault_config {
     /// The size of each slot. Must be a multiple of the storage's sector size, and more than 512
     /// bytes.
     size_t slot_size = 8 * 1024;
-    /// The number of slots. Must be at least 1.
+    /// The number of slots. Must be at least 1. Every @ref start reads the header of every slot,
+    /// including the start after a wake from deep sleep. So each slot adds to the time of each
+    /// start.
     size_t slot_count = 4;
 };
 
@@ -1239,14 +1241,15 @@ private:
  *   The fault's boot count, wake count and times are those of the start that found the reset. The
  *   lines in its context keep their own stamps.
  *   After a panic or a watchdog reset, the fault can also take information from a core dump, if
- *   the app stores core dumps in flash (`CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH`, in ELF form). The
- *   dump must be complete, from this build, and not used before. The log remembers the last dump
- *   it used in the fault store in flash, so this holds across a power cycle and a clear of the
- *   faults. The fault then takes its task, program counter and backtrace from the dump (on
- *   RISC-V, the program counter and return address). The dump also provides the fault's detail,
- *   which is the panic reason if there is one (an abort's or the task watchdog's). Otherwise, the
- *   detail is the exception's cause and address, and for a panic also its program counter
- *   (`exccause=<n> excvaddr=0x<hex> pc=0x<hex>`, or on RISC-V
+ *   the app stores core dumps in flash (`CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH`). On ESP-IDF 5.5,
+ *   the core dump must use the ELF format (`CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF`, the default).
+ *   From ESP-IDF 6.0, ELF is the only format. The dump must be complete, from this build, and not
+ *   used before. The log remembers the last dump it used in the fault store in flash, so this
+ *   holds across a power cycle and a clear of the faults. The fault then takes its task, program
+ *   counter and backtrace from the dump (on RISC-V, the program counter and return address). The
+ *   dump also provides the fault's detail, which is the panic reason if there is one (an abort's
+ *   or the task watchdog's). Otherwise, the detail is the exception's cause and address, and for a
+ *   panic also its program counter (`exccause=<n> excvaddr=0x<hex> pc=0x<hex>`, or on RISC-V
  *   `mcause=0x<hex> mtval=0x<hex> pc=0x<hex>`). The dump is left in flash, and both the fault
  *   store in flash and RTC memory record that it has been used.
  *   A dump whose fault was suppressed as a repeat is recorded only in RTC memory. So after RTC
@@ -1254,6 +1257,13 @@ private:
  *   take its details from that dump. The same can happen after RTC memory is lost if the fault
  *   store holds no entry. That is the case when the fault store was never written, when it was
  *   erased, or when it has a single slot and power was cut while that slot was rewritten.
+ *   While this function or @ref record_fault records a fault, RTC memory notes that a fault is
+ *   being recorded. A reset during the record, such as a panic or a watchdog reset that the
+ *   record causes, leaves the note set. The next start finds the note and clears it. If that
+ *   reset is a fault, it is not recorded, because recording it again can cause the same reset at
+ *   every boot. The core dump is not read. The reset's kind is suppressed, and the entry
+ *   `W persistent_log: fault not recorded kind=<kind> <detail>` is added, with the detail
+ *   `the previous boot reset while recording a fault`. Any other reset is handled as below.
  * - A wake from deep sleep adds no entry. The wake count in the stamps shows it.
  * - Any other reset adds the entry `I persistent_log: reset reason=<name>`, with `unknown_<n>` as
  *   the name of a value that `idfxx::reset_reason` doesn't name. It also lifts the suppression of
@@ -1326,14 +1336,15 @@ void start(config cfg = {});
  *   The fault's boot count, wake count and times are those of the start that found the reset. The
  *   lines in its context keep their own stamps.
  *   After a panic or a watchdog reset, the fault can also take information from a core dump, if
- *   the app stores core dumps in flash (`CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH`, in ELF form). The
- *   dump must be complete, from this build, and not used before. The log remembers the last dump
- *   it used in the fault store in flash, so this holds across a power cycle and a clear of the
- *   faults. The fault then takes its task, program counter and backtrace from the dump (on
- *   RISC-V, the program counter and return address). The dump also provides the fault's detail,
- *   which is the panic reason if there is one (an abort's or the task watchdog's). Otherwise, the
- *   detail is the exception's cause and address, and for a panic also its program counter
- *   (`exccause=<n> excvaddr=0x<hex> pc=0x<hex>`, or on RISC-V
+ *   the app stores core dumps in flash (`CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH`). On ESP-IDF 5.5,
+ *   the core dump must use the ELF format (`CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF`, the default).
+ *   From ESP-IDF 6.0, ELF is the only format. The dump must be complete, from this build, and not
+ *   used before. The log remembers the last dump it used in the fault store in flash, so this
+ *   holds across a power cycle and a clear of the faults. The fault then takes its task, program
+ *   counter and backtrace from the dump (on RISC-V, the program counter and return address). The
+ *   dump also provides the fault's detail, which is the panic reason if there is one (an abort's
+ *   or the task watchdog's). Otherwise, the detail is the exception's cause and address, and for a
+ *   panic also its program counter (`exccause=<n> excvaddr=0x<hex> pc=0x<hex>`, or on RISC-V
  *   `mcause=0x<hex> mtval=0x<hex> pc=0x<hex>`). The dump is left in flash, and both the fault
  *   store in flash and RTC memory record that it has been used.
  *   A dump whose fault was suppressed as a repeat is recorded only in RTC memory. So after RTC
@@ -1341,6 +1352,13 @@ void start(config cfg = {});
  *   take its details from that dump. The same can happen after RTC memory is lost if the fault
  *   store holds no entry. That is the case when the fault store was never written, when it was
  *   erased, or when it has a single slot and power was cut while that slot was rewritten.
+ *   While this function or @ref try_record_fault records a fault, RTC memory notes that a fault
+ *   is being recorded. A reset during the record, such as a panic or a watchdog reset that the
+ *   record causes, leaves the note set. The next start finds the note and clears it. If that
+ *   reset is a fault, it is not recorded, because recording it again can cause the same reset at
+ *   every boot. The core dump is not read. The reset's kind is suppressed, and the entry
+ *   `W persistent_log: fault not recorded kind=<kind> <detail>` is added, with the detail
+ *   `the previous boot reset while recording a fault`. Any other reset is handled as below.
  * - A wake from deep sleep adds no entry. The wake count in the stamps shows it.
  * - Any other reset adds the entry `I persistent_log: reset reason=<name>`, with `unknown_<n>` as
  *   the name of a value that `idfxx::reset_reason` doesn't name. It also lifts the suppression of
@@ -2442,11 +2460,15 @@ struct suppress_repeats_t {
  * suppression of the kind. To record different failure modes separately, give each mode its own
  * kind (such as `sd_mount` and `sd_read`).
  *
- * Up to `CONFIG_IDFXX_PERSISTENT_LOG_SUPPRESSED_FAULTS` kinds can be suppressed at once. When that
- * many kinds are suppressed, a new kind replaces the kind that was recorded longest ago, and the
- * next fault of the replaced kind is recorded again. Suppressed kinds survive deep sleep and a
- * reset. All of them are forgotten after a power cut, when a start finds that the RTC memory
- * holding them is invalid, or when @ref clear_faults is called.
+ * Up to `CONFIG_IDFXX_PERSISTENT_LOG_SUPPRESSED_FAULTS` kinds, other than the kinds of the reset
+ * faults, can be suppressed at once. When that many kinds are suppressed, a new kind replaces the
+ * kind that was recorded longest ago, and the next fault of the replaced kind is recorded again.
+ * The kinds of the reset faults that @ref start records (`panic`, `interrupt_watchdog`,
+ * `task_watchdog`, `watchdog`, `brownout`, `power_glitch` and `cpu_lockup`) are kept apart from
+ * these kinds. Each of them has a place of its own, whether @ref start or @ref record_fault
+ * suppressed it. So they never replace other kinds, and other kinds never replace them. Suppressed
+ * kinds survive deep sleep and a reset. All of them are forgotten after a power cut, when a start
+ * finds that the RTC memory holding them is invalid, or when @ref clear_faults is called.
  */
 inline constexpr suppress_repeats_t suppress_repeats{suppress_repeats_t::_key::token};
 
@@ -2466,6 +2488,9 @@ inline constexpr suppress_repeats_t suppress_repeats{suppress_repeats_t::_key::t
  *
  * If storing the fault fails, this function then adds the entry
  * `W persistent_log: fault not recorded kind=<kind>`.
+ *
+ * While it records the fault, RTC memory notes that a fault is being recorded. If a reset occurs
+ * during the record, the next @ref start doesn't record that reset as a fault.
  *
  * Once every slot is in use, each new fault overwrites the oldest fault.
  *
@@ -2512,6 +2537,9 @@ bool record_fault(std::string_view kind, std::string_view detail = {});
  *
  * If storing the fault fails, this function then adds the entry
  * `W persistent_log: fault not recorded kind=<kind>`.
+ *
+ * While it records the fault, RTC memory notes that a fault is being recorded. If a reset occurs
+ * during the record, the next @ref try_start doesn't record that reset as a fault.
  *
  * Once every slot is in use, each new fault overwrites the oldest fault.
  *
@@ -2657,11 +2685,12 @@ bool record_fault(std::string_view kind, suppress_repeats_t tag);
  *
  * If recording a fault with @ref suppress_repeats suppressed the kind, this function forgets the
  * kind, and then adds the entry `I persistent_log: fault suppression lifted kind=<kind>` to the
- * log. It doesn't access flash. When the kind isn't suppressed, it returns immediately without
- * taking the log's lock, so it can be called after every success. When the kind is suppressed, it
- * takes the log's lock to forget the kind, so it may wait for a flush or a fault recording in
- * progress, for up to about the time of one slot erase. Does nothing before @ref start, or when
- * called from an interrupt.
+ * log. The kinds of the reset faults that @ref start suppresses are lifted in the same way. It
+ * doesn't access flash. When the kind isn't suppressed, it returns immediately without taking the
+ * log's lock, so it can be called after every success. When the kind is suppressed, it takes the
+ * log's lock to forget the kind, so it may wait for a flush or a fault recording in progress, for
+ * up to about the time of one slot erase. Does nothing before @ref start, or when called from an
+ * interrupt.
  *
  * @param kind The kind of fault.
  */
