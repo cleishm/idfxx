@@ -284,7 +284,8 @@ std::vector<uint8_t> library_convert(
     const epi_panel_t& panel,
     const image::buffer<>& picture,
     const library_place& place,
-    const epi_intent_t* intent
+    const epi_intent_t* intent,
+    bool skip_color_correction = false
 ) {
     epi_resampler_config_t rc = {};
     rc.src_width = static_cast<uint32_t>(picture.width());
@@ -318,6 +319,7 @@ std::vector<uint8_t> library_convert(
         .intent = intent,
         .width = place.width,
         .height = place.height,
+        .skip_colour_correction = skip_color_correction,
     };
     std::vector<uint8_t> converter_memory(epi_converter_workspace_size(&cc));
     epi_converter_t* converter = nullptr;
@@ -381,9 +383,10 @@ std::vector<uint8_t> library_panel_bytes(
     enum epaper::color_mode mode,
     const image::buffer<>& picture,
     const library_place& place,
-    const epi_intent_t* intent = nullptr
+    const epi_intent_t* intent = nullptr,
+    bool skip_color_correction = false
 ) {
-    const auto codes = library_convert(panel, picture, place, intent);
+    const auto codes = library_convert(panel, picture, place, intent, skip_color_correction);
     switch (mode) {
     case epaper::color_mode::color6:
         return library_pack(panel, EPI_PACK_4BPP, codes, place.width, place.height);
@@ -507,6 +510,7 @@ constexpr epaper::rendering_intent our_intent{
 static_assert(epaper::write_options{}.band_rows == 32);
 static_assert(!epaper::write_options{}.intent.has_value());
 static_assert(!epaper::write_options{}.memory_limit.has_value());
+static_assert(epaper::write_options{}.color_correction);
 static_assert(!std::is_default_constructible_v<epaper::rendering_intent>);
 static_assert(std::is_copy_constructible_v<epaper::calibration>);
 static_assert(std::is_copy_assignable_v<epaper::calibration>);
@@ -767,8 +771,10 @@ TEST_CASE("calibration::make rejects ink codes it cannot map", "[epaper_image]")
 }
 
 TEST_CASE("calibration::make takes a color panel built from measured inks", "[epaper_image]") {
-    // The built-in panel's inks and neutral-cast knots, so its pictures are the expected ones. The knots are those
-    // of the library's tools/panelgen/measurements/el133uf1-neutral-2026-11-05.json.
+    // The built-in panel's inks and neutral-cast knots. The knots are those of the library's
+    // tools/panelgen/measurements/el133uf1-neutral-2026-11-05.json. The built-in panel also has a cast field, which
+    // the library does not publish, so a panel built without one converts as the built-in one does when its
+    // correction of mixed colors is off.
     constexpr epi_neutral_knot_t neutral[] = {
         {36.0f, 0.0f, 0.0f},
         {39.4f, 0.0f, -1.2f},
@@ -785,7 +791,20 @@ TEST_CASE("calibration::make takes a color panel built from measured inks", "[ep
         {91.0f, 0.8f, -2.3f},
         {93.4f, 0.0f, 0.0f},
     };
-    const epi_colour_panel_config_t config{
+    // A small cast field: +10 b* at every node, applied beyond the grid by its nearest edge.
+    static constexpr int16_t offsets[2 * 2 * 2 * 2] = {
+        0, 2560, 0, 2560, 0, 2560, 0, 2560, 0, 2560, 0, 2560, 0, 2560, 0, 2560,
+    };
+    const epi_cast_field_t field{
+        .lstar0 = 50,
+        .a0 = -5,
+        .b0 = -5,
+        .lstar_count = 2,
+        .a_count = 2,
+        .b_count = 2,
+        .offsets = offsets,
+    };
+    epi_colour_panel_config_t config{
         .name = "measured",
         .width = epi_panel_el133uf1.width,
         .height = epi_panel_el133uf1.height,
@@ -799,21 +818,34 @@ TEST_CASE("calibration::make takes a color panel built from measured inks", "[ep
         .progress_ctx = nullptr,
         .neutral = neutral,
         .neutral_count = std::size(neutral),
+        .cast_field = nullptr,
     };
     std::vector<uint8_t> storage(epi_colour_panel_size(&config));
     const epi_panel_t* panel = nullptr;
     TEST_ASSERT_EQUAL_INT(EPI_OK, epi_colour_panel_init(&config, storage.data(), storage.size(), &panel, nullptr));
+    config.cast_field = &field;
+    std::vector<uint8_t> cast_storage(epi_colour_panel_size(&config));
+    const epi_panel_t* cast_panel = nullptr;
+    TEST_ASSERT_EQUAL_INT(
+        EPI_OK, epi_colour_panel_init(&config, cast_storage.data(), cast_storage.size(), &cast_panel, nullptr)
+    );
 
     auto measured = epaper::calibration::make(*panel);
     TEST_ASSERT_TRUE(measured.has_value());
     TEST_ASSERT_TRUE(measured->color_mode() == epaper::color_mode::color6);
     TEST_ASSERT_EQUAL_STRING("measured", measured->name());
     TEST_ASSERT_EQUAL_UINT32(4, measured->presets().size());
+    auto cast = epaper::calibration::make(*cast_panel);
+    TEST_ASSERT_TRUE(cast.has_value());
+    TEST_ASSERT_TRUE(cast->color_mode() == epaper::color_mode::color6);
 
     const auto kind = panel_of<epaper::color6_framebuffer>();
-    // The same inputs under another name: the ID is the built-in one's.
+    // The ID covers the cast field.
     TEST_ASSERT_TRUE(measured->id().has_value());
-    TEST_ASSERT_TRUE(measured->id() == kind.cal->id());
+    TEST_ASSERT_TRUE(cast->id().has_value());
+    TEST_ASSERT_TRUE(measured->id() != kind.cal->id());
+    TEST_ASSERT_TRUE(cast->id() != measured->id());
+    TEST_ASSERT_TRUE(cast->id() != kind.cal->id());
     const auto built_in_inks = kind.cal->inks();
     const auto measured_inks = measured->inks();
     TEST_ASSERT_EQUAL_UINT32(built_in_inks.size(), measured_inks.size());
@@ -821,14 +853,29 @@ TEST_CASE("calibration::make takes a color panel built from measured inks", "[ep
         TEST_ASSERT_EQUAL_UINT8(built_in_inks[i].value, measured_inks[i].value);
     }
 
-    const image::rect target{.x = 16, .y = 8, .width = 48, .height = 32};
-    auto expected = full_size_panel(kind);
-    fake_decoder expected_decoder(source());
-    TEST_ASSERT_TRUE(epaper::try_write_image(expected, *kind.cal, expected_decoder, {.target = target}).has_value());
-    auto display = full_size_panel(kind);
-    fake_decoder decoder(source());
-    TEST_ASSERT_TRUE(epaper::try_write_image(display, *measured, decoder, {.target = target}).has_value());
-    assert_bytes_equal(expected.bytes(), display.bytes());
+    constexpr size_t w = 48, h = 32;
+    const image::rect target{.x = 16, .y = 8, .width = w, .height = h};
+    const auto write = [&](const epaper::calibration& cal, bool correct) {
+        auto display = full_size_panel(kind);
+        fake_decoder decoder(source());
+        TEST_ASSERT_TRUE(
+            epaper::try_write_image(display, cal, decoder, {.target = target}, {.color_correction = correct})
+                .has_value()
+        );
+        return display.bytes();
+    };
+
+    // Without a cast field, the built-in panel's output with its correction off.
+    const auto plain = write(*measured, true);
+    assert_bytes_equal(write(*kind.cal, false), plain);
+    assert_bytes_equal(plain, write(*measured, false));
+
+    // With one, the library's output for that panel, which turning the correction off undoes.
+    const library_place place{.how = library_place::cover, .width = w, .height = h};
+    const auto corrected = write(*cast, true);
+    TEST_ASSERT_TRUE(corrected != plain);
+    assert_bytes_equal(library_panel_bytes(*cast_panel, kind.mode, source(), place), corrected);
+    assert_bytes_equal(plain, write(*cast, false));
 }
 
 TEST_CASE("calibration copies hold their own inks", "[epaper_image]") {
@@ -959,6 +1006,33 @@ TEST_CASE("epaper write_image with each preset's intent matches the library", "[
             TEST_ASSERT_TRUE(r.has_value());
             assert_bytes_equal(expected, display.bytes());
         }
+    }
+}
+
+TEST_CASE("epaper write_image without color_correction matches the library", "[epaper_image]") {
+    constexpr size_t w = 48, h = 32;
+    const auto picture = source();
+    const library_place place{.how = library_place::cover, .width = w, .height = h};
+    for (const auto& kind : all_panels()) {
+        const auto corrected = library_panel_bytes(*kind.library, kind.mode, picture, place);
+        const auto skipped = library_panel_bytes(*kind.library, kind.mode, picture, place, nullptr, true);
+        // Only the EL133UF1 corrects mixed colors, and a noise picture has many of them.
+        if (kind.mode == epaper::color_mode::color6) {
+            TEST_ASSERT_TRUE(skipped != corrected);
+        } else {
+            assert_bytes_equal(corrected, skipped);
+        }
+        auto display = full_size_panel(kind);
+        fake_decoder decoder(source());
+        auto r = epaper::try_write_image(
+            display,
+            *kind.cal,
+            decoder,
+            {.target = image::rect{.x = 16, .y = 8, .width = w, .height = h}},
+            {.color_correction = false}
+        );
+        TEST_ASSERT_TRUE(r.has_value());
+        assert_bytes_equal(skipped, display.bytes());
     }
 }
 
@@ -1661,6 +1735,7 @@ TEST_CASE("epaper write_image memory_limit bounds the renderer, the converter an
         .intent = nullptr,
         .width = 1200,
         .height = 1,
+        .skip_colour_correction = false,
     };
     const size_t one_row = smallest_limit(1);
     TEST_ASSERT_GREATER_THAN_UINT32(epi_converter_workspace_size(&full_width), one_row);

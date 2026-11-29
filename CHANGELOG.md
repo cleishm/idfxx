@@ -31,6 +31,17 @@ component changes.
 - `idfxx_event` `1.0.4` — the docs say that listeners on the system event loop run on the system
   event task, and that its default stack is too small for listeners that format log messages. The
   `event_loop_demo` example sets the stack to 4096.
+- `idfxx_epaper_image` `1.2.0` — requires epaper-image `^0.7.0`, which corrects the tint that the
+  EL133UF1 shows in mixed colors. On the EL133UF1, mixed colors lose a yellow cast, most visibly
+  blues, greens, skies and skin. Grays and the most saturated reds and magentas do not change. The
+  EL133UF1's `calibration::id()` changes, so frames stored for it are no longer current. Its
+  conversion of most photographs takes 1.2 to 1.3 times as long, and of very saturated ones up to
+  1.76 times. Firmware that uses the EL133UF1 calibration takes 22.5 KB more flash. The new
+  `write_options::color_correction` turns the correction off, which gives the earlier output and
+  speed. The GDEY075T7 calibrations do not change. Projects that use epaper-image directly raise
+  their constraint to `^0.7.0`. Code that fills every member of `epi_colour_panel_config_t` or
+  `epi_config_t` by name, such as for `calibration::make`, sets the new `cast_field` and
+  `skip_colour_correction` members, or `-Wmissing-field-initializers` reports them.
 
 ## v2026.11.18
 

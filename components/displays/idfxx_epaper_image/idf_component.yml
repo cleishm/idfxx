@@ -1,4 +1,4 @@
-version: "1.1.0"
+version: "1.2.0"
 description: "Decoded images on ePaper panels and surfaces, in a panel's measured colors, placed, sized and oriented on the screen"
 url: "https://github.com/cleishm/idfxx/tree/main/components/displays/idfxx_epaper_image"
 repository: "https://github.com/cleishm/idfxx.git"
@@ -18,5 +18,5 @@ dependencies:
     public: true
     override_path: ../../displays/idfxx_epaper
   cleishm/epaper-image:
-    version: "^0.6.0"
+    version: "^0.7.0"
     public: true

@@ -77,13 +77,19 @@ size_t band_bytes(enum color_mode mode, size_t width, size_t rows) {
     return 0;
 }
 
-epi_config_t
-converter_config(const calibration& cal, const epi_intent_t* intent, size_t width, size_t height) {
+epi_config_t converter_config(
+    const calibration& cal,
+    const epi_intent_t* intent,
+    size_t width,
+    size_t height,
+    bool color_correction
+) {
     return {
         .panel = &calibration_access::panel(cal),
         .intent = intent,
         .width = static_cast<uint16_t>(width),
         .height = static_cast<uint16_t>(height),
+        .skip_colour_correction = !color_correction,
     };
 }
 
@@ -235,7 +241,8 @@ image_stream::plan(const destination& to, const calibration& cal, const write_op
         const size_t rows = std::min<size_t>(options.band_rows, render.screen_height);
         // Only the presence of an intent matters here.
         const epi_intent_t any_intent{};
-        const epi_config_t config = converter_config(cal, &any_intent, width, 1);
+        const epi_config_t config =
+            converter_config(cal, &any_intent, width, 1, options.color_correction);
         const size_t bytes = sizeof(state) + epi_converter_workspace_size(&config) + width +
             (to.display != nullptr ? band_bytes(mode, width, rows) : 0);
         if (bytes > *options.memory_limit) {
@@ -263,8 +270,13 @@ result<image_stream> image_stream::make(
             .lift = options.intent->lift,
         };
     }
-    const epi_config_t config =
-        converter_config(cal, options.intent ? &intent : nullptr, output.width, output.height);
+    const epi_config_t config = converter_config(
+        cal,
+        options.intent ? &intent : nullptr,
+        output.width,
+        output.height,
+        options.color_correction
+    );
     const size_t workspace_bytes = epi_converter_workspace_size(&config);
     if (workspace_bytes == 0) {
         return error(errc::invalid_arg);

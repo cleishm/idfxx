@@ -12,6 +12,8 @@ oriented on the screen.
   `idfxx::image::placement` describes. By default, the image fills the screen
 - Converts the picture to the panel's inks using a `calibration` of what those inks really look
   like, with error diffusion, in six colors, four grays or black and white
+- Corrects the tint that the EL133UF1 shows in mixed colors. `write_options::color_correction`
+  turns the correction off for a faster conversion
 - Built-in calibrations for the EL133UF1 (reTerminal E1004) and the GDEY075T7 (XIAO EE05), and a
   choice of rendering intents for each
 - Streams to the panel a band of rows at a time, so no whole frame is held in memory and an image
@@ -136,6 +138,7 @@ idfxx::result<void> show(idfxx::epaper::panel& display, idfxx::byte_source auto&
 | `write_options::intent` | The rendering intent. By default, the calibration's first preset. |
 | `write_options::band_rows` | Rows converted between writes to a panel (default 32). Zero is `invalid_arg`. |
 | `write_options::memory_limit` | Optional cap, in bytes, on the memory for rendering, the conversion and the band together. |
+| `write_options::color_correction` | Whether the calibration corrects the tint of mixed colors (default `true`). The conversion is faster without it. Grays are always corrected. |
 | `calibration::el133uf1()`, `gdey075t7_mono()`, `gdey075t7_gray4()` | The built-in calibrations. |
 | `calibration::make(panel)` / `calibration(panel)` | A calibration from a panel of the [`cleishm/epaper-image`](https://components.espressif.com/components/cleishm/epaper-image) library, such as a gray or color panel you have measured. |
 | `calibration::name()`, `width()`, `height()`, `color_mode()` | What the calibration is for. |
@@ -180,9 +183,11 @@ be spared.
   the picture stays exactly where it was placed, and the write extends to the alignment with
   `background`. A framebuffer or other surface has no such rule, whether or not it is written to a
   panel afterward at an aligned position.
-- **Time.** A full EL133UF1 frame takes 70 to 90 s to convert when built with `-O2` at 240 MHz, as
-  measured on the E1004. It takes over twice that with ESP-IDF's default `-Og` at 160 MHz. The
-  refresh takes about 30 s. During the conversion, the task yields for one tick about every half
+- **Time.** With `color_correction` off, a full EL133UF1 frame takes 70 to 90 s to convert when
+  built with `-O2` at 240 MHz, as measured on the E1004. It takes over twice that with ESP-IDF's
+  default `-Og` at 160 MHz. The correction of mixed colors makes the conversion of most photographs
+  take 1.2 to 1.3 times as long, and of very saturated ones up to 1.76 times. The refresh takes
+  about 30 s. During the conversion, the task yields for one tick about every half
   second, so that other tasks and the idle task can run. The task watchdog monitors the idle task.
 - **Memory for the conversion.** About 193 KB for a picture 1200 wide, and about 88 KB for one 800
   wide, plus the band: the picture's width times `band_rows` at 2 pixels a byte in `color6`, 8 a
