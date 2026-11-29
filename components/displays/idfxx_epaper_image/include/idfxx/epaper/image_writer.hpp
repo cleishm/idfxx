@@ -243,7 +243,8 @@ public:
      * value. On panels of 4 and 2 inks, the codes must be 0, 1, 2, 3 and 0, 1,
      * from darkest to lightest.
      *
-     * @param panel The library's panel, which must outlive the calibration.
+     * @param panel The library's panel, which must outlive the calibration. The
+     *        offsets of a color panel's cast field must also outlive it.
      *
      * @return The calibration, or an error.
      * @retval idfxx::errc::invalid_arg The panel has another number of inks, or
@@ -339,11 +340,12 @@ public:
      * Under one @ref renderer::version::current, two calibrations with the same ID
      * convert a picture to the same frame. The ID covers everything that changes
      * the frame: whether the panel is gray or color, its size, each ink's code and
-     * measured color, and the panel's detail blur and neutral-cast correction. The
-     * name, the nominal colors and the presets are not part of it. So a measured
-     * panel built with the built-in one's inputs under another name has the
-     * built-in one's ID. The bytes are opaque: compare
-     * them, but don't rely on how they are computed.
+     * measured color, and the panel's detail blur, neutral-cast correction and
+     * correction of the tint of mixed colors (the library's cast field). The
+     * name, the nominal colors and the presets are not part of it. So a panel
+     * that is built with all of another panel's inputs under another name has the
+     * other panel's ID. The bytes are opaque: compare them, but don't rely on how
+     * they are computed.
      *
      * Paired with @ref renderer::version::current, it tells whether a stored
      * frame is still current.
@@ -401,6 +403,17 @@ struct write_options {
      * no limit.
      */
     std::optional<size_t> memory_limit = std::nullopt;
+    /**
+     * @brief Whether to correct the tint that the panel shows in mixed colors.
+     *
+     * Some color panels show a tint in colors that their inks mix. On the
+     * EL133UF1, the tint is a slight yellow, most visible in blues, greens, skies
+     * and skin. The calibration corrects it while this is `true`. With it `false`,
+     * the conversion is faster and mixed colors keep the tint. Grays are always
+     * corrected. A calibration that has no such correction converts the same way
+     * with either value.
+     */
+    bool color_correction = true;
 };
 
 /** @cond INTERNAL */
