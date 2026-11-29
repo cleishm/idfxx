@@ -1547,34 +1547,55 @@ pl::entry parsed(const std::string& stored) {
 // newlines that the text doesn't have. No entry in a run is that long, and the check also checks
 // that.
 void check_entries(run& r, std::string_view text, const std::vector<std::string>& entries) {
-    std::string joined;
-    for (const auto& stored : entries) {
+    // The entries, joined, are compared with the text a byte at a time, so that the check makes
+    // no copy of either. A copy of a long read needs a large free block, which the heap may not
+    // have.
+    size_t at = 0;
+    bool at_line = true;
+    // The text's next byte that isn't part of an empty line, or nothing at the text's end.
+    auto next_wanted = [&]() -> std::optional<char> {
+        while (at < text.size()) {
+            const char c = text[at++];
+            if (at_line && c == '\n') {
+                ++s_tally.empty_lines;
+                continue;
+            }
+            at_line = c == '\n';
+            return c;
+        }
+        return std::nullopt;
+    };
+    auto differ = [&](size_t entry) {
+        fail(
+            r,
+            "the entries, joined, differ from the text at entry " + std::to_string(entry) +
+                ", text offset " + std::to_string(at),
+            text
+        );
+    };
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const std::string& stored = entries[i];
         const pl::entry e = parsed(stored);
         const std::string one = formatted(e);
         expect(r, one == stored, "an entry formats as other than it is stored");
         expect(r, one.size() < pl::max_entry_size, "an entry is longer than the longest entry");
-        joined += one;
-        joined += '\n';
+        if (i > 0 && next_wanted() != '\n') {
+            differ(i);
+        }
+        for (char c : one) {
+            if (next_wanted() != c) {
+                differ(i);
+            }
+        }
         ++s_tally.entries;
     }
-    if (!joined.empty()) {
-        joined.pop_back();
-    }
-    std::string want;
-    bool at_line = true;
-    for (char c : text) {
-        if (at_line && c == '\n') {
-            ++s_tally.empty_lines;
-            continue;
+    // Only the newline at the text's end, and empty lines, may follow the last entry.
+    if (auto c = next_wanted(); c == '\n') {
+        if (next_wanted()) {
+            differ(entries.size());
         }
-        want += c;
-        at_line = c == '\n';
-    }
-    if (!want.empty() && want.back() == '\n') {
-        want.pop_back();
-    }
-    if (joined != want) {
-        fail(r, "the entries, joined, differ from the text: " + joined, text);
+    } else if (c) {
+        differ(entries.size());
     }
 
     std::string_view rest = text;
