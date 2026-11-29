@@ -12,7 +12,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <sdkconfig.h>
 #include <span>
 #include <string>
@@ -63,19 +62,21 @@ inline std::span<const std::byte> bytes_of(const std::vector<uint8_t>& v) {
     return std::as_bytes(std::span<const uint8_t>{v});
 }
 
-inline std::vector<uint8_t> from_hex(std::string_view hex) {
-    std::vector<uint8_t> out;
-    for (size_t i = 0; i + 1 < hex.size(); i += 2) {
-        out.push_back(static_cast<uint8_t>(std::stoul(std::string(hex.substr(i, 2)), nullptr, 16)));
-    }
+// The bytes of a test vector given as contiguous hex digits. Fails the test if the text is badly
+// formed.
+template<typename T>
+std::vector<T> parse_hex_vector(std::string_view hex) {
+    std::vector<T> out(hex.size() / 2);
+    ok(idfxx::try_parse_hex(hex, out));
     return out;
 }
 
+inline std::vector<uint8_t> from_hex(std::string_view hex) {
+    return parse_hex_vector<uint8_t>(hex);
+}
+
 inline std::vector<std::byte> bytes_from_hex(std::string_view hex) {
-    auto u8 = from_hex(hex);
-    std::vector<std::byte> out(u8.size());
-    std::memcpy(out.data(), u8.data(), u8.size());
-    return out;
+    return parse_hex_vector<std::byte>(hex);
 }
 
 // Asserts that a digest or tag is the expected one (lowercase hex). A function, not inline in each

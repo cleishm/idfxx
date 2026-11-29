@@ -8,13 +8,16 @@
  * @file hex.hpp
  * @brief Hexadecimal text for byte buffers.
  *
- * @defgroup idfxx_core_hex Hex Formatting
+ * @defgroup idfxx_core_hex Hex Formatting and Parsing
  * @ingroup idfxx_core
- * @brief Render byte buffers as hexadecimal text.
+ * @brief Render byte buffers as hexadecimal text, and parse hexadecimal text into bytes.
  *
  * `idfxx::hex` presents any byte buffer accepted by `idfxx::byte_view` as hexadecimal text, two
  * digits per byte, for digests, hardware addresses, identifiers and hex dumps. It works with
- * `std::format` and with `idfxx::to_string`:
+ * `std::format` and with `idfxx::to_string`.
+ *
+ * `idfxx::parse_hex` does the reverse. It reads hexadecimal text, two digits per byte with an
+ * optional separator, into the caller's buffer or into a `std::array`:
  *
  * @code
  * std::array<std::byte, 32> digest = ...;
@@ -23,6 +26,11 @@
  * std::array<uint8_t, 6> mac = ...;
  * auto opts = idfxx::hex_options{.separator = ":", .letter_case = idfxx::hex_case::upper};
  * std::string m = idfxx::to_string(idfxx::hex(mac, opts)); // "AA:BB:CC:DD:EE:FF"
+ *
+ * auto addr = idfxx::parse_hex<6>("AA:BB:CC:DD:EE:FF", ":"); // std::array<std::byte, 6>
+ *
+ * std::array<std::byte, 64> buf;
+ * idfxx::byte_span key = idfxx::parse_hex("000102030405", buf); // the first 6 bytes of buf
  * @endcode
  * @{
  */
@@ -30,8 +38,10 @@
 #include "sdkconfig.h"
 
 #include <idfxx/byte_view>
+#include <idfxx/error>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <string>
 #include <string_view>
@@ -121,6 +131,145 @@ private:
  *         "deadbeef" or "AA:BB:CC:DD:EE:FF".
  */
 [[nodiscard]] std::string to_string(hex h);
+
+#ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
+/**
+ * @headerfile <idfxx/hex>
+ * @brief Parses hexadecimal text into a buffer.
+ *
+ * Each byte is two hex digits, most significant digit first. The digits `a`–`f` can be in either
+ * letter case, and the cases can be mixed. With a non-empty @p separator, the separator appears
+ * exactly once between consecutive bytes, and nowhere else. With an empty @p separator, the
+ * digits are contiguous. Empty text encodes zero bytes.
+ *
+ * The bytes are written to the front of @p out. Bytes of @p out after the returned prefix are not
+ * changed. If parsing fails, the contents of @p out are unspecified.
+ *
+ * Badly formed text fails with `idfxx::errc::invalid_arg`, even if it also encodes too many bytes.
+ *
+ * @param text      The hexadecimal text, such as "deadbeef" or "DE:AD:BE:EF".
+ * @param out       The buffer to fill: any contiguous range of `std::byte` or `uint8_t`. It can be
+ *                  larger than the number of bytes that @p text encodes.
+ * @param separator The text between consecutive bytes, such as `":"` or `" "`. Empty for none.
+ *
+ * @return The prefix of @p out that holds the bytes, in text order.
+ *
+ * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
+ * @throws std::system_error with `idfxx::errc::invalid_arg` if @p text is badly formed, or with
+ *         `idfxx::errc::invalid_size` if @p text encodes more bytes than @p out holds.
+ *
+ * @code
+ * std::array<uint8_t, 16> buf;
+ * auto bytes = idfxx::parse_hex("01:02:03", buf, ":"); // 3 bytes: 0x01, 0x02, 0x03
+ * @endcode
+ */
+[[nodiscard]] byte_span
+parse_hex(std::string_view text, byte_span out, std::string_view separator = {});
+
+/**
+ * @headerfile <idfxx/hex>
+ * @brief Parses hexadecimal text that encodes exactly @p N bytes.
+ *
+ * The text has the same form as for the buffer form of @ref parse_hex. It must encode exactly
+ * @p N bytes.
+ *
+ * Badly formed text fails with `idfxx::errc::invalid_arg`, even if it also encodes the wrong number
+ * of bytes.
+ *
+ * @tparam N The number of bytes that @p text encodes. Must be greater than 0.
+ *
+ * @param text      The hexadecimal text, such as "deadbeef" or "DE:AD:BE:EF".
+ * @param separator The text between consecutive bytes, such as `":"` or `" "`. Empty for none.
+ *
+ * @return The bytes, in text order.
+ *
+ * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
+ * @throws std::system_error with `idfxx::errc::invalid_arg` if @p text is badly formed, or with
+ *         `idfxx::errc::invalid_size` if @p text does not encode exactly @p N bytes. Empty text
+ *         encodes zero bytes, so it fails with this error.
+ *
+ * @code
+ * auto mac = idfxx::parse_hex<6>("aa:bb:cc:01:02:03", ":"); // std::array<std::byte, 6>
+ * @endcode
+ */
+template<size_t N>
+    requires(N > 0)
+[[nodiscard]] std::array<std::byte, N>
+parse_hex(std::string_view text, std::string_view separator = {});
+#endif
+
+/**
+ * @headerfile <idfxx/hex>
+ * @brief Parses hexadecimal text into a buffer.
+ *
+ * Each byte is two hex digits, most significant digit first. The digits `a`–`f` can be in either
+ * letter case, and the cases can be mixed. With a non-empty @p separator, the separator appears
+ * exactly once between consecutive bytes, and nowhere else. With an empty @p separator, the
+ * digits are contiguous. Empty text encodes zero bytes.
+ *
+ * The bytes are written to the front of @p out. Bytes of @p out after the returned prefix are not
+ * changed. If parsing fails, the contents of @p out are unspecified.
+ *
+ * Badly formed text fails with `idfxx::errc::invalid_arg`, even if it also encodes too many bytes.
+ *
+ * @param text      The hexadecimal text, such as "deadbeef" or "DE:AD:BE:EF".
+ * @param out       The buffer to fill: any contiguous range of `std::byte` or `uint8_t`. It can be
+ *                  larger than the number of bytes that @p text encodes.
+ * @param separator The text between consecutive bytes, such as `":"` or `" "`. Empty for none.
+ *
+ * @return The prefix of @p out that holds the bytes, in text order, or an error.
+ * @retval idfxx::errc::invalid_arg @p text is badly formed: a character that is not a hex digit
+ *         where a digit is expected, a byte with only one digit, or a missing, extra or misplaced
+ *         separator.
+ * @retval idfxx::errc::invalid_size @p text encodes more bytes than @p out holds.
+ */
+[[nodiscard]] result<byte_span>
+try_parse_hex(std::string_view text, byte_span out, std::string_view separator = {});
+
+/**
+ * @headerfile <idfxx/hex>
+ * @brief Parses hexadecimal text that encodes exactly @p N bytes.
+ *
+ * The text has the same form as for the buffer form of @ref try_parse_hex. It must encode exactly
+ * @p N bytes.
+ *
+ * Badly formed text fails with `idfxx::errc::invalid_arg`, even if it also encodes the wrong number
+ * of bytes.
+ *
+ * @tparam N The number of bytes that @p text encodes. Must be greater than 0.
+ *
+ * @param text      The hexadecimal text, such as "deadbeef" or "DE:AD:BE:EF".
+ * @param separator The text between consecutive bytes, such as `":"` or `" "`. Empty for none.
+ *
+ * @return The bytes, in text order, or an error.
+ * @retval idfxx::errc::invalid_arg @p text is badly formed: a character that is not a hex digit
+ *         where a digit is expected, a byte with only one digit, or a missing, extra or misplaced
+ *         separator.
+ * @retval idfxx::errc::invalid_size @p text does not encode exactly @p N bytes. Empty text
+ *         encodes zero bytes, so it fails with this error.
+ */
+template<size_t N>
+    requires(N > 0)
+[[nodiscard]] result<std::array<std::byte, N>>
+try_parse_hex(std::string_view text, std::string_view separator = {}) {
+    std::array<std::byte, N> out{};
+    auto r = try_parse_hex(text, out, separator);
+    if (!r) {
+        return error(r.error());
+    }
+    if (r->size() != N) {
+        return error(errc::invalid_size);
+    }
+    return out;
+}
+
+#ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
+template<size_t N>
+    requires(N > 0)
+std::array<std::byte, N> parse_hex(std::string_view text, std::string_view separator) {
+    return unwrap(try_parse_hex<N>(text, separator));
+}
+#endif
 
 /// @cond INTERNAL
 namespace detail {

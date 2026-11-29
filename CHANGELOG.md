@@ -8,6 +8,9 @@ component changes.
 
 ## Unreleased
 
+- `idfxx_core` `1.4.0` — `<idfxx/hex>` parses hexadecimal text with `parse_hex` and
+  `try_parse_hex`. The bytes go into the caller's buffer or into a `std::array`. The text can
+  have a separator between bytes.
 - `idfxx_epaper_el133uf1` `2.1.0` — supports `refresh_mode::fast`. A fast refresh runs the full
   waveform on a faster frame clock. It takes from about 18 s down to 11 s, compared with 25-30 s for
   a full refresh. It runs at one of four `fast_quality` levels. The new
