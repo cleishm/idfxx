@@ -182,13 +182,20 @@ test +components:
         tests="${tests:+$tests;}$c"
     done
     mkdir -p build-test
-    # config/sdkconfig.qemu supplies the values for options that are new to the
-    # filtered set of components. Regenerate the config when config/sdkconfig.qemu
-    # changes.
-    if [ -f build-test/sdkconfig ] && [ config/sdkconfig.qemu -nt build-test/sdkconfig ]; then
-        rm build-test/sdkconfig
+    # The same settings as qemu-build and CI: config/sdkconfig.qemu on top of
+    # config/sdkconfig.defaults and config/sdkconfig.defaults.esp32s3. As defaults files, they
+    # also supply the values for options that are new to the filtered set of components.
+    # Regenerate the config when one of the files changes.
+    if [ -f build-test/sdkconfig ]; then
+        for f in config/sdkconfig.defaults config/sdkconfig.defaults.esp32s3 config/sdkconfig.qemu; do
+            if [ "$f" -nt build-test/sdkconfig ]; then
+                rm build-test/sdkconfig
+                break
+            fi
+        done
     fi
-    args=(-B build-test -D SDKCONFIG="$PWD/build-test/sdkconfig" -D SDKCONFIG_DEFAULTS=config/sdkconfig.qemu)
+    args=(-B build-test -D SDKCONFIG="$PWD/build-test/sdkconfig"
+        -D SDKCONFIG_DEFAULTS="config/sdkconfig.defaults;config/sdkconfig.qemu")
     idf.py "${args[@]}" -D IDF_TARGET=esp32s3 -D IDFXX_TESTS="$tests" build
     idf.py "${args[@]}" merge-bin --format raw --fill-flash-size 4MB -o "$PWD/build-test/qemu_flash.bin"
     just qemu-run build-test 300
