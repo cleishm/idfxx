@@ -19,9 +19,15 @@ namespace yield_test {
 // More than the 500 ms between yields.
 inline constexpr std::chrono::milliseconds past_yield_interval{700};
 
+// Waits without yielding the CPU, for at least the duration and then until the next tick starts.
+// A one-tick yield right after the wait then lasts almost a whole tick, so that a lower-priority
+// task has time to run in it. A yield late in a tick can end before that task runs at all.
 inline void busy_wait(std::chrono::milliseconds duration) {
     const auto start = std::chrono::steady_clock::now();
     while (std::chrono::steady_clock::now() - start < duration) {
+    }
+    const TickType_t tick = xTaskGetTickCount();
+    while (xTaskGetTickCount() == tick) {
     }
 }
 
