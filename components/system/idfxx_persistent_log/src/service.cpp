@@ -26,6 +26,7 @@
 #include <array>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <esp_app_desc.h>
@@ -172,6 +173,8 @@ uint32_t s_wake = 0;
 std::function<std::optional<system_clock::time_point>()> s_wall_clock;
 #ifdef CONFIG_IDFXX_STD_FORMAT
 internal::level_filter s_filter;
+// The filter from capture_config, or null for none.
+decltype(capture_config::filter) s_line_filter = nullptr;
 #endif
 size_t s_threshold = std::numeric_limits<size_t>::max();
 std::atomic<TaskHandle_t> s_writer_handle{nullptr};
@@ -509,12 +512,74 @@ void keep(const char* text, size_t size) noexcept {
 // Capture
 // =============================================================================
 
-// Receives log lines from idfxx::log, and keeps the lines that s_filter passes as entries
-// "<letter> <tag>: <message>", or "<letter> <message>" for a line without a tag. With
-// CONFIG_IDFXX_PERSISTENT_LOG_CAPTURE_ALL_LINES, start adds it with all_lines, so that it receives
-// every ESP-IDF log line. Otherwise, it receives only the lines logged through idfxx::log. Start
-// adds it after everything that keep() reads is set. Stop removes it first, and waits for the calls
-// into it to end before it changes any of those settings.
+// Whether @p view lies inside @p buffer, which has data. A view without data is never inside, so
+// that a default-constructed view always drops the line.
+bool lies_inside(std::string_view view, std::span<const char> buffer) noexcept {
+    if (view.data() == nullptr) {
+        return false;
+    }
+    // The addresses are compared as integers, because the order of pointers into different objects
+    // is unspecified. The size is compared with the bytes after the view's start, so that no sum
+    // can wrap.
+    const auto at = reinterpret_cast<uintptr_t>(view.data());
+    const auto base = reinterpret_cast<uintptr_t>(buffer.data());
+    return at >= base && at - base <= buffer.size() && view.size() <= buffer.size() - (at - base);
+}
+
+// Keeps a captured line as the entry "<letter> <tag>: <message>", or "<letter> <message>" for a
+// line without a tag. The head is the letter and the tag, with the tag shortened to half the
+// longest entry. The message is shortened to the room that the head leaves in the longest entry.
+// Each is shortened at the start of a UTF-8 character. The message is shortened only when it is
+// longer than that room, so that otherwise it is kept unchanged. The pieces are passed to the ring
+// as they are, and are never copied into one line here. It is always inlined, and it takes the
+// views by reference, so that it adds no stack to do_write's frame in ESP-IDF's debug build.
+[[gnu::always_inline]] inline void keep_captured(
+    idfxx::log::level lvl,
+    const std::string_view& tag,
+    const std::string_view& message
+) noexcept {
+    static constexpr char letters[] = "?EWIDV";
+    const auto i = static_cast<size_t>(lvl);
+    const std::array<char, 2> letter = {i < sizeof letters - 1 ? letters[i] : '?', ' '};
+    const std::string_view kept_tag = detail::utf8_prefix(tag, max_line / 2);
+    const std::string_view colon = tag.empty() ? std::string_view{} : std::string_view{": "};
+    const size_t room = max_line - letter.size() - kept_tag.size() - colon.size();
+    const std::string_view kept =
+        message.size() > room ? detail::utf8_prefix(message, room) : message;
+    keep(now(), {std::string_view{letter.data(), letter.size()}, kept_tag, colon, kept});
+}
+
+// Passes a captured line to s_line_filter, and keeps the text that the filter returns as the line's
+// message. The line is dropped when the filter returns std::nullopt, or a view that lies inside
+// neither the message nor the scratch buffer. The scratch buffer is on this function's stack, so
+// the line is kept before this function returns. It is never inlined, so that the scratch buffer
+// is not in do_write's frame when no line filter is set. The buffer is cleared before each call,
+// so that a filter that returns bytes it didn't write can't store what an earlier call left on the
+// stack.
+[[gnu::noinline]] void keep_filtered(
+    idfxx::log::level lvl,
+    const std::string_view& tag,
+    const std::string_view& message
+) noexcept {
+    std::array<char, max_line> scratch{};
+    // A message without data is passed as an empty view of a static string, so that a filter that
+    // returns the message keeps the line with an empty message.
+    static constexpr char empty[] = "";
+    const std::string_view passed =
+        message.data() != nullptr ? message : std::string_view{empty, 0};
+    const std::optional<std::string_view> text = s_line_filter(lvl, tag, passed, scratch);
+    if (!text || (!lies_inside(*text, passed) && !lies_inside(*text, scratch))) {
+        return;
+    }
+    keep_captured(lvl, tag, *text);
+}
+
+// Receives log lines from idfxx::log, and keeps the lines that s_filter passes. If s_line_filter is
+// set, the sink passes each of those lines to it, and keeps the text that it returns. With
+// CONFIG_IDFXX_PERSISTENT_LOG_CAPTURE_ALL_LINES, start adds the sink with all_lines, so that it
+// receives every ESP-IDF log line. Otherwise, it receives only the lines logged through idfxx::log.
+// Start adds it after everything that keep() reads is set. Stop removes it first, and waits for the
+// calls into it to end before it changes any of those settings.
 class capture_sink final : public idfxx::log::sink {
     bool do_wants(idfxx::log::level lvl, std::string_view tag) const noexcept override {
         return !t_busy && s_filter.keeps(lvl, tag);
@@ -528,21 +593,13 @@ class capture_sink final : public idfxx::log::sink {
         if (t_busy) {
             return;
         }
+        // The line filter runs inside the guard, so that a line that it logs is not captured.
         busy_guard quiet;
-        static constexpr char letters[] = "?EWIDV";
-        const auto i = static_cast<size_t>(lvl);
-        const std::array<char, 2> letter = {i < sizeof letters - 1 ? letters[i] : '?', ' '};
-        // The head is the letter and the tag, with the tag shortened to half the longest entry. The
-        // message is shortened to the room that the head leaves in the longest entry. Each is
-        // shortened at the start of a UTF-8 character. The message is shortened only when it is
-        // longer than that room, so that otherwise it is kept unchanged. The pieces are passed to
-        // the ring as they are, and are never copied into one line here.
-        const std::string_view kept_tag = detail::utf8_prefix(tag, max_line / 2);
-        const std::string_view colon = tag.empty() ? std::string_view{} : std::string_view{": "};
-        const size_t room = max_line - letter.size() - kept_tag.size() - colon.size();
-        const std::string_view kept =
-            message.size() > room ? detail::utf8_prefix(message, room) : message;
-        keep(now(), {std::string_view{letter.data(), letter.size()}, kept_tag, colon, kept});
+        if (s_line_filter == nullptr) {
+            keep_captured(lvl, tag, message);
+        } else {
+            keep_filtered(lvl, tag, message);
+        }
     }
 };
 
@@ -792,6 +849,7 @@ idfxx::result<void> shut_down(bool flush) {
     s_wall_clock = {};
 #ifdef CONFIG_IDFXX_STD_FORMAT
     s_filter = {};
+    s_line_filter = nullptr;
 #endif
     s_threshold = std::numeric_limits<size_t>::max();
     s_started = false;
@@ -1586,10 +1644,12 @@ size_t esp_panic_reason(std::span<char>) {
 }
 
 #ifdef CONFIG_IDFXX_STD_FORMAT
-// Sets the capture filter from @p c, and adds the capture sink. Call it with s_lifecycle held. It
-// is never inlined, so that the filter that it makes is not in start_with's frame.
+// Sets the level filter and the line filter from @p c, and adds the capture sink. Call it with
+// s_lifecycle held. It is never inlined, so that the level filter that it makes is not in
+// start_with's frame.
 [[gnu::noinline]] idfxx::result<void> start_capture(const capture_config& c) {
     s_filter = internal::level_filter(c.level, c.tag_levels);
+    s_line_filter = c.filter;
 #ifdef CONFIG_IDFXX_PERSISTENT_LOG_CAPTURE_ALL_LINES
     return idfxx::log::try_add_sink(idfxx::log::all_lines, s_capture);
 #else

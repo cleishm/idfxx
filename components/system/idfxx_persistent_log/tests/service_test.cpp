@@ -41,7 +41,10 @@
 #include <format>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <initializer_list>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <sys/time.h>
@@ -639,6 +642,299 @@ TEST_CASE("persistent_log keeps an idfxx::log line complete", "[persistent_log]"
     TEST_ASSERT_TRUE(contains(entry, " - E pl_whole: pl logger 1\n7."));
     TEST_ASSERT_TRUE(entry.ends_with(" - W pl_whole: pl macro 2\n"));
     TEST_ASSERT_FALSE(contains(entry, "pl logger info"));
+    stop_checked();
+}
+
+namespace {
+
+// The type of capture's filter.
+using line_filter = decltype(pl::capture_config::filter);
+using filtered = std::optional<std::string_view>;
+
+// The number of calls into the filter that a test set. A filter can't capture, so it counts its
+// calls here. Each test that counts the calls sets this to 0 first.
+int s_filter_calls = 0;
+// The number of ASCII bytes before the 3-byte characters that a filter writes into its scratch
+// buffer.
+size_t s_filter_lead = 0;
+// Storage of the filter's own, outside the two buffers that capture passes to it.
+char s_filter_own[16] = "pl own storage";
+
+// Starts the log with the test configuration and `filter`, and sets the count of the filter's calls
+// to 0.
+void start_filtered(line_filter filter) {
+    s_filter_calls = 0;
+    auto c = test_config();
+    c.capture->filter = filter;
+    start_clean(std::move(c));
+}
+
+// The pointer `offset` bytes from `p`, for a view that runs outside a buffer. The address is
+// computed as an integer, because pointer arithmetic can't make a pointer outside the buffer.
+// Capture never reads such a view.
+const char* shifted(const char* p, std::ptrdiff_t offset) {
+    return reinterpret_cast<const char*>(reinterpret_cast<uintptr_t>(p) + offset);
+}
+
+// Copies `pieces`, joined in order, into `scratch`, and stops when `scratch` is full. Returns the
+// text copied.
+std::string_view
+join_into(std::span<char> scratch, std::initializer_list<std::string_view> pieces) {
+    size_t size = 0;
+    for (std::string_view piece : pieces) {
+        const size_t count = std::min(piece.size(), scratch.size() - size);
+        std::copy_n(piece.data(), count, scratch.data() + size);
+        size += count;
+    }
+    return {scratch.data(), size};
+}
+
+} // namespace
+
+TEST_CASE(
+    "persistent_log capture filter drops the lines it returns nullopt for",
+    "[persistent_log]"
+) {
+    start_filtered([](level, std::string_view, std::string_view message, std::span<char>) noexcept
+                       -> filtered {
+        ++s_filter_calls;
+        if (contains(message, "secret")) {
+            return std::nullopt;
+        }
+        return message;
+    });
+    idfxx::log::warn("pl_flt", "pl a secret {}", 1);
+    idfxx::log::warn("pl_flt", "pl plain {}", 2);
+    std::string ring = ring_text();
+    TEST_ASSERT_FALSE(contains(ring, "secret"));
+    TEST_ASSERT_TRUE(contains(ring, " - W pl_flt: pl plain 2\n"));
+    TEST_ASSERT_EQUAL(2, s_filter_calls);
+    stop_checked();
+    // Stop clears the filter, so a start without one keeps each line as it was logged.
+    start_clean();
+    idfxx::log::warn("pl_flt", "pl another secret {}", 3);
+    ring = ring_text();
+    TEST_ASSERT_TRUE(contains(ring, " - W pl_flt: pl another secret 3\n"));
+    TEST_ASSERT_EQUAL(2, s_filter_calls);
+    stop_checked();
+}
+
+TEST_CASE("persistent_log capture filter keeps the message or a part of it", "[persistent_log]") {
+    start_filtered([](level, std::string_view, std::string_view message, std::span<char>) noexcept
+                       -> filtered {
+        // "pl part <a> <b>" keeps only "<a>", from the middle of the message. "pl tail <a>" keeps
+        // "<a>" to the end. Any other message is kept unchanged.
+        if (message.starts_with("pl part ")) {
+            return message.substr(8, message.find(' ', 8) - 8);
+        }
+        if (message.starts_with("pl tail ")) {
+            return message.substr(8);
+        }
+        return message;
+    });
+    auto& ring = internal::rtc_ring();
+    uint32_t before = ring.head;
+    idfxx::log::warn("pl_flt", "pl whole {}", 1);
+    TEST_ASSERT_TRUE(text_added_since(before).ends_with(" - W pl_flt: pl whole 1\n"));
+    before = ring.head;
+    idfxx::log::warn("pl_flt", "pl part {} {}", "middle", "hidden");
+    TEST_ASSERT_TRUE(text_added_since(before).ends_with(" - W pl_flt: middle\n"));
+    before = ring.head;
+    idfxx::log::warn("pl_flt", "pl tail {}", "end");
+    TEST_ASSERT_TRUE(text_added_since(before).ends_with(" - W pl_flt: end\n"));
+    // A message without data is kept as an empty message when the filter returns it.
+    before = ring.head;
+    idfxx::log::warn("pl_flt", std::string_view{});
+    TEST_ASSERT_TRUE(text_added_since(before).ends_with(" - W pl_flt: \n"));
+    stop_checked();
+}
+
+TEST_CASE("persistent_log capture filter masks a value in scratch", "[persistent_log]") {
+    // The filter in capture_config's documentation, with test tags.
+    start_filtered([](level, std::string_view tag, std::string_view message, std::span<char> scratch
+                   ) noexcept -> filtered {
+        if (tag == "pl_auth") {
+            return std::nullopt;
+        }
+        const size_t at = message.find("key=");
+        if (at == std::string_view::npos) {
+            return message;
+        }
+        const size_t start = at + 4;
+        const size_t end = std::min(message.find(' ', start), message.size());
+        return join_into(
+            scratch, {message.substr(0, start), std::string_view{"***"}, message.substr(end)}
+        );
+    });
+    auto& ring = internal::rtc_ring();
+    uint32_t before = ring.head;
+    idfxx::log::warn("pl_flt", "pl key={} rest", "hunter2");
+    idfxx::log::warn("pl_flt", "pl at the end key={}", "hunter2");
+    idfxx::log::warn("pl_auth", "pl auth {}", "hunter2");
+    idfxx::log::warn("pl_flt", "pl no value {}", 1);
+    std::string added = text_added_since(before);
+    TEST_ASSERT_FALSE(contains(added, "hunter2"));
+    TEST_ASSERT_FALSE(contains(added, "pl auth"));
+    TEST_ASSERT_TRUE(contains(added, " - W pl_flt: pl key=*** rest\n"));
+    TEST_ASSERT_TRUE(contains(added, " - W pl_flt: pl at the end key=***\n"));
+    TEST_ASSERT_TRUE(contains(added, " - W pl_flt: pl no value 1\n"));
+    // A message longer than scratch is copied until scratch is full, and the entry is then
+    // shortened to the longest entry.
+    constexpr size_t most = CONFIG_IDFXX_PERSISTENT_LOG_MAX_LINE;
+    constexpr std::string_view head = "W pl_flt: ";
+    const std::string body(2 * most, 'z');
+    before = ring.head;
+    idfxx::log::warn("pl_flt", "key={} {}", "hunter2", body);
+    added = text_added_since(before);
+    TEST_ASSERT_FALSE(contains(added, "hunter2"));
+    const std::string kept = "key=*** " + body.substr(0, most - head.size() - 8);
+    TEST_ASSERT_TRUE(added.ends_with(" - " + std::string(head) + kept + "\n"));
+    stop_checked();
+}
+
+TEST_CASE(
+    "persistent_log capture filter drops a view not inside message or scratch",
+    "[persistent_log]"
+) {
+    start_filtered([](level, std::string_view, std::string_view message, std::span<char> scratch
+                   ) noexcept -> filtered {
+        // Views that overlap one of the two buffers, but run one byte past its start or its end.
+        if (message == "pl ask past message") {
+            return std::string_view{shifted(message.data(), 1), message.size()};
+        }
+        if (message == "pl ask before message") {
+            return std::string_view{shifted(message.data(), -1), 2};
+        }
+        if (message == "pl ask past scratch") {
+            std::fill(scratch.begin(), scratch.end(), 's');
+            return std::string_view{shifted(scratch.data(), 1), scratch.size()};
+        }
+        if (message == "pl ask literal") {
+            return std::string_view{"pl from a literal"};
+        }
+        if (message == "pl ask default") {
+            return std::string_view{};
+        }
+        if (message == "pl ask own") {
+            return std::string_view{s_filter_own};
+        }
+        if (message == "pl ask empty") {
+            // An empty view that lies inside the message keeps the line with an empty message.
+            return message.substr(0, 0);
+        }
+        return message;
+    });
+    auto& ring = internal::rtc_ring();
+    const uint32_t before = ring.head;
+    idfxx::log::warn("pl_flt", "{}", "pl ask past message");
+    idfxx::log::warn("pl_flt", "{}", "pl ask before message");
+    idfxx::log::warn("pl_flt", "{}", "pl ask past scratch");
+    idfxx::log::warn("pl_flt", "{}", "pl ask literal");
+    idfxx::log::warn("pl_flt", "{}", "pl ask default");
+    idfxx::log::warn("pl_flt", "{}", "pl ask own");
+    TEST_ASSERT_EQUAL(0, appended_since(before));
+    idfxx::log::warn("pl_flt", "{}", "pl ask empty");
+    const std::string added = text_added_since(before);
+    TEST_ASSERT_TRUE(added.starts_with("7."));
+    TEST_ASSERT_TRUE(added.ends_with(" - W pl_flt: \n"));
+    TEST_ASSERT_EQUAL(1, occurrences(added, "\n"));
+    stop_checked();
+}
+
+TEST_CASE(
+    "persistent_log capture filter's scratch is cleared before each call",
+    "[persistent_log]"
+) {
+    // The first line fills scratch and keeps it. The second line returns the start of scratch
+    // without writing to it, so the stored message holds only what capture put in scratch.
+    start_filtered([](level, std::string_view, std::string_view message, std::span<char> scratch
+                   ) noexcept -> filtered {
+        if (message == "pl fill scratch") {
+            std::fill(scratch.begin(), scratch.end(), 's');
+            return std::string_view{scratch.data(), 8};
+        }
+        return std::string_view{scratch.data(), 8};
+    });
+    auto& ring = internal::rtc_ring();
+    uint32_t before = ring.head;
+    idfxx::log::warn("pl_flt", "{}", "pl fill scratch");
+    TEST_ASSERT_TRUE(text_added_since(before).ends_with(" - W pl_flt: ssssssss\n"));
+    before = ring.head;
+    idfxx::log::warn("pl_flt", "{}", "pl unwritten scratch");
+    TEST_ASSERT_TRUE(
+        text_added_since(before).ends_with(" - W pl_flt: " + std::string(8, '\0') + "\n")
+    );
+    stop_checked();
+}
+
+TEST_CASE(
+    "persistent_log capture filter's text is cut at the start of a UTF-8 character",
+    "[persistent_log]"
+) {
+    constexpr size_t most = CONFIG_IDFXX_PERSISTENT_LOG_MAX_LINE;
+    constexpr std::string_view head = "W pl_flt: ";
+    // The filter fills scratch with `s_filter_lead` ASCII bytes followed by 3-byte characters, the
+    // last of which may be cut short, and returns all of scratch.
+    start_filtered([](level, std::string_view, std::string_view, std::span<char> scratch) noexcept
+                       -> filtered {
+        const std::string text = three_byte_text(s_filter_lead, scratch.size());
+        std::copy_n(text.data(), scratch.size(), scratch.data());
+        return std::string_view{scratch.data(), scratch.size()};
+    });
+    auto& ring = internal::rtc_ring();
+    // Each lead puts the cut at a different byte of a character.
+    for (size_t lead = 0; lead < 3; ++lead) {
+        s_filter_lead = lead;
+        const uint32_t before = ring.head;
+        idfxx::log::warn("pl_flt", "pl short {}", lead);
+        // The room that the head leaves, moved back to the start of a character.
+        const size_t room = most - head.size();
+        const size_t kept = lead + (room - lead) / 3 * 3;
+        const std::string expected = three_byte_text(lead, most).substr(0, kept);
+        TEST_ASSERT_TRUE(
+            text_added_since(before).ends_with(" - " + std::string(head) + expected + "\n")
+        );
+    }
+    stop_checked();
+}
+
+TEST_CASE(
+    "persistent_log capture filter receives only the lines that capture keeps",
+    "[persistent_log]"
+) {
+    start_filtered([](level, std::string_view, std::string_view message, std::span<char>) noexcept
+                       -> filtered {
+        ++s_filter_calls;
+        return message;
+    });
+    // A line below capture's level is not passed to the filter.
+    idfxx::log::info("pl_flt", "pl below {}", 1);
+    TEST_ASSERT_EQUAL(0, s_filter_calls);
+    // Text passed to append() is not passed to the filter.
+    pl::append("pl appended text");
+    TEST_ASSERT_EQUAL(0, s_filter_calls);
+    idfxx::log::warn("pl_flt", "pl at the level {}", 2);
+    TEST_ASSERT_EQUAL(1, s_filter_calls);
+    const std::string ring = ring_text();
+    TEST_ASSERT_FALSE(contains(ring, "pl below"));
+    TEST_ASSERT_TRUE(contains(ring, " - pl appended text\n"));
+    TEST_ASSERT_TRUE(contains(ring, " - W pl_flt: pl at the level 2\n"));
+    stop_checked();
+}
+
+TEST_CASE("persistent_log doesn't capture what the capture filter logs", "[persistent_log]") {
+    start_filtered([](level, std::string_view, std::string_view message, std::span<char>) noexcept
+                       -> filtered {
+        ++s_filter_calls;
+        idfxx::log::warn("pl_flt", "pl from the filter {}", 1);
+        ESP_LOGW("pl_flt", "pl esp from the filter %d", 2);
+        return message;
+    });
+    idfxx::log::warn("pl_flt", "pl logged {}", 3);
+    const std::string ring = ring_text();
+    TEST_ASSERT_TRUE(contains(ring, " - W pl_flt: pl logged 3\n"));
+    TEST_ASSERT_FALSE(contains(ring, "from the filter"));
+    TEST_ASSERT_EQUAL(1, s_filter_calls);
     stop_checked();
 }
 #endif
@@ -1917,6 +2213,82 @@ TEST_CASE(
     // idfxx::log uses without capture.
     TEST_ASSERT_LESS_OR_EQUAL(stopped + 768, capturing);
     TEST_ASSERT_LESS_OR_EQUAL(stopped_quiet + 768, capturing_quiet);
+}
+#endif
+
+#ifdef CONFIG_IDFXX_STD_FORMAT
+namespace {
+
+// The test configuration with a fixed wall clock and `filter`.
+pl::config stack_config(line_filter filter) {
+    auto c = test_config();
+    c.wall_clock = fixed_clock;
+    c.capture->filter = filter;
+    return c;
+}
+
+} // namespace
+
+TEST_CASE(
+    "persistent_log capture filter's stack cost stays within its documented bound",
+    "[persistent_log]"
+) {
+    constexpr size_t most = CONFIG_IDFXX_PERSISTENT_LOG_MAX_LINE;
+    // A line nearly as long as the longest line that the sink receives and the log keeps, logged
+    // the way that the capture stack tests log it.
+#ifdef CONFIG_IDFXX_PERSISTENT_LOG_CAPTURE_ALL_LINES
+    constexpr size_t longest = std::min<size_t>(CONFIG_IDFXX_LOG_SINK_MAX_LINE, most);
+    constexpr logged_with how = logged_with::esp_logw;
+#else
+    constexpr size_t longest = most;
+    constexpr logged_with how = logged_with::idfxx_log;
+#endif
+    const std::string message(longest - 32, 'x');
+    // A filter that copies the message into scratch and keeps the copy, so that the line is kept
+    // while the scratch buffer is on the stack.
+    const line_filter copy =
+        [](level, std::string_view, std::string_view text, std::span<char> scratch) noexcept
+        -> filtered {
+        ++s_filter_calls;
+        return join_into(scratch, {text});
+    };
+    // Each measurement is taken with the console and with a console that prints nothing, because
+    // printing can use more stack than capture does.
+    size_t capturing[2] = {};
+    size_t filtering[2] = {};
+    for (int quiet = 0; quiet < 2; ++quiet) {
+        if (quiet == 1) {
+            idfxx::test::run_after_each_test(restore_vprintf);
+            s_other_previous = esp_log_set_vprintf(silent_vprintf);
+            s_other_installed = true;
+        }
+        start_clean(stack_config(nullptr));
+        capturing[quiet] = stack_to_log(message.c_str(), how);
+        TEST_ASSERT_TRUE(contains(ring_text(), "W pl_stack: " + message + "\n"));
+        stop_checked();
+        start_clean(stack_config(copy));
+        s_filter_calls = 0;
+        filtering[quiet] = stack_to_log(message.c_str(), how);
+        TEST_ASSERT_EQUAL(4, s_filter_calls);
+        TEST_ASSERT_TRUE(contains(ring_text(), "W pl_stack: " + message + "\n"));
+        stop_checked();
+    }
+    restore_vprintf();
+    printf(
+        "persistent_log stack to log a %u-byte line: %u capturing, %u with a filter; with a silent "
+        "console, %u capturing, %u with a filter\n",
+        static_cast<unsigned>(message.size()),
+        static_cast<unsigned>(capturing[0]),
+        static_cast<unsigned>(filtering[0]),
+        static_cast<unsigned>(capturing[1]),
+        static_cast<unsigned>(filtering[1])
+    );
+    // On esp32s3 in QEMU with ESP-IDF 6.1.1, with and without all_lines and under log v2, a filter
+    // measured 448 bytes more than capture without one: the 256-byte scratch buffer and 192 bytes.
+    // The documented bound is CONFIG_IDFXX_PERSISTENT_LOG_MAX_LINE bytes more than capture without
+    // a filter, plus up to about 256 bytes, plus the stack that the filter uses.
+    TEST_ASSERT_LESS_OR_EQUAL(capturing[0] + most + 256, filtering[0]);
+    TEST_ASSERT_LESS_OR_EQUAL(capturing[1] + most + 256, filtering[1]);
 }
 #endif
 
