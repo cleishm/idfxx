@@ -10,6 +10,7 @@
 #include <cinttypes>
 #include <cstddef>
 #include <esp_log.h>
+#include <exception>
 #include <utility>
 
 // The decoder writes libjpeg's packed RGB output (JCS_EXT_RGB) straight into
@@ -54,9 +55,16 @@ std::error_condition error_category::default_error_condition(int code) const noe
 }
 
 struct decoder::state {
-    state(void* src, read_fn fn) noexcept
-        : source(src)
-        , read(fn) {}
+    // What went wrong when the byte source failed.
+    struct read_failure {
+        std::error_code error;
+#ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
+        std::exception_ptr exception;
+#endif
+    };
+
+    explicit state(idfxx::detail::byte_source_ref fn) noexcept
+        : read(fn) {}
 
     state(const state&) = delete;
     state& operator=(const state&) = delete;
@@ -67,9 +75,21 @@ struct decoder::state {
     static bool fill(void* user, uint8_t* buf, size_t capacity, size_t* count) noexcept {
         auto* self = static_cast<state*>(user);
         size_t n = 0;
-        if (!self->read(self->source, std::span<uint8_t>(buf, capacity), n, self->failure)) {
+#ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
+        try {
+#endif
+            result<size_t> r = self->read(byte_span{buf, capacity});
+            if (!r) {
+                self->failure.error = r.error();
+                return false;
+            }
+            n = *r;
+#ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
+        } catch (...) {
+            self->failure.exception = std::current_exception();
             return false;
         }
+#endif
         *count = std::min(n, capacity);
         return true;
     }
@@ -106,9 +126,8 @@ struct decoder::state {
         return {};
     }
 
-    void* source;
-    read_fn read;
-    detail::read_failure failure;
+    idfxx::detail::byte_source_ref read;
+    read_failure failure;
     idfxx_jpeg_ctx* ctx = nullptr;
     // The output scale, in eighths, that output_width and output_height are for.
     unsigned eighths = 8;
@@ -123,8 +142,8 @@ decoder& decoder::operator=(decoder&& other) noexcept = default;
 
 decoder::~decoder() = default;
 
-result<decoder> decoder::_make(void* source, read_fn read, config cfg) {
-    decoder dec(std::make_unique<state>(source, read));
+result<decoder> decoder::_make(idfxx::detail::byte_source_ref read, config cfg) {
+    decoder dec(std::make_unique<state>(read));
     state& s = *dec._state;
 
     const idfxx_jpeg_status created = idfxx_jpeg_create(

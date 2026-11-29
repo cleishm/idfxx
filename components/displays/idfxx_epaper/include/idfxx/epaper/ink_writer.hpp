@@ -25,9 +25,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <optional>
-#include <span>
 
 /**
  * @headerfile <idfxx/epaper/ink_writer>
@@ -73,34 +71,21 @@ struct ink_options {
 /** @cond INTERNAL */
 namespace detail {
 
-// A byte source of any type, for the non-template code that the templates below call.
-struct ink_source {
-    void* source;
-    result<size_t> (*read)(void* source, std::span<uint8_t> into);
-};
-
-template<byte_source Source>
-[[nodiscard]] ink_source to_ink_source(Source& source) noexcept {
-    return {
-        .source = const_cast<void*>(static_cast<const void*>(std::addressof(source))),
-        .read = [](void* from, std::span<uint8_t> into) -> result<size_t> {
-            return static_cast<Source*>(from)->try_read(byte_span{into});
-        },
-    };
-}
-
 [[nodiscard]] result<void>
-try_write_inks(panel& display, const ink_source& source, const ink_options& options);
-[[nodiscard]] result<void>
-try_write_inks(mono_framebuffer& framebuffer, const ink_source& source, const ink_options& options);
+try_write_inks(panel& display, idfxx::detail::byte_source_ref source, const ink_options& options);
+[[nodiscard]] result<void> try_write_inks(
+    mono_framebuffer& framebuffer,
+    idfxx::detail::byte_source_ref source,
+    const ink_options& options
+);
 [[nodiscard]] result<void> try_write_inks(
     gray4_framebuffer& framebuffer,
-    const ink_source& source,
+    idfxx::detail::byte_source_ref source,
     const ink_options& options
 );
 [[nodiscard]] result<void> try_write_inks(
     color6_framebuffer& framebuffer,
-    const ink_source& source,
+    idfxx::detail::byte_source_ref source,
     const ink_options& options
 );
 
@@ -203,7 +188,7 @@ try_write_inks(mono_framebuffer& framebuffer, const ink_source& source, const in
  */
 template<byte_source Source>
 void write_inks(panel& display, Source& source, const ink_options& options = {}) {
-    unwrap(detail::try_write_inks(display, detail::to_ink_source(source), options));
+    unwrap(detail::try_write_inks(display, idfxx::detail::make_byte_source_ref(source), options));
 }
 
 /**
@@ -232,7 +217,9 @@ void write_inks(panel& display, Source& source, const ink_options& options = {})
  */
 template<byte_source Source>
 void write_inks(mono_framebuffer& framebuffer, Source& source, const ink_options& options = {}) {
-    unwrap(detail::try_write_inks(framebuffer, detail::to_ink_source(source), options));
+    unwrap(
+        detail::try_write_inks(framebuffer, idfxx::detail::make_byte_source_ref(source), options)
+    );
 }
 
 /**
@@ -261,7 +248,9 @@ void write_inks(mono_framebuffer& framebuffer, Source& source, const ink_options
  */
 template<byte_source Source>
 void write_inks(gray4_framebuffer& framebuffer, Source& source, const ink_options& options = {}) {
-    unwrap(detail::try_write_inks(framebuffer, detail::to_ink_source(source), options));
+    unwrap(
+        detail::try_write_inks(framebuffer, idfxx::detail::make_byte_source_ref(source), options)
+    );
 }
 
 /**
@@ -291,7 +280,9 @@ void write_inks(gray4_framebuffer& framebuffer, Source& source, const ink_option
  */
 template<byte_source Source>
 void write_inks(color6_framebuffer& framebuffer, Source& source, const ink_options& options = {}) {
-    unwrap(detail::try_write_inks(framebuffer, detail::to_ink_source(source), options));
+    unwrap(
+        detail::try_write_inks(framebuffer, idfxx::detail::make_byte_source_ref(source), options)
+    );
 }
 #endif
 
@@ -321,7 +312,7 @@ void write_inks(color6_framebuffer& framebuffer, Source& source, const ink_optio
 template<byte_source Source>
 [[nodiscard]] result<void>
 try_write_inks(panel& display, Source& source, const ink_options& options = {}) {
-    return detail::try_write_inks(display, detail::to_ink_source(source), options);
+    return detail::try_write_inks(display, idfxx::detail::make_byte_source_ref(source), options);
 }
 
 /**
@@ -352,7 +343,9 @@ try_write_inks(panel& display, Source& source, const ink_options& options = {}) 
 template<byte_source Source>
 [[nodiscard]] result<void>
 try_write_inks(mono_framebuffer& framebuffer, Source& source, const ink_options& options = {}) {
-    return detail::try_write_inks(framebuffer, detail::to_ink_source(source), options);
+    return detail::try_write_inks(
+        framebuffer, idfxx::detail::make_byte_source_ref(source), options
+    );
 }
 
 /**
@@ -383,7 +376,9 @@ try_write_inks(mono_framebuffer& framebuffer, Source& source, const ink_options&
 template<byte_source Source>
 [[nodiscard]] result<void>
 try_write_inks(gray4_framebuffer& framebuffer, Source& source, const ink_options& options = {}) {
-    return detail::try_write_inks(framebuffer, detail::to_ink_source(source), options);
+    return detail::try_write_inks(
+        framebuffer, idfxx::detail::make_byte_source_ref(source), options
+    );
 }
 
 /**
@@ -415,7 +410,9 @@ try_write_inks(gray4_framebuffer& framebuffer, Source& source, const ink_options
 template<byte_source Source>
 [[nodiscard]] result<void>
 try_write_inks(color6_framebuffer& framebuffer, Source& source, const ink_options& options = {}) {
-    return detail::try_write_inks(framebuffer, detail::to_ink_source(source), options);
+    return detail::try_write_inks(
+        framebuffer, idfxx::detail::make_byte_source_ref(source), options
+    );
 }
 
 } // namespace idfxx::epaper

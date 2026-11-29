@@ -32,6 +32,7 @@
 #include "sdkconfig.h"
 
 #include <idfxx/byte_view>
+#include <idfxx/detail/function_ref.hpp>
 #include <idfxx/error>
 
 #include <algorithm>
@@ -250,6 +251,20 @@ private:
 /** @cond INTERNAL */
 static_assert(byte_source<memory_source>);
 static_assert(byte_source<file_source>);
+
+namespace detail {
+
+// A reference to a byte source of any type, for non-template code that reads from it.
+using byte_source_ref = function_ref<result<size_t>(byte_span)>;
+
+// Refers to source, which must outlive every read through the returned reference. Source may be
+// const.
+template<byte_source Source>
+[[nodiscard]] byte_source_ref make_byte_source_ref(Source& source) noexcept {
+    return byte_source_ref::bind<[](Source& s, byte_span buf) { return s.try_read(buf); }>(source);
+}
+
+} // namespace detail
 /** @endcond */
 
 } // namespace idfxx

@@ -52,11 +52,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <esp_err.h>
-#include <exception>
 #include <functional>
 #include <memory>
 #include <optional>
-#include <span>
 #include <string>
 #include <system_error>
 #include <type_traits>
@@ -160,20 +158,6 @@ struct info {
     /// @brief true for a progressive JPEG, false for a sequential one.
     bool progressive = false;
 };
-
-/** @cond INTERNAL */
-namespace detail {
-
-// What went wrong when a type-erased byte source failed.
-struct read_failure {
-    std::error_code error;
-#ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
-    std::exception_ptr exception;
-#endif
-};
-
-} // namespace detail
-/** @endcond */
 
 /**
  * @headerfile <idfxx/jpeg>
@@ -304,7 +288,7 @@ public:
      */
     template<byte_source Src>
     [[nodiscard]] static result<decoder> make(Src& src, config cfg = {}) {
-        return _make(&src, &_read<Src>, cfg);
+        return _make(idfxx::detail::make_byte_source_ref(src), cfg);
     }
 
     decoder(const decoder&) = delete;
@@ -529,43 +513,9 @@ private:
     /** @cond INTERNAL */
     struct state;
 
-    // Reads from a type-erased byte source. Returns false on failure, with the
-    // reason stored in `failure`.
-    using read_fn = bool (*)(
-        void* source,
-        std::span<uint8_t> buf,
-        size_t& count,
-        detail::read_failure& failure
-    ) noexcept;
-
-    template<byte_source Src>
-    static bool _read(
-        void* source,
-        std::span<uint8_t> buf,
-        size_t& count,
-        detail::read_failure& failure
-    ) noexcept {
-#ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
-        try {
-#endif
-            result<size_t> r = static_cast<Src*>(source)->try_read(byte_span{buf});
-            if (!r) {
-                failure.error = r.error();
-                return false;
-            }
-            count = *r;
-            return true;
-#ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
-        } catch (...) {
-            failure.exception = std::current_exception();
-            return false;
-        }
-#endif
-    }
-
     explicit decoder(std::unique_ptr<state> s) noexcept;
 
-    [[nodiscard]] static result<decoder> _make(void* source, read_fn read, config cfg);
+    [[nodiscard]] static result<decoder> _make(idfxx::detail::byte_source_ref read, config cfg);
     [[nodiscard]] result<void> _begin();
     // Allocates one output row from the decoder's working memory. Call after
     // _begin(). The row is freed by _finish() or _abort().

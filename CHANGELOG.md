@@ -50,6 +50,8 @@ component changes.
   waveform tables and register sequences come from.
 - `idfxx_sdcard` `1.0.1` — `card::make` over SPI checks that the bus has DMA before it adds the
   card's device to the bus. A bus without DMA no longer has a device added and removed again.
+- `idfxx_epaper` `2.0.2`, `idfxx_jpeg` `1.0.2`, `idfxx_fatfs` `1.0.1`, `idfxx_net` `3.0.1` —
+  require idfxx_core `^1.4.0`. This change does not affect their API or behavior.
 
 ## v2026.11.18
 

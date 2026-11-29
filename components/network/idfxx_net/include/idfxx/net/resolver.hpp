@@ -27,10 +27,10 @@
 
 #include "sdkconfig.h"
 
+#include <idfxx/detail/function_ref.hpp>
 #include <idfxx/net/endpoint>
 #include <idfxx/net/error>
 
-#include <memory>
 #include <optional>
 #include <string_view>
 #include <type_traits>
@@ -67,6 +67,9 @@ struct resolver_options {
 /// @cond INTERNAL
 namespace detail {
 
+// The type-erased visitor that resolve_for_each() calls for each resolved endpoint.
+using resolve_sink = idfxx::detail::function_ref<bool(const endpoint&)>;
+
 // Type-erased iteration over resolution results. `sink` is invoked for each
 // resolved endpoint. If it returns false, iteration stops early. Stopping early
 // is not an error. The returned result reports only the outcome of the
@@ -77,26 +80,27 @@ namespace detail {
     std::string_view host,
     port_number port,
     const resolver_options& opts,
-    bool (*sink)(void* ctx, const endpoint&),
-    void* ctx
+    resolve_sink sink
 );
 [[nodiscard]] result<void> resolve_for_each(
     std::string_view host,
     std::string_view service,
     const resolver_options& opts,
-    bool (*sink)(void* ctx, const endpoint&),
-    void* ctx
+    resolve_sink sink
 );
 
+// Refers to the visitor f, which must outlive every call through the returned sink. A visitor
+// that returns void visits every endpoint.
 template<typename F>
-bool invoke_resolve_sink(void* ctx, const endpoint& ep) {
-    F& fn = *static_cast<F*>(ctx);
-    if constexpr (std::is_void_v<std::invoke_result_t<F&, const endpoint&>>) {
-        fn(ep);
-        return true;
-    } else {
-        return fn(ep);
-    }
+[[nodiscard]] resolve_sink make_resolve_sink(F& f) noexcept {
+    return resolve_sink::bind<[](F& fn, const endpoint& ep) -> bool {
+        if constexpr (std::is_void_v<std::invoke_result_t<F&, const endpoint&>>) {
+            fn(ep);
+            return true;
+        } else {
+            return fn(ep);
+        }
+    }>(f);
 }
 
 } // namespace detail
@@ -213,10 +217,7 @@ template<typename F>
     F&& f,
     const resolver_options& opts = {}
 ) {
-    using fn_type = std::remove_reference_t<F>;
-    return detail::resolve_for_each(
-        host, port, opts, &detail::invoke_resolve_sink<fn_type>, std::addressof(f)
-    );
+    return detail::resolve_for_each(host, port, opts, detail::make_resolve_sink(f));
 }
 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
@@ -268,10 +269,7 @@ template<typename F>
     F&& f,
     const resolver_options& opts = {}
 ) {
-    using fn_type = std::remove_reference_t<F>;
-    return detail::resolve_for_each(
-        host, service, opts, &detail::invoke_resolve_sink<fn_type>, std::addressof(f)
-    );
+    return detail::resolve_for_each(host, service, opts, detail::make_resolve_sink(f));
 }
 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS

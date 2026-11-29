@@ -35,6 +35,7 @@
 
 #include <idfxx/byte_source>
 #include <idfxx/byte_view>
+#include <idfxx/detail/function_ref.hpp>
 #include <idfxx/error>
 #include <idfxx/partition>
 #include <idfxx/sdcard>
@@ -44,7 +45,6 @@
 #include <cstdio>
 #include <expected>
 #include <ff.h>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -1187,8 +1187,7 @@ public:
      */
     template<byte_source Source>
     [[nodiscard]] result<void> try_replace_file(std::string_view path, Source& source) {
-        auto read = [&source](byte_span buf) -> result<size_t> { return source.try_read(buf); };
-        return _try_replace_file_from(path, &read, &_read<decltype(read)>);
+        return _try_replace_file_from(path, idfxx::detail::make_byte_source_ref(source));
     }
 
     /**
@@ -1242,8 +1241,7 @@ public:
     template<typename Writer>
         requires std::is_invocable_r_v<result<void>, Writer&, FILE*>
     [[nodiscard]] result<void> try_replace_file(std::string_view path, Writer&& writer) {
-        auto write = [&writer](FILE* file) -> result<void> { return std::invoke(writer, file); };
-        return _try_replace_file_with(path, &write, &_write<decltype(write)>);
+        return _try_replace_file_with(path, writer);
     }
 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
@@ -1333,26 +1331,12 @@ private:
     struct state;
     explicit volume(std::unique_ptr<state> s) noexcept;
 
-    // Type-erased byte sources and writers for the replace_file() templates, which pass them to the
-    // implementation. Each is a callable of type F, passed as a void* together with a function that
-    // calls it.
-    using read_fn = result<size_t> (*)(void* source, byte_span buf);
-    using write_fn = result<void> (*)(void* writer, FILE* file);
-
-    template<typename F>
-    static result<size_t> _read(void* source, byte_span buf) {
-        return (*static_cast<F*>(source))(buf);
-    }
-
-    template<typename F>
-    static result<void> _write(void* writer, FILE* file) {
-        return (*static_cast<F*>(writer))(file);
-    }
+    // Writes a file's new contents to the FILE* it is given.
+    using writer_ref = idfxx::detail::function_ref<result<void>(FILE*)>;
 
     [[nodiscard]] result<void>
-    _try_replace_file_from(std::string_view path, void* source, read_fn read);
-    [[nodiscard]] result<void>
-    _try_replace_file_with(std::string_view path, void* writer, write_fn write);
+    _try_replace_file_from(std::string_view path, idfxx::detail::byte_source_ref read);
+    [[nodiscard]] result<void> _try_replace_file_with(std::string_view path, writer_ref write);
     /// @endcond
 
     std::unique_ptr<state> _state;
