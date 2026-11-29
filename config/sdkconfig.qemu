@@ -1,10 +1,6 @@
-# QEMU-specific configuration for ESP32-S3
-# This file is copied to the build directory's sdkconfig before building for QEMU
-
-# The same C++ settings as config/sdkconfig.defaults. They are repeated here because
-# `just test` builds with this file as the only defaults file.
-CONFIG_COMPILER_CXX_EXCEPTIONS=y
-CONFIG_COMPILER_CXX_RTTI=y
+# QEMU-specific configuration for ESP32-S3. Every QEMU build applies these settings on top of
+# config/sdkconfig.defaults and config/sdkconfig.defaults.esp32s3, so this file holds only the
+# settings that differ for QEMU.
 
 # Custom partition table for QEMU
 CONFIG_PARTITION_TABLE_CUSTOM=y
@@ -25,9 +21,6 @@ CONFIG_ESP_CONSOLE_UART_BAUDRATE=115200
 # that has the fix. The CI qemu-test job fails when that happens.
 CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
 
-# Larger main task stack for TLS tests
-CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384
-
 # Unity test framework
 CONFIG_UNITY_ENABLE_FLOAT=y
 CONFIG_UNITY_ENABLE_DOUBLE=y
@@ -38,30 +31,3 @@ CONFIG_LOG_DEFAULT_LEVEL_INFO=y
 
 # Define QEMU build flag for conditional compilation
 CONFIG_IDF_TARGET_QEMU=y
-
-# WebSocket support for idfxx_http_server tests
-CONFIG_HTTPD_WS_SUPPORT=y
-
-# Response header lookup for idfxx_http_client tests
-CONFIG_ESP_HTTP_CLIENT_SAVE_RESPONSE_HEADERS=y
-
-# Static IPv6 neighbor API for idfxx_netif (ESP-IDF 6.1+)
-CONFIG_LWIP_ND6_SUPPORT_STATIC_ENTRIES=y
-
-# Long file names for idfxx_fatfs tests (the default changed from none to heap in ESP-IDF 6.0)
-CONFIG_FATFS_LFN_HEAP=y
-
-# SHA-3 for idfxx_crypto tests (off by default)
-CONFIG_MBEDTLS_SHA3_C=y
-
-# AES-CMAC for idfxx_crypto tests (off by default on ESP-IDF 5.5)
-CONFIG_MBEDTLS_CMAC_C=y
-
-# Thread-safe keys for idfxx_crypto (on by default from ESP-IDF 6.0; see config/sdkconfig.defaults)
-CONFIG_MBEDTLS_THREADING_C=y
-CONFIG_MBEDTLS_THREADING_PTHREAD=y
-# CONFIG_MBEDTLS_THREADING_ALT is not set
-
-# With this option enabled, idfxx_log's tests can add sinks that receive every log line. The option
-# is off by default.
-CONFIG_IDFXX_LOG_ALL_LINES=y
