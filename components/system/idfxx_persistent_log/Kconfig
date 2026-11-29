@@ -68,7 +68,12 @@ menu "IDFXX persistent log"
               about 768 bytes more for capture itself.
             - With IDFXX_PERSISTENT_LOG_CAPTURE_ALL_LINES disabled, the task uses up to about
               768 bytes more than it uses to log the line through idfxx::log without capture.
-            Both figures were measured on esp32s3 in QEMU.
+            With the capture filter (capture_config::filter) set, the task uses more stack, in
+            addition to the figures above:
+            - This option's value in bytes, for the scratch buffer.
+            - Up to about 256 bytes more.
+            - The stack that the capture filter uses.
+            All figures were measured on esp32s3 in QEMU.
 
     config IDFXX_PERSISTENT_LOG_SUPPRESSED_FAULTS
         int "Maximum number of suppressed fault kinds"

@@ -24,6 +24,8 @@ don't fill the slots.
   logged through `idfxx::log`. With the option disabled, capture stores only the lines logged
   through `idfxx::log`, and nothing is wrapped. The app adds its own lines with `append()`, either
   as text or formatted with `std::format`
+- **Capture filter:** an optional function that receives each captured line before capture stores
+  it. It can drop a line that may hold a secret, or store the line with the secret masked
 - **Survives resets:** lines go first to a ring buffer in RTC memory (the RTC ring), which survives
   deep sleep and any reset other than a power cut. The lines then go to flash, either from a writer
   task or only when the app flushes
@@ -234,7 +236,7 @@ idfxx::result<void> send_this_boot(uint32_t boot_count) {
 | `std::format("{}", f)` | A `fault` as one line, at most `max_fault_line_size` characters. |
 | `config` | Storage, boot count, wall clock, writer, capture and fault slots. |
 | `writer_config` | The writer task's interval, wake threshold, stack and priority. |
-| `capture_config` | The capture level, and levels per tag. |
+| `capture_config` | The capture level, levels per tag, and the capture filter, which can drop or change each captured line. |
 | `fault_config` | The size and number of fault slots, which use the end of the storage. |
 | `sector_store` | The interface for storage that the app implements (`do_read`, `do_read_raw`, `do_write`, `do_erase_sector`). |
 | `partition_sector_store(part)`, `(part, offset, length)` / `make` | A store for a whole partition, or for part of one. |
@@ -282,8 +284,14 @@ as it was written is listed with `damaged()` set.
   log,      data, undefined, ,       128K,
   ```
 
-- **Don't log secrets.** The log stores text exactly as it receives it. Don't log passwords, keys
-  or other secrets, either with `append()` or in a log line while capture is on.
+- **Don't log secrets.** The log stores text exactly as it receives it, unless the capture filter
+  (`capture_config::filter`) drops or changes it. Don't pass passwords, keys or other secrets to
+  `append()`, because the filter does not receive its text. If a captured line may hold a secret,
+  set the capture filter to drop the line or to mask the secret. The capture filter can return a
+  part of the message, or text that it writes into its scratch buffer. If it returns a view of any
+  other memory, such as a string literal, capture drops the line, because capture stores only text
+  from the message and the scratch buffer. The capture filter does not change what the console
+  prints.
 - **Capture is an `idfxx::log` sink.** While the log is running, its sink counts toward
   `CONFIG_IDFXX_LOG_MAX_SINKS`. Which lines the sink receives depends on
   `CONFIG_IDFXX_PERSISTENT_LOG_CAPTURE_ALL_LINES`:
@@ -317,8 +325,13 @@ as it was written is listed with `damaged()` set.
   - With the option disabled, the task uses up to about 768 bytes more than it uses to log the
     line through `idfxx::log` without capture.
 
-  Both figures were measured on esp32s3 in QEMU. A task with a small stack, such as ESP-IDF's
-  system event task, may need a larger one.
+  With the capture filter set, the task uses more stack, in addition to the figures above:
+  - `CONFIG_IDFXX_PERSISTENT_LOG_MAX_LINE` bytes (256 by default), for the scratch buffer.
+  - Up to about 256 bytes more.
+  - The stack that the capture filter uses.
+
+  All figures were measured on esp32s3 in QEMU. A task with a small stack, such as ESP-IDF's system
+  event task, may need a larger one.
 - **The formatting `append()` uses stack.** It formats its text into a buffer of
   `CONFIG_IDFXX_PERSISTENT_LOG_MAX_LINE` bytes (256 by default) on the calling task's stack. This
   is in addition to the stack that `append(text)` and `std::format` use.

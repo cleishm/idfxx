@@ -580,8 +580,10 @@ struct writer_config {
  * been shortened (see `CONFIG_IDFXX_LOG_SINK_MAX_LINE`). Lines logged through idfxx::log are
  * received complete.
  *
- * Text is stored as it was logged. Don't log passwords, keys or other secrets, either with
- * @ref append or in a log line while capture is on.
+ * Text is stored as it was logged, unless the capture filter (@ref filter) drops or changes it.
+ * Don't pass passwords, keys or other secrets to @ref append, because the capture filter does not
+ * receive its text. If a captured line may hold a secret, set the capture filter to drop the line
+ * or to mask the secret.
  *
  * Capture uses stack from the task that logs the line:
  * - With `CONFIG_IDFXX_PERSISTENT_LOG_CAPTURE_ALL_LINES` enabled, capture uses the stack that
@@ -590,7 +592,12 @@ struct writer_config {
  * - With the option disabled, capture uses up to about 768 bytes more than the task uses to log
  *   the line through idfxx::log without capture.
  *
- * Both figures were measured on esp32s3 in QEMU. A task with a small stack that logs while capture
+ * With the capture filter set, capture uses more stack, in addition to the figures above:
+ * - `CONFIG_IDFXX_PERSISTENT_LOG_MAX_LINE` bytes for the scratch buffer.
+ * - Up to about 256 bytes more.
+ * - The stack that the capture filter uses.
+ *
+ * All figures were measured on esp32s3 in QEMU. A task with a small stack that logs while capture
  * is on may need a larger stack. ESP-IDF's system event task
  * (`CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE`) is one such task.
  *
@@ -604,6 +611,89 @@ struct capture_config {
     idfxx::log::level level = idfxx::log::level::warn;
     /// Tags with their own threshold. If a tag is listed more than once, the last entry is used.
     std::vector<std::pair<std::string, idfxx::log::level>> tag_levels = {};
+    /**
+     * @brief The capture filter: a function that drops or changes each captured line before capture
+     *        stores it, or null to store each captured line as it was logged.
+     *
+     * Use the filter to drop or mask a line that may hold a password, a key or another secret.
+     * Capture calls the filter for each line that meets the threshold for its tag. Capture does not
+     * call it for a line below that threshold. The filter receives the message as capture received
+     * it, before capture shortens it, and a scratch buffer. It can return a part of the message, or
+     * write other text into the scratch buffer and return that text.
+     *
+     * Capture stores text only from `message` and `scratch`, because only these buffers are certain
+     * to stay valid and unchanged until capture has stored the line. Capture drops the line if the
+     * filter returns a view of other memory, such as a string literal, a default-constructed view
+     * or a view of the filter's own storage. To store fixed text, copy it into `scratch`.
+     *
+     * Capture shortens the text that the filter returns in the same way as a message without a
+     * filter. The entry (`L tag: ` and the text) is shortened to
+     * `CONFIG_IDFXX_PERSISTENT_LOG_MAX_LINE` bytes at a UTF-8 character boundary.
+     *
+     * The filter runs in each task that logs a captured line, and it can run in several tasks at
+     * the same time. A line that the filter logs is not captured. The filter receives only the
+     * captured lines. It does not receive the text of @ref append, and it does not change what the
+     * console prints. The filter is a pointer to a `noexcept` function, so a lambda must be
+     * `noexcept` and have no captures. Capture copies the pointer at @ref start, so the config does
+     * not need to outlive start.
+     *
+     * @param lvl The line's level.
+     * @param tag The line's tag, or an empty view for a line without a tag.
+     * @param message The line's message as capture received it. Capture has not yet shortened it
+     *        to `CONFIG_IDFXX_PERSISTENT_LOG_MAX_LINE`.
+     * @param scratch A buffer of `CONFIG_IDFXX_PERSISTENT_LOG_MAX_LINE` bytes on the stack of the
+     *        task that logs the line. The filter can write the text to store into it. Capture fills
+     *        the buffer with zero bytes before each call.
+     * @return One of these values:
+     *         - `std::nullopt`, to drop the line.
+     *         - A view that lies inside `message`, to store that text as the message. The view can
+     *           be `message` itself or a part of it.
+     *         - A view that lies inside `scratch`, to store that text as the message.
+     *         - An empty view that lies inside either buffer, to store the line with an empty
+     *           message.
+     *         - Any other view, to drop the line.
+     *
+     * @note With a filter set, capture uses more stack in each task that logs a captured line (see
+     *       @ref capture_config).
+     *
+     * @code
+     * idfxx::persistent_log::config cfg;
+     * cfg.capture->filter = [](idfxx::log::level,
+     *                          std::string_view tag,
+     *                          std::string_view message,
+     *                          std::span<char> scratch) noexcept
+     *     -> std::optional<std::string_view> {
+     *     // Drops each line with the tag "auth".
+     *     if (tag == "auth") {
+     *         return std::nullopt;
+     *     }
+     *     // Stores a line without "key=" unchanged.
+     *     const size_t at = message.find("key=");
+     *     if (at == std::string_view::npos) {
+     *         return message;
+     *     }
+     *     // Replaces the value after the first "key=" with "***". The copy stops when scratch is
+     *     // full, and capture then shortens the text at a UTF-8 character boundary.
+     *     const size_t start = at + 4;
+     *     const size_t end = std::min(message.find(' ', start), message.size());
+     *     size_t size = 0;
+     *     for (std::string_view piece :
+     *          {message.substr(0, start), std::string_view{"***"}, message.substr(end)}) {
+     *         const size_t count = std::min(piece.size(), scratch.size() - size);
+     *         std::copy_n(piece.data(), count, scratch.data() + size);
+     *         size += count;
+     *     }
+     *     return std::string_view{scratch.data(), size};
+     * };
+     * idfxx::persistent_log::start(std::move(cfg));
+     * @endcode
+     */
+    std::optional<std::string_view> (*filter)(
+        idfxx::log::level lvl,
+        std::string_view tag,
+        std::string_view message,
+        std::span<char> scratch
+    ) noexcept = nullptr;
 };
 #endif
 
