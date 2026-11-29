@@ -55,7 +55,7 @@ struct spi_clock_choice {
 // if the bus runs at or below the limit for SDMMC_FREQ_DEFAULT.
 //
 // On some targets (esp32p4, for example), the driver picks a divider before the peripheral from
-// the request. There, a lower request can give a higher clock. So lower requests are tried as long
+// the request. There, a lower request can give a higher clock, so lower requests are tried as long
 // as they could still give a higher clock than the best one found. If no request from
 // SDMMC_FREQ_PROBING up gives a clock that is low enough, the card stays at the identification
 // clock, SDMMC_FREQ_PROBING, and the result is the clock that the bus runs at for it. Returns

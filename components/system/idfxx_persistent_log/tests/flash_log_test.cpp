@@ -1233,7 +1233,7 @@ TEST_CASE("flash_log works with 4 KiB sectors", "[persistent_log]") {
 namespace {
 
 // Each 11-byte line takes a 17-byte record, padded to 32 bytes, and 7 records fill a sector of this
-// size exactly. So no line is split across sectors, and each full sector holds 77 bytes of text.
+// size exactly. No line is split across sectors, and each full sector holds 77 bytes of text.
 constexpr size_t line_sector = sector_header_size + 7 * 32;
 constexpr size_t text_per_sector = 77;
 

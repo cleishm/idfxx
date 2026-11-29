@@ -12,7 +12,7 @@ idf_build_get_property(idfxx_tests IDFXX_TESTS)
 # idfxx_wifi is only available on targets that have Wi-Fi. On other targets, it is excluded from the
 # build (see the top-level CMakeLists.txt), so it and its tests are left out of the app.
 # Requirements can't depend on sdkconfig, because IDF's requirements pass runs before sdkconfig is
-# generated. So tests that depend on the config are left out by the component that registers them
+# generated. Tests that depend on the config are left out by the component that registers them
 # instead. An example is idfxx_adc's tests, which are skipped under QEMU.
 idf_build_get_property(idfxx_test_target IDF_TARGET)
 set(IDFXX_WIFI_TARGETS esp32 esp32s2 esp32s3 esp32c2 esp32c3 esp32c5 esp32c6 esp32c61)

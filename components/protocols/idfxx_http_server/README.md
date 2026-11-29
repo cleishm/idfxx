@@ -295,7 +295,7 @@ idfxx::http::server srv({.server_port = 80, .bind_to_device = "st1"});
   may not fit
 - **Consume the whole WebSocket frame**: When using `ws_recv_begin()`, read the whole payload or
   discard the rest with `skip()` before the handler returns. Otherwise the unread payload would be
-  parsed as the next frame. So if a `ws_frame_reader` is destroyed with payload left unread, or
+  parsed as the next frame. If a `ws_frame_reader` is destroyed with payload left unread, or
   receiving the frame fails, the connection is closed when the handler returns, even if the handler
   reports success. A warning is also logged. `ws_recv_begin()` can be called at most once per
   handler invocation, and not together with `ws_recv()`. The reader must not outlive the handler

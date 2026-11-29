@@ -232,13 +232,13 @@ canvas.fill_triangle(170, 20, 184, 28, 170, 36, black);      // a "play" arrow
 ```
 
 A circle of radius `r` is the ellipse in the `2r + 1` square box around its center. A rounded
-rectangle's corners are quadrants of the ellipse in a `2r` square box. So shapes of the same family
+rectangle's corners are quadrants of the ellipse in a `2r` square box. Shapes of the same family
 line up pixel for pixel. Triangle vertices name pixels (like `draw_line` endpoints).
 `draw_triangle` draws each edge as `draw_line` does, from its upper endpoint (the left one for a
 horizontal edge). `fill_triangle` fills every pixel whose center is inside the triangle or on an
 edge. It also fills the pixels that `draw_triangle` draws. Neither function depends on the order of
-the vertices. So a filled triangle lines up with a `draw_triangle` border, and triangles that share
-an edge have no gap between them.
+the vertices. A filled triangle lines up with a `draw_triangle` border, and triangles that share an
+edge have no gap between them.
 
 Bitmaps drawn without a paper value write only their set bits, so bitmaps drawn at one origin
 appear as layers, for example an outline in black and a level in red. With a paper value
@@ -304,8 +304,8 @@ height is not a multiple of the band height.
   simplest pattern is `canvas.clear()` followed by a redraw. The one exception is `draw_bitmap` with
   a paper value, which writes every pixel that the bitmap covers.
 - Shape geometry is exact and integer. An ellipse fills the pixels whose centers are inside the
-  ellipse inscribed in its box. So in a very thin box the end rows can be empty, a radius-1 circle
-  is a 3 x 3 square, and a radius-1 rounded rectangle has square corners. `fill_triangle` covers the
+  ellipse inscribed in its box. In a very thin box the end rows can be empty, a radius-1 circle is
+  a 3 x 3 square, and a radius-1 rounded rectangle has square corners. `fill_triangle` covers the
   line pixels that `draw_triangle` draws, and both are the same for any order of the vertices. A
   degenerate (flat) triangle fills the pixels that `draw_triangle` draws for it. A `draw_line` along
   an edge matches the edge when the line is drawn from the edge's upper endpoint. When the line is

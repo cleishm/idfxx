@@ -62,7 +62,7 @@ sink_entry enter_sinks(unconstrained_t) noexcept {
 namespace {
 
 // A place for one sink. A caller counts itself in `users` while it loads `sink` and uses the sink
-// that it loaded. Removal clears `sink`, then waits for `users` to be 0. So removal never returns
+// that it loaded. Removal clears `sink`, then waits for `users` to be 0. Removal never returns
 // while a call into the sink that it cleared is in progress, and it never waits for another slot's
 // sink. Both sides use sequentially consistent operations, so either the removal sees the caller
 // counted, or the caller sees the slot cleared. Before counting itself in, a caller uses a relaxed
@@ -237,7 +237,7 @@ void remove_sink(sink& s) noexcept {
         return;
     }
     // Callers count themselves in only inside an entry, which is possible only once the scheduler
-    // runs. So before the scheduler runs, this loop never waits.
+    // runs. Before the scheduler runs, this loop never waits.
     while (sl->users.load() != 0) {
         idfxx::delay(idfxx::next_tick);
     }

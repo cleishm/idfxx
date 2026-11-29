@@ -728,9 +728,9 @@ public:
      * @ref start_refresh to do other work while the glass updates.
      *
      * A @ref refresh_mode::partial refresh needs a baseline image from a
-     * previous refresh to diff against. So the first refresh after
-     * construction, @ref wake, or a color-mode change is silently promoted
-     * to @ref refresh_mode::full. @ref restore_baseline re-establishes a
+     * previous refresh to diff against. The first refresh after construction,
+     * @ref wake, or a color-mode change is silently promoted to
+     * @ref refresh_mode::full. @ref restore_baseline re-establishes a
      * baseline without a refresh.
      *
      * @param mode The refresh style to use.
@@ -749,7 +749,7 @@ public:
      * Starts the physical ink update and returns immediately with an
      * `idfxx::future` that completes when the controller's BUSY line
      * releases. The caller can wait on it, poll it with `done()`, or drop it.
-     * The panel must not be commanded while the glass is updating. So the
+     * The panel must not be commanded while the glass is updating, so the
      * next panel operation (a write, clear, refresh, color-mode change, or
      * sleep) first completes the outstanding update. A caller that only
      * refreshes periodically therefore does not wait for the update.
@@ -798,10 +798,10 @@ public:
      * @ref try_start_refresh to do other work while the glass updates.
      *
      * A @ref refresh_mode::partial refresh needs a baseline image from a
-     * previous refresh to diff against. So the first refresh after
-     * construction, @ref try_wake, or a color-mode change is silently
-     * promoted to @ref refresh_mode::full. @ref try_restore_baseline
-     * re-establishes a baseline without a refresh.
+     * previous refresh to diff against. The first refresh after construction,
+     * @ref try_wake, or a color-mode change is silently promoted to
+     * @ref refresh_mode::full. @ref try_restore_baseline re-establishes a
+     * baseline without a refresh.
      *
      * @param mode The refresh style to use.
      * @return Success, or an error.
@@ -955,7 +955,7 @@ public:
      * Stores the setting. The driver applies it at each subsequent full or
      * fast refresh. Refreshes that run as @ref refresh_mode::partial (not
      * promoted to full) always hold the border, whatever the setting.
-     * Nothing is sent to the controller. So this call works while the panel
+     * Nothing is sent to the controller, so this call works while the panel
      * is asleep, does not wait for an outstanding update, and does not
      * invalidate the partial-refresh baseline.
      *
@@ -978,7 +978,7 @@ public:
      * Stores the setting. The driver applies it at each subsequent full or
      * fast refresh. Refreshes that run as @ref refresh_mode::partial (not
      * promoted to full) always hold the border, whatever the setting.
-     * Nothing is sent to the controller. So this call works while the panel
+     * Nothing is sent to the controller, so this call works while the panel
      * is asleep, does not wait for an outstanding update, and does not
      * invalidate the partial-refresh baseline.
      *
@@ -1250,9 +1250,9 @@ protected:
     /// Hook for @ref supports. Reports whether the driver can operate in
     /// @p mode, which is never @ref color_mode::mono (always supported).
     /// @ref try_set_color_mode rejects a mode that this hook reports as
-    /// unsupported before calling @ref do_set_color_mode. So every driver
-    /// declares its pixel formats explicitly, and a newly added mode is
-    /// unsupported until a driver reports support for it.
+    /// unsupported before calling @ref do_set_color_mode. Every driver declares
+    /// its pixel formats explicitly, and a newly added mode is unsupported
+    /// until a driver reports support for it.
     [[nodiscard]] virtual bool do_supports(enum color_mode mode) const noexcept = 0;
 
     /// Hook for refresh-mode validation. Reports whether the driver can
@@ -1260,8 +1260,8 @@ protected:
     /// @ref try_refresh and @ref try_start_refresh reject a mode that this
     /// hook reports as unsupported with `errc::not_supported`. They do this
     /// before they promote a `partial` request without a baseline to `full`.
-    /// So @ref do_refresh only receives supported modes. The default
-    /// supports every mode.
+    /// @ref do_refresh only receives supported modes. The default supports
+    /// every mode.
     [[nodiscard]] virtual bool do_supports(refresh_mode mode) const noexcept {
         (void)mode;
         return true;

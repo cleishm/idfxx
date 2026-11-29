@@ -15,7 +15,7 @@ Pixel image views, owning buffers, EXIF orientation transforms, and placing imag
   configurable allocator (e.g. PSRAM for large images). A buffer converts implicitly to a view of
   its pixels
 - Pixel access by `img[x, y]`, whole rows as `std::span`, and `subview(x, y, w, h)` for regions
-- Drawing with idfxx_gfx: `set_pixel` ignores writes outside the image. So a buffer or a view of
+- Drawing with idfxx_gfx: `set_pixel` ignores writes outside the image. A buffer or a view of
   mutable pixels is an `idfxx::gfx::pixel_surface`, and a `gfx::canvas` can draw on it, clipped to
   its bounds
 - `orientation`: the eight EXIF orientations, with values matching EXIF tag 0x0112 so a parsed tag
@@ -277,8 +277,8 @@ An error from the sink or the decoder is returned unchanged. Running out of memo
   full-size image with both orientations applied, also when the image is decoded at a reduced scale.
 - Every clipped pixel is the same as in the whole picture. But the output is the same across
   orientations only where the arithmetic is the same. The resampler works in the stored orientation,
-  and it rounds after each of its passes. So a picture and the same picture stored rotated can
-  differ by rounding.
+  and it rounds after each of its passes. A picture and the same picture stored rotated can differ
+  by rounding.
 - `render` decodes the decoder's image, and a decoder can decode only once.
 - Pushing and `render` yield to lower-priority tasks about every half second of a long operation,
   including while a slow sink runs, so that the idle task can run. The task watchdog monitors the

@@ -353,7 +353,7 @@ public:
      * @brief Creates an operation ready for a new message, authenticated with a key.
      *
      * Checks that the key permits a MAC algorithm and computing or checking tags. It sets nothing
-     * up in the crypto library. So a failure that only the crypto library can detect, such as
+     * up in the crypto library. A failure that only the crypto library can detect, such as
      * `errc::not_supported` for a key size that it can't use, is reported by the first `update()`,
      * `finish()` or `verify()` of a message. Allocation failure is treated as fatal
      * (`std::bad_alloc`).
@@ -377,7 +377,7 @@ public:
      * @brief Creates an operation ready for a new message, authenticated with a key.
      *
      * Checks that the key permits a MAC algorithm and computing or checking tags. It sets nothing
-     * up in the crypto library. So a failure that only the crypto library can detect, such as
+     * up in the crypto library. A failure that only the crypto library can detect, such as
      * `errc::not_supported` for a key size that it can't use, is reported by the first
      * `try_update()`, `try_finish()` or `try_verify()` of a message. Allocation failure is treated
      * as fatal (`std::bad_alloc`, or abort when exceptions are disabled).
@@ -940,7 +940,7 @@ public:
      * @brief Creates an authenticator ready for a new message, authenticated with a key.
      *
      * Checks that the key permits this algorithm and computing or checking tags. It sets nothing up
-     * in the crypto library. So a failure that only the crypto library can detect, such as
+     * in the crypto library. A failure that only the crypto library can detect, such as
      * `errc::not_supported` for a key size that it can't use, is reported by the first `update()`,
      * `finish()` or `verify()` of a message. Allocation failure is treated as fatal
      * (`std::bad_alloc`).
@@ -963,7 +963,7 @@ public:
      * @brief Creates an authenticator ready for a new message, authenticated with a key.
      *
      * Checks that the key permits this algorithm and computing or checking tags. It sets nothing up
-     * in the crypto library. So a failure that only the crypto library can detect, such as
+     * in the crypto library. A failure that only the crypto library can detect, such as
      * `errc::not_supported` for a key size that it can't use, is reported by the first
      * `try_update()`, `try_finish()` or `try_verify()` of a message. Allocation failure is treated
      * as fatal (`std::bad_alloc`, or abort when exceptions are disabled).

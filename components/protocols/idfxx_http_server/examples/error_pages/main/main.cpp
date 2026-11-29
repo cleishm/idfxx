@@ -44,7 +44,7 @@ static void register_error_handlers(idfxx::http::server& srv) {
         }
     );
 
-    // httpd itself detects this error (a registered URI requested with the wrong method). So
+    // httpd itself detects this error (a registered URI requested with the wrong method).
     // on_error() also customizes errors that the server detects itself.
     srv.on_error(
         idfxx::http::status_code::method_not_allowed,

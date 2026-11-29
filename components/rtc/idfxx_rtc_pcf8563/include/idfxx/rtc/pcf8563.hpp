@@ -404,7 +404,7 @@ public:
      *
      * To set the time on a precise second, stop the clock, then call
      * set_time(t). The clock starts counting from that write, and its first
-     * one-second increment comes about 0.508 s later. So make the write about
+     * one-second increment comes about 0.508 s later. Make the write about
      * 0.49 s after t.
      *
      * @code
@@ -451,8 +451,8 @@ public:
      *
      * To set the time on a precise second, stop the clock, then call
      * try_set_time(t). The clock starts counting from that write, and its
-     * first one-second increment comes about 0.508 s later. So make the write
-     * about 0.49 s after t.
+     * first one-second increment comes about 0.508 s later. Make the write about
+     * 0.49 s after t.
      *
      * @return Success, or an error on I2C failure.
      */
@@ -813,7 +813,7 @@ public:
      * flag was driving it.
      *
      * The chip clears a flag when a 0 is written to it, and leaves it set when
-     * a 1 is written. So clearing the events that were read never clears an
+     * a 1 is written. Clearing the events that were read never clears an
      * event that occurred after the read. An event that occurs between the
      * read and the clear stays set for the next events() call.
      *
@@ -849,7 +849,7 @@ public:
      * flag was driving it.
      *
      * The chip clears a flag when a 0 is written to it, and leaves it set when
-     * a 1 is written. So clearing the events that were read never clears an
+     * a 1 is written. Clearing the events that were read never clears an
      * event that occurred after the read. An event that occurs between the
      * read and the clear stays set for the next try_events() call.
      *

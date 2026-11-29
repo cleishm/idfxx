@@ -176,7 +176,7 @@ be spared.
   be detected.** A panel that shows other colors than its calibration describes looks wrong, without
   any error. `gdey075t7_gray4` is valid only at `uc8179`'s default `gray4_frame_rate` and
   `gray4_source_voltage`.
-- **Alignment.** A panel writes whole bytes. So on a panel, the left edge of what is written must be
+- **Alignment.** A panel writes whole bytes, so on a panel, the left edge of what is written must be
   a multiple of 2 columns in `color6`, or of 8 columns in `mono` and `gray4`. The right edge must
   also be such a multiple, unless it reaches the right edge of the screen. Otherwise `write_image`
   returns `invalid_arg`, before decoding, unless `placement::fill_to_alignment` is set. With it set,

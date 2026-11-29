@@ -338,7 +338,7 @@ sensor_config bad{.retries = 5}; // compile error: settle_time is required
 A braced list does not initialize a `required<T>` directly. Name the type instead, as in
 `.pins = std::vector<idfxx::gpio>{...}`. The value is read with `get()`, `*`, `->`, or the implicit
 conversion to `const T&`. `get()` and `*` return a mutable reference on a non-const `required<T>`
-and an rvalue reference on an rvalue. So a move-only value such as a `std::move_only_function` can
+and an rvalue reference on an rvalue, so a move-only value such as a `std::move_only_function` can
 be moved out with `std::move(cfg.callback).get()`.
 
 ## API Overview

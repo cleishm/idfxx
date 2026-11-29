@@ -14,7 +14,7 @@
 namespace idfxx::persistent_log::internal {
 
 /// Copies the newest complete entries in flash into `out`, as copy_newest() does, but doesn't
-/// flush first. So the lines still waiting in RTC memory are not copied.
+/// flush first. The lines still waiting in RTC memory are not copied.
 ///
 /// @return The number of bytes copied to the front of `out`, or an error.
 /// @retval idfxx::errc::invalid_state The log isn't started.

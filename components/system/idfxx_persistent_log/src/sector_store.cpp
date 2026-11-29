@@ -31,7 +31,7 @@ uint8_t mix(size_t at, uint32_t salt) {
     x *= 0x297A2D39U;
     x ^= x >> 15;
     auto b = static_cast<uint8_t>(x);
-    // The result is never 0. So an erased byte never decrypts to 0xFF, and a byte of a torn block
+    // The result is never 0, so an erased byte never decrypts to 0xFF, and a byte of a torn block
     // never reads as its decrypted value.
     return b == 0 ? 0xA5 : b;
 }

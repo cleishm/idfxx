@@ -44,7 +44,7 @@ _idfxx_use_export() {
 }
 
 # Apply an eim activation script. Sourcing one aborts the shell unless $0 names
-# a shell. Inside just's recipe scripts, $0 does not name a shell. So run the
+# a shell. Inside just's recipe scripts, $0 does not name a shell, so run the
 # script to print its environment (-e), and apply that environment instead.
 _idfxx_use_eim() {
     [ -r "$1" ] || return 1

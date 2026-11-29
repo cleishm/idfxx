@@ -56,7 +56,7 @@ namespace idfxx::persistent_log {
 /**
  * @brief A suppressed kind. It holds the CRC of the kind, and when the kind was last recorded.
  *
- * A kind of 0 marks an empty slot. So a kind whose CRC is 0 can't be told apart from an empty slot
+ * A kind of 0 marks an empty slot, so a kind whose CRC is 0 can't be told apart from an empty slot
  * (the CRC of the empty kind is 0). See @ref fault_memory.
  */
 struct remembered_fault {
@@ -75,9 +75,9 @@ struct remembered_fault {
  * kind recorded longest ago. It allocates no memory and has no lock. Callers serialize the calls
  * that change it, and they may call @ref holds without the lock.
  *
- * A kind is matched by its CRC, and 0 marks an empty slot. So a kind whose CRC is 0 matches an
- * empty slot. Whenever a slot is empty, such a kind is held and is a repeat. When it is
- * remembered, it is stored in a slot that still reads as empty.
+ * A kind is matched by its CRC, and 0 marks an empty slot. A kind whose CRC is 0 matches an empty
+ * slot. Whenever a slot is empty, such a kind is held and is a repeat. When it is remembered, it is
+ * stored in a slot that still reads as empty.
  */
 template<size_t N>
     requires(N > 0)
@@ -149,9 +149,9 @@ struct fault_memory {
      * @brief Returns true when the kind is remembered.
      *
      * This is the same check as @ref repeats. It reads only each slot's kind, which is a single
-     * word. So it may be called without the lock that serializes the calls that change the
-     * memory. A word read while it is being written reads as either its old or its new value. The
-     * caller checks again with the lock held (@ref forget) before it acts on the result.
+     * word. It may be called without the lock that serializes the calls that change the memory. A
+     * word read while it is being written reads as either its old or its new value. The caller
+     * checks again with the lock held (@ref forget) before it acts on the result.
      *
      * @param kind The CRC of the kind.
      */

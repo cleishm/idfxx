@@ -356,7 +356,7 @@ result<internal::spi_clock_choice> internal::choose_sdspi_clock(
     // The ESP32's SPI master driver rejects a full-duplex device if the bus's pins are too slow
     // for its reads (over the GPIO matrix, above 26.7 MHz). A device that is rejected this way
     // keeps one of the bus's device slots taken until the bus is freed, and freeing the bus then
-    // fails an assertion. So no clock above that limit is tried. The SD SPI driver sets no input
+    // fails an assertion. No clock above that limit is tried. The SD SPI driver sets no input
     // delay.
     const spi_bus_attr_t* attr = spi_bus_get_attr(host);
     const bool gpio_matrix = attr == nullptr || (attr->flags & SPICOMMON_BUSFLAG_IOMUX_PINS) == 0;
@@ -712,7 +712,7 @@ result<card> card::make(const sdmmc_config& cfg) {
         }
         if (auto err = sdmmc_host_init_slot(slot_num, &slot_cfg); err != ESP_OK) {
             ESP_LOGE(TAG, "Failed to initialize SDMMC slot %d: %s", slot_num, esp_err_to_name(err));
-            // Releasing a slot deinitializes the host along with its last slot. So a host with no
+            // Releasing a slot deinitializes the host along with its last slot. A host with no
             // slots can only exist here, and a host that was not yet initialized has no slot that
             // another card uses. Undo the host initialization if this call did it. A host that was
             // already initialized belongs to other code (or to another card), and stays

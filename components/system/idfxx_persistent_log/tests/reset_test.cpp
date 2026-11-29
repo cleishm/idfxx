@@ -185,7 +185,7 @@ pl::config reset_config() {
 
 // Starts once with a reset that adds nothing, then empties the log and the faults. That includes
 // the suppressed faults and both notes of which dump was taken: the one in RTC memory, and the one
-// in the fault slots, which a clear of the faults keeps. So the partition is erased.
+// in the fault slots, which a clear of the faults keeps. The partition is erased.
 void start_clean() {
     (void)pl::try_stop();
     use_fake();

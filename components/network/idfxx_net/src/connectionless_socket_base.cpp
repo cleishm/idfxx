@@ -84,8 +84,8 @@ result<datagram> connectionless_socket_base::try_recv_from(byte_span buf) {
     // recvmsg reports the datagram's true length (not just the bytes copied).
     // It also sets MSG_TRUNC in msg_flags when the datagram is larger than the
     // buffer. A plain recvfrom limits its return value to the buffer size and
-    // cannot report either fact. So recvmsg is the only way to detect an
-    // oversized datagram, and it does so in a single call.
+    // cannot report either fact. recvmsg is the only way to detect an oversized
+    // datagram, and it does so in a single call.
     ssize_t len = lwip_recvmsg(_fd, &msg, 0);
     if (len < 0) {
         return error(io_error_code(_fd, errno));

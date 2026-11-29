@@ -27,8 +27,8 @@ enum class kind : uint8_t {
 };
 
 // The number of sinks added, for each kind. A count changes only while the registry's mutex is
-// held, after a sink is published and after a sink is cleared. So a reader that sees 0 has no sink
-// of that kind to pass a line to, and the fast paths only load these counts.
+// held, after a sink is published and after a sink is cleared. A reader that sees 0 has no sink of
+// that kind to pass a line to, and the fast paths only load these counts.
 extern constinit std::atomic<unsigned> sinks_added[2];
 
 // The count of sinks of kind @p k. It is always inlined, because the wrapper reads it from IRAM,
@@ -52,9 +52,9 @@ inline constexpr unconstrained_t unconstrained{};
 
 // Marks the calling task as inside the sinks for the entry's scope. The lines that the task logs
 // while it is inside the sinks are not passed to any sink. These are a sink's own diagnostics, or
-// the console's call for an idfxx::log line. So a sink's own lines are never passed back to it,
-// and no line is passed to a sink twice. Where no sink may be called, enter_sinks() returns an
-// entry that tests false and marks nothing.
+// the console's call for an idfxx::log line. A sink's own lines are never passed back to it, and no
+// line is passed to a sink twice. Where no sink may be called, enter_sinks() returns an entry that
+// tests false and marks nothing.
 class [[nodiscard]] sink_entry {
 public:
     sink_entry(const sink_entry&) = delete;
@@ -110,8 +110,8 @@ void deliver(offered_to to, level lvl, std::string_view tag, std::string_view me
 
 #ifdef CONFIG_IDFXX_LOG_ALL_LINES
 // Frees every join slot, discarding the unfinished lines in them. It is called with the registry's
-// mutex held, when the first sink is added with all_lines. So a line that a task left unfinished
-// when the last such sink was removed isn't continued.
+// mutex held, when the first sink is added with all_lines, so that a line that a task left
+// unfinished when the last such sink was removed isn't continued.
 void release_all_join_slots() noexcept;
 #endif
 

@@ -178,7 +178,7 @@ struct version {
  * @headerfile <idfxx/epaper/image_writer>
  * @brief What a panel's inks look like, and how to render pictures for it.
  *
- * A picture is converted using the measured colors of its panel's inks. So a
+ * A picture is converted using the measured colors of its panel's inks, so a
  * calibration belongs to a glass, a color mode and a waveform. It is valid
  * only for the waveform that it was measured with, and the waveform cannot be
  * detected. A different frame rate, voltage or driver shows different colors,
@@ -342,10 +342,10 @@ public:
      * the frame: whether the panel is gray or color, its size, each ink's code and
      * measured color, and the panel's detail blur, neutral-cast correction and
      * correction of the tint of mixed colors (the library's cast field). The
-     * name, the nominal colors and the presets are not part of it. So a panel
-     * that is built with all of another panel's inputs under another name has the
-     * other panel's ID. The bytes are opaque: compare them, but don't rely on how
-     * they are computed.
+     * name, the nominal colors and the presets are not part of it. A panel that is
+     * built with all of another panel's inputs under another name has the other
+     * panel's ID. The bytes are opaque: compare them, but don't rely on how they
+     * are computed.
      *
      * Paired with @ref renderer::version::current, it tells whether a stored
      * frame is still current.
@@ -607,7 +607,7 @@ template<image::decoder Decoder>
  * Pixels outside the target are left as they are. A picture entirely off the
  * screen succeeds without decoding.
  *
- * The panel writes whole bytes. So the left edge of what is written must be a
+ * The panel writes whole bytes, so the left edge of what is written must be a
  * multiple of 2 columns in @ref color_mode::color6, or of 8 columns in the
  * others. The right edge must also be such a multiple, unless it reaches the
  * right edge of the screen. A placement that doesn't meet this is an error,
@@ -722,7 +722,7 @@ void write_image(panel& display, const calibration& cal, Decoder& decoder, Overl
  * A picture entirely off the screen succeeds without decoding. The caller names the
  * type of the band, which must match the calibration's color mode.
  *
- * The panel writes whole bytes. So the left edge of what is written must be a
+ * The panel writes whole bytes, so the left edge of what is written must be a
  * multiple of 2 columns in @ref color_mode::color6, or of 8 columns in the
  * others. The right edge must also be such a multiple, unless it reaches the
  * right edge of the screen. A placement that doesn't meet this is an error,
@@ -791,7 +791,7 @@ void write_image(
  * A picture entirely off the screen succeeds without decoding. The caller names the
  * type of the band, which must match the calibration's color mode.
  *
- * The panel writes whole bytes. So the left edge of what is written must be a
+ * The panel writes whole bytes, so the left edge of what is written must be a
  * multiple of 2 columns in @ref color_mode::color6, or of 8 columns in the
  * others. The right edge must also be such a multiple, unless it reaches the
  * right edge of the screen. A placement that doesn't meet this is an error,
@@ -989,7 +989,7 @@ try_write_image(panel& display, const calibration& cal, Decoder& decoder, Overla
  * A picture entirely off the screen succeeds without decoding. The caller names the
  * type of the band, which must match the calibration's color mode.
  *
- * The panel writes whole bytes. So the left edge of what is written must be a
+ * The panel writes whole bytes, so the left edge of what is written must be a
  * multiple of 2 columns in @ref color_mode::color6, or of 8 columns in the
  * others. The right edge must also be such a multiple, unless it reaches the
  * right edge of the screen. A placement that doesn't meet this is an error,
@@ -1041,7 +1041,7 @@ template<typename Framebuffer, image::decoder Decoder, typename Overlay>
  * A picture entirely off the screen succeeds without decoding. The caller names the
  * type of the band, which must match the calibration's color mode.
  *
- * The panel writes whole bytes. So the left edge of what is written must be a
+ * The panel writes whole bytes, so the left edge of what is written must be a
  * multiple of 2 columns in @ref color_mode::color6, or of 8 columns in the
  * others. The right edge must also be such a multiple, unless it reaches the
  * right edge of the screen. A placement that doesn't meet this is an error,

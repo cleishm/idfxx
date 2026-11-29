@@ -199,7 +199,7 @@ write_to_panel(panel& display, const ink_source& source, const ink_options& opti
 
 // Copies the rows of a band's bytes to a destination's. The left edge is on a byte boundary. The
 // right edge is also on a byte boundary, or else it is the destination's right edge, where both
-// have the same padding. So the band's stride never extends past the rectangle's bytes.
+// have the same padding. The band's stride never extends past the rectangle's bytes.
 void copy_rows(
     std::span<const uint8_t> band,
     size_t band_stride,

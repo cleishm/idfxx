@@ -177,7 +177,7 @@ public:
      * @param text The bytes to append. They may be any bytes, though the log is meant for text.
      *
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
-     * @note On failure, the first part of @p text may already be in the log, in whole records. So
+     * @note On failure, the first part of @p text may already be in the log, in whole records, so
      *       appending the text again may show that part twice. After a failed write, the next
      *       append starts a new sector. After any failed append, the next append first ends the
      *       last line, as @ref try_end_line does, if the log ends partway through a line.
@@ -197,7 +197,7 @@ public:
      * @param text The bytes to append. They may be any bytes, though the log is meant for text.
      *
      * @return Success, or the store's error.
-     * @note On failure, the first part of @p text may already be in the log, in whole records. So
+     * @note On failure, the first part of @p text may already be in the log, in whole records, so
      *       appending the text again may show that part twice. After a failed write, the next
      *       append starts a new sector. After any failed append, the next append first ends the
      *       last line, as @ref try_end_line does, if the log ends partway through a line.
@@ -436,13 +436,12 @@ public:
      *        bytes that @ref tail would copy for a buffer of @p want bytes.
      *
      * It reads the end of the log twice. The first pass counts the bytes, and the second finds
-     * where the newest whole entries within @p want begin. So the reader's @ref tail_reader::size
-     * is known before the reader returns any bytes. The reader starts at the last piece that the
+     * where the newest whole entries within @p want begin. The reader's @ref tail_reader::size is
+     * known before the reader returns any bytes. The reader starts at the last piece that the
      * second pass read. When it returns its first bytes, it reads again the part of that piece
-     * before them. The log must not be appended to or cleared while the reader is used, because
-     * the reader counts the bytes to read past and the bytes to return when it is made, and it
-     * doesn't count them again. The reader is made where @p out holds it, so that it is never
-     * copied.
+     * before them. The log must not be appended to or cleared while the reader is used, because the
+     * reader counts the bytes to read past and the bytes to return when it is made, and it doesn't
+     * count them again. The reader is made where @p out holds it, so that it is never copied.
      *
      * @param want The largest number of bytes to return.
      * @param out  Where the reader is made. Whatever it held is replaced.
@@ -460,13 +459,12 @@ public:
      *        bytes that @ref try_tail would copy for a buffer of @p want bytes.
      *
      * It reads the end of the log twice. The first pass counts the bytes, and the second finds
-     * where the newest whole entries within @p want begin. So the reader's @ref tail_reader::size
-     * is known before the reader returns any bytes. The reader starts at the last piece that the
+     * where the newest whole entries within @p want begin. The reader's @ref tail_reader::size is
+     * known before the reader returns any bytes. The reader starts at the last piece that the
      * second pass read. When it returns its first bytes, it reads again the part of that piece
-     * before them. The log must not be appended to or cleared while the reader is used, because
-     * the reader counts the bytes to read past and the bytes to return when it is made, and it
-     * doesn't count them again. The reader is made where @p out holds it, so that it is never
-     * copied.
+     * before them. The log must not be appended to or cleared while the reader is used, because the
+     * reader counts the bytes to read past and the bytes to return when it is made, and it doesn't
+     * count them again. The reader is made where @p out holds it, so that it is never copied.
      *
      * @param want The largest number of bytes to return.
      * @param out  Where the reader is made. Whatever it held is replaced. On an error, it is left
@@ -484,10 +482,9 @@ public:
      * The reader returns the newest @p count entries, or every entry when the log holds fewer.
      * The entries are split as @ref next_entry splits text. This function walks back from the head
      * until the sectors hold more than `count + 1` times @p largest bytes of text, or until it
-     * reaches the log's start. So it reads these sectors three times: once to find them, once to
-     * count the entries, and once up to the first entry to return. The reader that it returns has
-     * read up to that entry, so the reader can be used while the log is appended to, as a reader
-     * from
+     * reaches the log's start. It reads these sectors three times: once to find them, once to count
+     * the entries, and once up to the first entry to return. The reader that it returns has read up
+     * to that entry, so the reader can be used while the log is appended to, as a reader from
      * @ref read can.
      *
      * @param count   The number of entries.
@@ -508,10 +505,9 @@ public:
      * The reader returns the newest @p count entries, or every entry when the log holds fewer.
      * The entries are split as @ref next_entry splits text. This function walks back from the head
      * until the sectors hold more than `count + 1` times @p largest bytes of text, or until it
-     * reaches the log's start. So it reads these sectors three times: once to find them, once to
-     * count the entries, and once up to the first entry to return. The reader that it returns has
-     * read up to that entry, so the reader can be used while the log is appended to, as a reader
-     * from
+     * reaches the log's start. It reads these sectors three times: once to find them, once to count
+     * the entries, and once up to the first entry to return. The reader that it returns has read up
+     * to that entry, so the reader can be used while the log is appended to, as a reader from
      * @ref try_read can.
      *
      * @param count   The number of entries.
@@ -578,11 +574,11 @@ private:
  * each call must hold that lock too. Nothing read in an earlier call is trusted. Each call reads
  * the sector header again, and goes on in the sector only if the sector still carries the
  * sequence number that it had. If a record has been partly returned, the call checks it against
- * its CRC again before returning the rest of it. So the text that a call returns is always text
- * whose CRC was checked in that call. An append that starts a sector erases the oldest sector. A
- * reader that is in that sector, or hasn't reached it yet, skips it (and the rest of any partly
- * returned record) and goes on with the oldest sector left. A reader that hasn't returned anything
- * yet begins on an entry there, as @ref flash_log::read describes. Text appended after
+ * its CRC again before returning the rest of it. The text that a call returns is always text whose
+ * CRC was checked in that call. An append that starts a sector erases the oldest sector. A reader
+ * that is in that sector, or hasn't reached it yet, skips it (and the rest of any partly returned
+ * record) and goes on with the oldest sector left. A reader that hasn't returned anything yet
+ * begins on an entry there, as @ref flash_log::read describes. Text appended after
  * @ref flash_log::read is never returned.
  *
  * A reader that has returned text may then have to skip some. This happens when a sector is

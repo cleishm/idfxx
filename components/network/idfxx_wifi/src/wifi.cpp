@@ -79,10 +79,10 @@ void end_connect_waits(esp_err_t err) {
 // callback is logged and otherwise ignored.
 //
 // The trampolines run on the Wi-Fi task. Another task may replace or clear the
-// callbacks at the same time. So each trampoline takes one snapshot of the
-// stored callback (and context), and skips the call if the callback has been
-// cleared. The stored context is passed to the callback in place of
-// ESP-IDF's, so a callback is never paired with another callback's context.
+// callbacks at the same time. Each trampoline takes one snapshot of the stored
+// callback (and context), and skips the call if the callback has been cleared.
+// The stored context is passed to the callback in place of ESP-IDF's, so a
+// callback is never paired with another callback's context.
 template<typename Cb>
 class callback_slot {
 public:
@@ -810,7 +810,7 @@ result<net::ipv4_info> try_connect(std::chrono::milliseconds timeout) {
     }
 
     // A single attempt can fail although a later attempt succeeds. The disconnect reason does not
-    // tell such a failure from a wrong password. So try again after each disconnect until the
+    // tell such a failure from a wrong password, so try again after each disconnect until the
     // deadline.
     std::optional<disconnect_reason> last_reason;
     while (true) {
@@ -857,7 +857,7 @@ result<net::ipv4_info> try_connect(std::chrono::milliseconds timeout) {
 
 result<net::ipv4_info> try_connect_sta(const sta_config& cfg, std::chrono::milliseconds timeout) {
     // The driver restores its mode from NVS at init. Keeping that mode could start an access point
-    // from an earlier session. So set the station as the only role instead.
+    // from an earlier session, so set the station as the only role instead.
     if (auto r = try_set_roles(role::sta); !r) {
         return error(r.error());
     }

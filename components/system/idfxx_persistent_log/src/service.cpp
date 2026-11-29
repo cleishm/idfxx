@@ -162,8 +162,8 @@ std::optional<idfxx::task> s_writer;
 // s_running is true while the log takes lines. append() counts itself in s_users while it uses the
 // settings below. stop() changes those settings only after s_running is false and s_users is 0, and
 // after it has removed the capture sink, which also uses them. A flush stamps lines with s_boot,
-// s_wake and s_wall_clock while it holds s_flash. So start sets those three before it publishes the
-// log, and stop clears s_wall_clock only after it has closed the log.
+// s_wake and s_wall_clock while it holds s_flash. As a result, start sets those three before it
+// publishes the log, and stop clears s_wall_clock only after it has closed the log.
 std::atomic<bool> s_running{false};
 std::atomic<uint32_t> s_users{0};
 
@@ -372,9 +372,9 @@ idfxx::result<void> flush_locked() {
     }
     const auto p = s_ring.pending();
     const size_t size = copy_pending(p);
-    // The bytes are marked flushed before they are written. So a reset or a failed write in the
-    // middle of the flush loses the rest of the bytes, rather than writing again the part already
-    // in flash.
+    // The bytes are marked flushed before they are written. A reset or a failed write in the middle
+    // of the flush loses the rest of the bytes, rather than writing again the part already in
+    // flash.
     s_ring.mark_flushed(p);
     portEXIT_CRITICAL_SAFE(&s_ring_lock);
     if (size == 0 && p.lost == 0) {
@@ -759,8 +759,8 @@ void close_flash() {
 // that start set. Returns the flush's result. Call it with s_lifecycle held.
 idfxx::result<void> shut_down(bool flush) {
 #ifdef CONFIG_IDFXX_STD_FORMAT
-    // This comes first, because it returns only once no call into the sink is in progress. So no
-    // call is left to use what is torn down below, and no line is captured after the final flush.
+    // This comes first, because it returns only once no call into the sink is in progress. No call
+    // is left to use what is torn down below, and no line is captured after the final flush.
     // Nothing that the sink calls takes s_lifecycle. For a start that failed before adding the
     // sink, this does nothing.
     idfxx::log::remove_sink(s_capture);
@@ -771,7 +771,7 @@ idfxx::result<void> shut_down(bool flush) {
     }
     // A keep() that loaded the handle before it was cleared stays counted in s_notifying until it
     // has notified the writer. A keep() that counts itself after the count is seen to be 0 loads
-    // the cleared handle. So once the count is 0, nothing will notify the writer.
+    // the cleared handle. Once the count is 0, nothing will notify the writer.
     s_writer_handle = nullptr;
     while (s_notifying.load() != 0) {
         vTaskDelay(1);
@@ -1151,7 +1151,7 @@ idfxx::result<void> faults_open() {
 
 // The work that every form of try_record_fault does. It makes the checks that every fault call
 // makes, then records the fault. While it records the fault, RTC memory notes that a fault is being
-// recorded. So if the record causes a fault reset, the next boot does not record that reset.
+// recorded. If the record causes a fault reset, the next boot does not record that reset.
 idfxx::result<bool>
 record_fault_checked(std::string_view kind, std::string_view detail, bool suppress_repeats) {
     flash_lock lock;
@@ -1402,7 +1402,7 @@ bool take_interrupted_record(idfxx::reset_reason r) {
 [[gnu::noinline]] void take_reset() {
     const idfxx::reset_reason r = internal::reset_hooks().reason();
     // This checks first without the lock, because the check reads a single word, and the flag is
-    // almost never set. So a start after a wake from deep sleep doesn't take the lock here.
+    // almost never set. A start after a wake from deep sleep doesn't take the lock here.
     if (s_rtc.faults.recording != 0) {
         flash_lock lock;
         if (take_interrupted_record(r)) {
@@ -1418,7 +1418,7 @@ bool take_interrupted_record(idfxx::reset_reason r) {
             record_reset_fault(r);
             return;
         }
-        // Recording takes more stack than start's caller may have to spare. So it runs on a
+        // Recording takes more stack than start's caller may have to spare, so it runs on a
         // separate task at the caller's priority, and start waits for that task. While it waits,
         // start holds only s_lifecycle, which nothing in the task takes. The task takes s_flash
         // itself, as any other caller of the log does, so a flush or a read may take s_flash before
@@ -1498,7 +1498,7 @@ idfxx::result<uint32_t> esp_image_crc() {
 }
 
 bool esp_summary(internal::dump_summary& out) {
-    // The summary is large on RISC-V, which keeps a stack dump in it. So it is allocated on the
+    // The summary is large on RISC-V, which keeps a stack dump in it, so it is allocated on the
     // heap, once per boot.
     auto s = std::make_unique<esp_core_dump_summary_t>();
     if (esp_core_dump_get_summary(s.get()) != ESP_OK) {
@@ -1684,7 +1684,7 @@ void internal::check_rtc(bool deep_sleep_wake) noexcept {
     s_rtc.wake.wake = woke ? s_rtc.wake.wake + 1 : 0;
     internal::seal(s_rtc.wake);
     // The counts cover the same boot as the wake count, so they are cleared with it. The ring is
-    // kept. So this boot's counts include the lines and the loss that a reset leaves in it.
+    // kept, so this boot's counts include the lines and the loss that a reset leaves in it.
     if (!woke) {
         std::memset(&s_rtc.counters, 0, sizeof s_rtc.counters);
         internal::seal(s_rtc.counters);

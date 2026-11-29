@@ -112,7 +112,7 @@ public:
      * Writes the time and leaves the clock running with a valid time. In the
      * same operation that writes the time, it clears the chip's lost-time
      * indication. It also restarts a stopped clock (on chips that can be
-     * stopped). So now() returns the time afterward.
+     * stopped). now() returns the time afterward.
      *
      * @param t The new time (UTC), to the second.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
@@ -145,7 +145,7 @@ public:
      * Writes the time and leaves the clock running with a valid time. In the
      * same operation that writes the time, it clears the chip's lost-time
      * indication. It also restarts a stopped clock (on chips that can be
-     * stopped). So try_now() returns the time afterward.
+     * stopped). try_now() returns the time afterward.
      *
      * @param t The new time (UTC), to the second.
      * @return Success, or an error. Any other error means a transfer with the

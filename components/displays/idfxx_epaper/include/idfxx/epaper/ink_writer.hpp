@@ -131,7 +131,7 @@ try_write_inks(mono_framebuffer& framebuffer, const ink_source& source, const in
  * The `cleishm/epaper-image` library's `epi_pack_row` produces these rows.
  *
  * Exactly the frame's bytes are read. Bytes after the frame are not read or
- * checked, and this function does not wait for the end of the stream. So a source
+ * checked, and this function does not wait for the end of the stream. A source
  * such as an open connection doesn't block once the frame is complete. The
  * arguments are checked before any byte is read.
  *

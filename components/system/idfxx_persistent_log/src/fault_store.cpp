@@ -580,8 +580,8 @@ fault_store::_write_entry(std::string_view kind, const fault_input& f, fault_con
     const bool was_listed = _listed(_slot_ids[slot]);
     auto seq = _put_entry(kind, f, context);
     if (!seq) {
-        // The failed entry may have erased an entry, or left a slot that holds part of an entry.
-        // So every slot's header is read again. If that fails too, try_count() reads them.
+        // The failed entry may have erased an entry, or left a slot that holds part of an entry,
+        // so every slot's header is read again. If that fails too, try_count() reads them.
         (void)_read_slots();
         return seq;
     }
@@ -599,9 +599,9 @@ fault_store::_write_entry(std::string_view kind, const fault_input& f, fault_con
 idfxx::result<uint32_t>
 fault_store::_put_entry(std::string_view kind, const fault_input& f, fault_context* context) {
     // The entry always goes in the slot after the newest entry. On failure, nothing here changes,
-    // so the next try takes the same slot and sequence number. So no slot is ever skipped, and
-    // entries leave the ring in the order that they were recorded. That order is what keeps a
-    // clear in force (see read()).
+    // so the next try takes the same slot and sequence number. No slot is ever skipped, and entries
+    // leave the ring in the order that they were recorded. That order is what keeps a clear in
+    // force (see read()).
     uint32_t slot = _next_slot();
     uint32_t seq = _has_head ? _seq + 1 : 0;
     const size_t length = context != nullptr ? context->size() : 0;
@@ -729,7 +729,7 @@ idfxx::result<size_t> fault_store::try_count() const {
 
 fault_store::reader fault_store::read() const {
     // List the oldest entry first, by going through the slots in order from the one after the
-    // newest entry. Entries are written in slot order and no slot is skipped. So slot order from
+    // newest entry. Entries are written in slot order and no slot is skipped, so slot order from
     // there is the order in which the entries were recorded.
     //
     // Entries at or below the newest cleared entry's sequence number are hidden. This still holds

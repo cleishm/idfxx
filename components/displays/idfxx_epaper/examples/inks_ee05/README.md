@@ -74,8 +74,8 @@ The panel goes black and then white, then refreshes to a photo of two macaws, in
 
 `main/frame.bin` is the whole 800x480 panel in four grays at 2 bits per pixel, from 0 for the
 darkest to 3 for the lightest. It is packed in the same way as `epi_pack_row` with `EPI_PACK_2BPP`:
-each row is padded to a whole byte, rows run from top to bottom, and there is no header. So the file
-is exactly 96,000 bytes. It was made from the 768x512 JPEG `photo.jpg` of the `idfxx_epaper_image`
+each row is padded to a whole byte, rows run from top to bottom, and there is no header. The file is
+exactly 96,000 bytes. It was made from the 768x512 JPEG `photo.jpg` of the `idfxx_epaper_image`
 `photo_ee05` example with the [`cleishm/epaper-image`](https://github.com/cleishm/epaper-image)
 library's `convert` tool. The conversion used the library's calibration for the GDEY075T7 in four
 grays and its default preset. It covers the panel and crops the photo to fit:

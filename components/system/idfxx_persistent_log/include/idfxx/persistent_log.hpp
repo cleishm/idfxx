@@ -619,7 +619,7 @@ struct fault_config {
     /// bytes.
     size_t slot_size = 8 * 1024;
     /// The number of slots. Must be at least 1. Every @ref start reads the header of every slot,
-    /// including the start after a wake from deep sleep. So each slot adds to the time of each
+    /// including the start after a wake from deep sleep, so each slot adds to the time of each
     /// start.
     size_t slot_count = 4;
 };
@@ -790,7 +790,7 @@ struct entry_access {
  * - When the last entry has no final newline, it is returned without one.
  *
  * Whether an entry is stamped is decided only by parsing the start of its first line (see
- * @ref entry::stamped). So an entry whose stamp was cut short isn't stamped.
+ * @ref entry::stamped), so an entry whose stamp was cut short isn't stamped.
  *
  * @ref entries splits text in the same way, as a range.
  *
@@ -1001,8 +1001,8 @@ private:
  *
  * The reader holds the text that it reads in a buffer of its own, which it allocates when it is
  * created. The buffer's size is `CONFIG_IDFXX_PERSISTENT_LOG_RTC_RING_SIZE` plus the size of the
- * longest entry that the log stores. The reader reads more text into its buffer than it returns.
- * So it can return entries whose text in flash was overwritten after the reader read it. When the
+ * longest entry that the log stores. The reader reads more text into its buffer than it returns,
+ * so it can return entries whose text in flash was overwritten after the reader read it. When the
  * reader reaches text that was overwritten before the reader read it, the reader skips that text.
  * The entry that the reader was in is cut short at that point, and the reader resumes at the next
  * entry. An entry that is cut short can still be stamped, with its text shortened.
@@ -1106,9 +1106,8 @@ public:
      *
      * The reader keeps its place in the log. A second call continues after the last entry that
      * the reader returned, through an iterator or through @ref next, as a range over an input
-     * stream does. It doesn't start again from the first entry. So after a loop that ends early
-     * (with `break`), a later loop starts at the entry after the last entry that the first loop
-     * received.
+     * stream does. It doesn't start again from the first entry. After a loop that ends early (with
+     * `break`), a later loop starts at the entry after the last entry that the first loop received.
      *
      * @return An iterator at the entry, or an iterator equal to `end()` once every entry has been
      *         returned.
@@ -1252,11 +1251,11 @@ private:
  *   panic also its program counter (`exccause=<n> excvaddr=0x<hex> pc=0x<hex>`, or on RISC-V
  *   `mcause=0x<hex> mtval=0x<hex> pc=0x<hex>`). The dump is left in flash, and both the fault
  *   store in flash and RTC memory record that it has been used.
- *   A dump whose fault was suppressed as a repeat is recorded only in RTC memory. So after RTC
- *   memory is lost (a power cycle), a later panic or watchdog reset that wrote no new dump can
- *   take its details from that dump. The same can happen after RTC memory is lost if the fault
- *   store holds no entry. That is the case when the fault store was never written, when it was
- *   erased, or when it has a single slot and power was cut while that slot was rewritten.
+ *   A dump whose fault was suppressed as a repeat is recorded only in RTC memory. After RTC memory
+ *   is lost (a power cycle), a later panic or watchdog reset that wrote no new dump can take its
+ *   details from that dump. The same can happen after RTC memory is lost if the fault store holds
+ *   no entry. That is the case when the fault store was never written, when it was erased, or when
+ *   it has a single slot and power was cut while that slot was rewritten.
  *   While this function or @ref record_fault records a fault, RTC memory notes that a fault is
  *   being recorded. A reset during the record, such as a panic or a watchdog reset that the
  *   record causes, leaves the note set. The next start finds the note and clears it. If that
@@ -1347,11 +1346,11 @@ void start(config cfg = {});
  *   panic also its program counter (`exccause=<n> excvaddr=0x<hex> pc=0x<hex>`, or on RISC-V
  *   `mcause=0x<hex> mtval=0x<hex> pc=0x<hex>`). The dump is left in flash, and both the fault
  *   store in flash and RTC memory record that it has been used.
- *   A dump whose fault was suppressed as a repeat is recorded only in RTC memory. So after RTC
- *   memory is lost (a power cycle), a later panic or watchdog reset that wrote no new dump can
- *   take its details from that dump. The same can happen after RTC memory is lost if the fault
- *   store holds no entry. That is the case when the fault store was never written, when it was
- *   erased, or when it has a single slot and power was cut while that slot was rewritten.
+ *   A dump whose fault was suppressed as a repeat is recorded only in RTC memory. After RTC memory
+ *   is lost (a power cycle), a later panic or watchdog reset that wrote no new dump can take its
+ *   details from that dump. The same can happen after RTC memory is lost if the fault store holds
+ *   no entry. That is the case when the fault store was never written, when it was erased, or when
+ *   it has a single slot and power was cut while that slot was rewritten.
  *   While this function or @ref try_record_fault records a fault, RTC memory notes that a fault
  *   is being recorded. A reset during the record, such as a panic or a watchdog reset that the
  *   record causes, leaves the note set. The next start finds the note and clears it. If that
@@ -1632,7 +1631,7 @@ void flush_if_pending(size_t threshold);
  * To find the entries, this function reads the newest sectors of the log in flash three times: to
  * find the sectors that hold enough text, to count the entries in them, and to read up to the
  * first entry that the reader returns. It reads only as many sectors as are needed to hold
- * `count + 1` times the size of the longest entry. So a @p count larger than the log makes it read
+ * `count + 1` times the size of the longest entry, so a @p count larger than the log makes it read
  * the whole log three times. This function holds the log's lock while it flushes and reads. Until
  * it returns, other flushes, fault recording and other readers wait, and the lines that are
  * captured wait in the RTC ring.
@@ -1663,7 +1662,7 @@ void flush_if_pending(size_t threshold);
  * To find the entries, this function reads the newest sectors of the log in flash three times: to
  * find the sectors that hold enough text, to count the entries in them, and to read up to the
  * first entry that the reader returns. It reads only as many sectors as are needed to hold
- * `count + 1` times the size of the longest entry. So a @p count larger than the log makes it read
+ * `count + 1` times the size of the longest entry, so a @p count larger than the log makes it read
  * the whole log three times. This function holds the log's lock while it flushes and reads. Until
  * it returns, other flushes, fault recording and other readers wait, and the lines that are
  * captured wait in the RTC ring.
@@ -1989,8 +1988,8 @@ private:
  * Each part of the context is read only while the fault's slot still holds it. If recording a new
  * fault or clearing the faults overwrites the fault, its context ends at that point, before
  * reaching @ref fault::context_size bytes. When the context is read one entry at a time, the
- * reader reads more of the context into its buffer than it returns. So it can return entries that
- * it read before the fault was overwritten, and the last of them may be cut short.
+ * reader reads more of the context into its buffer than it returns. It can return entries that it
+ * read before the fault was overwritten, and the last of them may be cut short.
  *
  * When `CONFIG_COMPILER_CXX_EXCEPTIONS` is enabled in menuconfig, the reader is also a range of
  * faults, and @ref context returns the current fault's context as a range of entries:
@@ -2481,7 +2480,7 @@ struct suppress_repeats_t {
  * The kinds of the reset faults that @ref start records (`panic`, `interrupt_watchdog`,
  * `task_watchdog`, `watchdog`, `brownout`, `power_glitch` and `cpu_lockup`) are kept apart from
  * these kinds. Each of them has a place of its own, whether @ref start or @ref record_fault
- * suppressed it. So they never replace other kinds, and other kinds never replace them. Suppressed
+ * suppressed it. They never replace other kinds, and other kinds never replace them. Suppressed
  * kinds survive deep sleep and a reset. All of them are forgotten after a power cut, when a start
  * finds that the RTC memory holding them is invalid, or when @ref clear_faults is called.
  */
@@ -2821,7 +2820,7 @@ void clear_faults();
  * the same span as the wake count: a reset that isn't a wake from deep sleep sets them to 0. A
  * start that finds the record of the counts or the wake count in RTC memory damaged also sets
  * them to 0. A reset keeps the lines in RTC memory that no flush has written, and the loss that no
- * flush has reported. They count in the span in which a flush writes or reports them. So the
+ * flush has reported. They count in the span in which a flush writes or reports them, so the
  * counts after a reset can include lines and losses from before it.
  */
 struct log_status {

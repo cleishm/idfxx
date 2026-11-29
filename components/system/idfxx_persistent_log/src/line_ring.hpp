@@ -19,8 +19,8 @@
  * how many bytes were lost.
  *
  * A reset can come between any two stores of an append, and the ring must read back consistently
- * after the reset. So the indices that release old bytes move before the new bytes are copied over
- * the old ones. The head moves only after the copy. Bytes beyond the head are never trusted.
+ * after the reset. The indices that release old bytes move before the new bytes are copied over the
+ * old ones. The head moves only after the copy. Bytes beyond the head are never trusted.
  *
  * @code
  * RTC_NOINIT_ATTR idfxx::persistent_log::line_ring<6144> ring;
@@ -137,9 +137,9 @@ struct line_ring {
      * @brief Returns true when the ring holds a state that an append or a reset could have left.
      *
      * After a power-on, the memory is random. After a firmware update that changes the ring's
-     * size, the memory may hold a ring of the old size. So the magic must match, and the indices
-     * must be in order (`begin`, then `flushed`, then `head`) and span at most @p N bytes. The
-     * magic depends on @p N, so a ring of another size is not valid.
+     * size, the memory may hold a ring of the old size. The magic must match, and the indices must
+     * be in order (`begin`, then `flushed`, then `head`) and span at most @p N bytes. The magic
+     * depends on @p N, so a ring of another size is not valid.
      */
     [[nodiscard]] bool valid() const noexcept {
         if (magic != ring_magic || begin >= modulus || flushed >= modulus || head >= modulus) {
@@ -199,7 +199,7 @@ struct line_ring {
         uint32_t waiting = _distance(flushed, head);
         uint32_t over = waiting + len > N ? waiting + len - static_cast<uint32_t>(N) : 0;
         if (lost + over > 0) {
-            // The loss is counted first. So if a reset comes before `flushed` moves, too many lost
+            // The loss is counted first, so if a reset comes before `flushed` moves, too many lost
             // bytes are counted, but no loss is hidden.
             dropped += static_cast<uint32_t>(lost + over);
             _fence();
@@ -257,8 +257,8 @@ struct line_ring {
      * @brief Returns the bytes not yet flushed, oldest first.
      *
      * It never returns more than @p N bytes, even from a ring that isn't @ref valid. The spans
-     * point into `data`, and an append that drops unflushed bytes overwrites them. So copy the
-     * bytes out under the same lock as the appends, before writing them anywhere slow.
+     * point into `data`, and an append that drops unflushed bytes overwrites them. Copy the bytes
+     * out under the same lock as the appends, before writing them anywhere slow.
      */
     [[nodiscard]] pending_bytes pending() const noexcept {
         pending_bytes p;

@@ -114,7 +114,7 @@ display.refresh(idfxx::epaper::refresh_mode::partial);
 
 Partial updates accumulate ghosting. Issue a `full` refresh periodically to clean the panel. A full
 refresh after about every 10 partial refreshes is a good guideline. The first refresh after
-construction, `wake`, or a color-mode change has no baseline image to diff against. So it is
+construction, `wake`, or a color-mode change has no baseline image to diff against, so it is
 silently promoted to `full`, unless `restore_baseline` re-establishes a baseline (see Important
 Notes).
 
@@ -132,7 +132,7 @@ done.wait();                    // or: if (done.done()) { ... }
 display.sleep();
 ```
 
-The panel cannot be commanded while the glass is updating. So the next panel operation
+The panel cannot be commanded while the glass is updating, so the next panel operation
 (`write`, `clear`, `refresh`, `set_color_mode`, `sleep`) first completes an outstanding update. A
 task that refreshes once a minute and then puts the panel to sleep therefore blocks only in
 `sleep()`, for the part of the update that is still running. Dropping the future is safe. To check
@@ -151,7 +151,7 @@ display.refresh(); // gray4 supports full refresh only
 
 ### Six-color
 
-Spectra 6 panels take a 4-bit color code per pixel, packed two per byte. So a `color6_framebuffer`
+Spectra 6 panels take a 4-bit color code per pixel, packed two per byte. A `color6_framebuffer`
 upload must start at an even column, rather than at the multiple of 8 that the 1-bpp formats need:
 
 ```cpp
@@ -275,7 +275,7 @@ and `color6_framebuffer`) uploads at a pixel offset.
 `write_rows(fb, row_start, row_end, x = 0, y = 0)` uploads a horizontal band. Destination columns
 must be a multiple of the framebuffer's `x_alignment`. This is 8 for the 1-bpp formats, because
 controller RAM is byte-packed along the row, and 2 for `color6_framebuffer`, which has two pixels
-per byte. Rows are written in whole bytes too. So a framebuffer whose width is not a multiple of the
+per byte. Rows are written in whole bytes too, so a framebuffer whose width is not a multiple of the
 `x_alignment` also writes its white row padding over the panel columns up to the next byte boundary.
 To leave the neighboring columns untouched, make the width of a partial framebuffer a multiple of
 the `x_alignment`. `clear()` fills the RAM with white without needing a framebuffer, and promotes
@@ -422,8 +422,8 @@ Using a moved-from driver object is undefined behavior.
   and mode is accepted. The application must check which panel a frame is for, for example when it
   connects.
 - **`write_inks` stops at the end of the frame.** Bytes after the frame aren't read or checked, and
-  `write_inks` does not wait for the end of the stream. So an open connection doesn't block, and a
-  CRC can follow the frame.
+  `write_inks` does not wait for the end of the stream. An open connection doesn't block, and a CRC
+  can follow the frame.
 - **After a failed `write_inks`, write the frame again before refreshing.** Earlier bands stay in
   the panel's memory. After a panel error, part of the band being written may also stay there. The
   glass doesn't change until a refresh, but any later refresh shows them. The partial-refresh
