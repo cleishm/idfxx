@@ -86,6 +86,18 @@ struct position {
 };
 
 /**
+ * @brief The bytes that an append put in the log, as @ref flash_log::try_append and
+ *        @ref flash_log::try_end_line give them.
+ */
+struct append_counts {
+    /// The number of bytes at the start of the appended text that are in the log in whole records.
+    size_t text = 0;
+    /// 1 when a `'\n'` that ends the last line is in the log, and 0 otherwise. An append writes
+    /// it before the text when the log may end partway through a line.
+    size_t newline = 0;
+};
+
+/**
  * @brief The log in a sector store, appended to at its head and read back oldest first.
  *
  * It is not thread-safe. Append, clear and read from one task, or under one lock. A reader may be
@@ -194,38 +206,36 @@ public:
 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
     /**
-     * @brief Appends text to the log, and gives the number of its bytes that are in the log.
+     * @brief Appends text to the log, and gives the number of bytes that are in the log.
      *
      * It appends as @ref append(std::string_view) does.
      *
-     * @param text     The bytes to append. They may be any bytes, though the log is meant for
-     *                 text.
-     * @param appended Set to the number of bytes at the start of @p text that are in the log in
-     *                 whole records. It is set before the function returns or throws. It is the
-     *                 size of @p text when the append succeeds. It doesn't count the newline
-     *                 that ends the last line first (see the note on @ref append).
+     * @param text   The bytes to append. They may be any bytes, though the log is meant for text.
+     * @param counts Set to the bytes that are in the log in whole records: the bytes at the start
+     *               of @p text, and the newline that ends the last line first (see the note on
+     *               @ref append). It is set before the function returns or throws. Its
+     *               @ref append_counts::text is the size of @p text when the append succeeds.
      *
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error with the store's error if a read, write or erase fails.
      */
-    void append(std::string_view text, size_t& appended) { unwrap(try_append(text, appended)); }
+    void append(std::string_view text, append_counts& counts) { unwrap(try_append(text, counts)); }
 #endif
 
     /**
-     * @brief Appends text to the log, and gives the number of its bytes that are in the log.
+     * @brief Appends text to the log, and gives the number of bytes that are in the log.
      *
      * It appends as @ref try_append(std::string_view) does.
      *
-     * @param text     The bytes to append. They may be any bytes, though the log is meant for
-     *                 text.
-     * @param appended Set to the number of bytes at the start of @p text that are in the log in
-     *                 whole records. It is set before the function returns. It is the size of
-     *                 @p text when the append succeeds. It doesn't count the newline that ends
-     *                 the last line first (see the note on @ref try_append(std::string_view)).
+     * @param text   The bytes to append. They may be any bytes, though the log is meant for text.
+     * @param counts Set to the bytes that are in the log in whole records: the bytes at the start
+     *               of @p text, and the newline that ends the last line first (see the note on
+     *               @ref try_append(std::string_view)). It is set before the function returns. Its
+     *               @ref append_counts::text is the size of @p text when the append succeeds.
      *
      * @return Success, or the store's error.
      */
-    [[nodiscard]] idfxx::result<void> try_append(std::string_view text, size_t& appended);
+    [[nodiscard]] idfxx::result<void> try_append(std::string_view text, append_counts& counts);
 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
     /**
@@ -262,6 +272,37 @@ public:
      * @return Success, or the store's error.
      */
     [[nodiscard]] idfxx::result<void> try_end_line();
+
+#ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
+    /**
+     * @brief Ends the last line, if it was cut short, and gives the number of bytes appended.
+     *
+     * It ends the line as @ref end_line() does.
+     *
+     * @param counts Set to the bytes that are in the log in whole records. Its
+     *               @ref append_counts::newline is 1 when the `'\n'` is appended, and 0
+     *               otherwise. Its @ref append_counts::text is 0. It is set before the function
+     *               returns or throws.
+     *
+     * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
+     * @throws std::system_error with the store's error if a read, write or erase fails.
+     */
+    void end_line(append_counts& counts) { unwrap(try_end_line(counts)); }
+#endif
+
+    /**
+     * @brief Ends the last line, if it was cut short, and gives the number of bytes appended.
+     *
+     * It ends the line as @ref try_end_line() does.
+     *
+     * @param counts Set to the bytes that are in the log in whole records. Its
+     *               @ref append_counts::newline is 1 when the `'\n'` is appended, and 0
+     *               otherwise. Its @ref append_counts::text is 0. It is set before the function
+     *               returns.
+     *
+     * @return Success, or the store's error.
+     */
+    [[nodiscard]] idfxx::result<void> try_end_line(append_counts& counts);
 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
     /**
@@ -496,6 +537,9 @@ private:
     [[nodiscard]] idfxx::result<void> _scan();
     [[nodiscard]] idfxx::result<void> _start_sector(uint16_t flags);
     [[nodiscard]] idfxx::result<void> _write_record(size_t at, std::string_view text);
+    // Writes text in records from the head, with no check for an open line. @p written is set to
+    // the number of bytes at the start of @p text that are in the log.
+    [[nodiscard]] idfxx::result<void> _write_text(std::string_view text, size_t& written);
     // The buffer in _scratch, for a scan of a sector.
     [[nodiscard]] std::span<std::byte> _scan_buffer() const;
 

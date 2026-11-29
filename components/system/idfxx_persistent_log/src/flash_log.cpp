@@ -456,24 +456,27 @@ idfxx::result<void> flash_log::_write_record(size_t at, std::string_view text) {
 }
 
 idfxx::result<void> flash_log::try_append(std::string_view text) {
-    size_t appended = 0;
-    return try_append(text, appended);
+    append_counts counts;
+    return try_append(text, counts);
 }
 
-idfxx::result<void> flash_log::try_append(std::string_view text, size_t& appended) {
-    appended = 0;
+idfxx::result<void> flash_log::try_append(std::string_view text, append_counts& counts) {
+    counts = {};
     if (text.empty()) {
         return {};
     }
     // After a failed append, the log may end partway through a line. That line is ended first, so
     // that this text doesn't continue it.
     if (_maybe_open) {
-        _maybe_open = false;
-        if (auto r = try_end_line(); !r) {
-            _maybe_open = true;
+        if (auto r = try_end_line(counts); !r) {
             return r;
         }
     }
+    return _write_text(text, counts.text);
+}
+
+idfxx::result<void> flash_log::_write_text(std::string_view text, size_t& written) {
+    written = 0;
     while (!text.empty()) {
         if (!_has_head || _sector_size - _offset < block_size) {
             // The first sector ever written is the log's start, as the first sector of a cleared
@@ -495,13 +498,19 @@ idfxx::result<void> flash_log::try_append(std::string_view text, size_t& appende
             return r;
         }
         _offset += static_cast<uint32_t>(record_span(n));
-        appended += n;
+        written += n;
         text.remove_prefix(n);
     }
     return {};
 }
 
 idfxx::result<void> flash_log::try_end_line() {
+    append_counts counts;
+    return try_end_line(counts);
+}
+
+idfxx::result<void> flash_log::try_end_line(append_counts& counts) {
+    counts = {};
     if (!_has_head) {
         return {};
     }
@@ -515,10 +524,14 @@ idfxx::result<void> flash_log::try_end_line() {
         }
         open = *found;
     }
+    // The log's end is now known, so a failed append no longer leaves it in doubt. The newline is
+    // written without the check that try_append() makes, which would end the line a second time.
+    // If the write fails, _write_text() marks the line as open again.
+    _maybe_open = false;
     if (!open) {
         return {};
     }
-    return try_append("\n");
+    return _write_text("\n", counts.newline);
 }
 
 idfxx::result<void> flash_log::try_clear() {

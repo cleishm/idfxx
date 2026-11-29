@@ -534,7 +534,9 @@ The ring holds log text that is waiting to be written to flash. Its size `N` is
 | `dropped_at_flush` | The value of `dropped` that the last flush reported. `dropped` minus this value is the number of lost bytes that no flush has reported. |
 | `data` | `N` bytes. The byte with index `i` is at `data[i % N]`. |
 
-The indices count modulo the largest multiple of `N` that is at most 2^32.
+The indices count modulo the largest multiple of `N` that is at most 2^32. The ring is not valid
+when its magic is wrong, when an index is not below that modulus, when `head` is more than `N`
+bytes past `begin`, or when `flushed` is not between `begin` and `head`.
 
 The other state is in four RTC records. An RTC record is not a record of the log. Each RTC
 record ends with a CRC-32 (as in [Byte order and CRC](#byte-order-and-crc)) of the words before it.
@@ -563,12 +565,19 @@ suppressed kinds of the reset faults, one bit for each kind: bit 0 is `panic`, t
 The counter record holds the counts that the device reports in its status. Each of
 `bytes_written` and `dropped` is a `u64` held as two `u32` words, the low word first.
 `bytes_written` is the number of bytes of log entry text that reached the log region in whole
-records. Record headers and padding are not counted. `dropped` is the number of bytes of log text
-that were lost before they reached the log region. It counts a loss when a flush reports it, and
-when a clear discards it before a flush reports it. It also counts the bytes that a failed flush
-didn't write. `write_failures` is the number of appends to the log region that failed. When the
-device sets the wake count to 0, it also sets the counts to 0. So the counts cover the wakes since
-the last reset that isn't a wake from deep sleep.
+records. It includes the newline that ends a line left unfinished in the log region, which the
+device appends at start after a power cut, and in a flush after a failed write. Record headers and
+padding are not counted. `dropped` is the number of bytes of log text that were lost before they
+reached the log region. It counts a loss when a flush reports it, and when a clear discards it
+before a flush reports it. It also counts the bytes that a failed flush didn't write. It does not
+count the unflushed text that a clear removes from a valid ring. When a flush or a clear finds the
+ring not valid, it counts the ring's unflushed bytes, up to `N`, as lost. At start, the device
+resets a ring that isn't valid and counts nothing, because after power-on the ring holds random
+bytes. `write_failures` is the number of appends to the log region that failed. When
+the device sets the wake count to 0, it also sets the counts to 0. So the counts cover the wakes
+since the last reset that isn't a wake from deep sleep. Such a reset keeps the ring. The counts
+after the reset include the ring's text and its loss from before the reset, when a flush writes
+or reports them.
 
 The suppressed fault kinds hold the other suppressed kinds. They are
 `CONFIG_IDFXX_PERSISTENT_LOG_SUPPRESSED_FAULTS` pairs of `kind` and `order`, then `next_order`.

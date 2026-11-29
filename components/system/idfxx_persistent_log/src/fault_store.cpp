@@ -491,7 +491,10 @@ idfxx::result<void> fault_store::_read_slots() const {
 }
 
 bool fault_store::_listed(const slot_id& id) const {
-    return id.entry && (!_floor || id.seq > *_floor);
+    // This is the rule by which a reader lists an entry (see read() and reader::try_next()). A
+    // failed write may still leave a whole entry after the newest one. That entry is newer than
+    // the newest entry, so it isn't listed. Without a newest entry, nothing is listed.
+    return id.entry && _has_head && id.seq <= _seq && (!_floor || id.seq > *_floor);
 }
 
 size_t fault_store::_count_listed() const {

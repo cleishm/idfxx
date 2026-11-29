@@ -2458,6 +2458,68 @@ TEST_CASE("persistent_log status keeps the dropped bytes across a clear", "[pers
     stop_checked();
 }
 
+TEST_CASE("persistent_log clear counts a ring that isn't valid as dropped", "[persistent_log]") {
+    start_clean(quiet_config());
+    auto& ring = internal::rtc_ring();
+    const auto before = status_now();
+    pl::append("pl in the ring before it is torn");
+    // The ring's indices no longer agree, as when something else changes its memory. What it holds
+    // is lost, and it counts as soon as status finds it.
+    ring.flushed = ring.begin;
+    ring.head = ring_index(ring.begin, sizeof ring.data + 1);
+    const auto torn = status_now();
+    TEST_ASSERT_EQUAL_UINT32(sizeof ring.data, grown(before.dropped, torn.dropped));
+    TEST_ASSERT_EQUAL_size_t(0, torn.unflushed);
+    // The clear counts the loss too, so the count doesn't fall.
+    TEST_ASSERT_TRUE(pl::try_clear().has_value());
+    const auto cleared = status_now();
+    TEST_ASSERT_EQUAL_UINT32(sizeof ring.data, grown(before.dropped, cleared.dropped));
+    TEST_ASSERT_EQUAL_size_t(0, cleared.unflushed);
+    // A flush after the clear reports nothing more.
+    pl::append("pl after the clear");
+    TEST_ASSERT_TRUE(pl::try_flush().has_value());
+    TEST_ASSERT_EQUAL_UINT32(sizeof ring.data, grown(before.dropped, status_now().dropped));
+    TEST_ASSERT_EQUAL_size_t(0, reported_drop(read_all()));
+    stop_checked();
+}
+
+TEST_CASE("persistent_log status counts the newline that start writes", "[persistent_log]") {
+    // Start and stop once, so that this boot's wake is counted. The next starts then keep the
+    // counts.
+    start_clean(quiet_config());
+    stop_checked();
+    for (bool fail : {false, true}) {
+        auto store = std::make_unique<write_failing_store>(8, 1024);
+        auto* raw = store.get();
+        // A line cut short in flash, which start ends with a newline.
+        {
+            auto flash = pl::flash_log::try_open(*raw);
+            TEST_ASSERT_TRUE(flash.has_value());
+            TEST_ASSERT_TRUE(flash->try_append("pl cut line").has_value());
+        }
+        const auto& counters = internal::rtc().counters;
+        const uint64_t written = counters.bytes_written.value();
+        const uint32_t failures = counters.write_failures;
+        raw->fail_writes(fail);
+        auto c = quiet_config();
+        c.storage = std::move(store);
+        c.faults = std::nullopt;
+        TEST_ASSERT_TRUE(pl::try_start(std::move(c)).has_value());
+        const auto st = status_now();
+        if (fail) {
+            // The newline isn't written, and the failure counts.
+            TEST_ASSERT_GREATER_THAN_size_t(0, raw->failed());
+            TEST_ASSERT_EQUAL_UINT32(failures + 1, st.write_failures);
+            TEST_ASSERT_EQUAL_UINT32(0, grown(written, st.bytes_written));
+        } else {
+            TEST_ASSERT_EQUAL_UINT32(failures, st.write_failures);
+            TEST_ASSERT_EQUAL_UINT32(1, grown(written, st.bytes_written));
+        }
+        raw->fail_writes(false);
+        stop_checked();
+    }
+}
+
 TEST_CASE("persistent_log started is true while the log takes lines", "[persistent_log]") {
     idfxx::test::run_after_each_test(stop_log);
     (void)pl::try_stop();

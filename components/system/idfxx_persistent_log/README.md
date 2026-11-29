@@ -241,10 +241,10 @@ idfxx::result<void> send_this_boot(uint32_t boot_count) {
 
 Every call that can fail has a `try_` form returning `idfxx::result`. `append()`,
 `copy_newest_in_memory()`, `entries()`, `next_entry()`, `lift_suppression()` and `started()` don't
-fail. An
-exception that a formatter throws passes out of the formatting `append()`. The readers are ranges
-only when `CONFIG_COMPILER_CXX_EXCEPTIONS` is enabled, because their iterators throw a read's
-error. Without exceptions, read with `try_next()`, `try_next_context()` and `try_next_context_text()`.
+fail. An exception that a formatter throws passes out of the formatting `append()`. The readers
+are ranges only when `CONFIG_COMPILER_CXX_EXCEPTIONS` is enabled, because their iterators throw a
+read's error. Without exceptions, read with `try_next()`, `try_next_context()` and
+`try_next_context_text()`.
 
 ## Error Handling
 
@@ -407,8 +407,13 @@ as it was written is listed with `damaged()` set.
   wake from deep sleep, and across `stop()` and `start()`. A reset that isn't a wake from deep
   sleep sets them to 0, as it does the wake count. `clear()` doesn't set them to 0, and the counts
   never become lower in between. `dropped` counts the bytes that the RTC ring dropped as soon as
-  they are dropped, and the bytes of the lines that a failed flush didn't write.
-  `bytes_written` counts the text that reached flash, not the room that its records take.
+  they are dropped, and the bytes of the lines that a failed flush didn't write. The lines that
+  `clear()` removes are not counted. A ring in RTC memory that isn't valid, because other code
+  changed its memory, counts as lost, whether a flush or a clear finds it.
+  `bytes_written` counts the text that reached flash, not the room that its records take. A reset
+  keeps the lines in RTC memory that no flush has written, and the loss that no flush has
+  reported. They count in the span in which a flush writes or reports them. So the counts after a
+  reset can include lines and losses from before it.
 - **`status()` and `fault_count()` may wait.** They usually read no flash, but they take the log's
   lock. So they may wait for a flush, a fault record or a clear in progress, for up to about one
   slot erase. `started()` takes no lock.

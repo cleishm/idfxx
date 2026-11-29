@@ -2820,7 +2820,9 @@ void clear_faults();
  * memory. They continue across a wake from deep sleep, and across a stop and a start. They cover
  * the same span as the wake count: a reset that isn't a wake from deep sleep sets them to 0. A
  * start that finds the record of the counts or the wake count in RTC memory damaged also sets
- * them to 0.
+ * them to 0. A reset keeps the lines in RTC memory that no flush has written, and the loss that no
+ * flush has reported. They count in the span in which a flush writes or reports them. So the
+ * counts after a reset can include lines and losses from before it.
  */
 struct log_status {
     /// The boot count that @ref start was given (@ref config::boot_count).
@@ -2845,24 +2847,32 @@ struct log_status {
     size_t faults = 0;
     /// The number of bytes of entry text that reached the log in flash. The records that hold the
     /// text in flash take more room than the text, and that extra room is not counted. A write
-    /// that fails counts the part of its text that reached flash. Faults and their context are
-    /// not included.
+    /// that fails counts the part of its text that reached flash. It includes the newline that
+    /// ends a line left unfinished in flash, which @ref start appends after a power cut and a
+    /// flush appends after a failed write. Lines that a reset leaves in RTC memory count in the
+    /// span in which a flush writes them. Faults and their context are not included.
     uint64_t bytes_written = 0;
     /// The number of bytes of lines that were lost before they reached flash. It counts these
     /// bytes:
     /// - The bytes that the RTC ring dropped. A flush reports them in a
     ///   `W persistent_log: dropped <n> bytes` entry. They count as soon as they are dropped,
     ///   before a flush reports them, and also when the entry that reports them fails to be
-    ///   written.
+    ///   written. Bytes that the ring dropped before a reset, and that no flush reported, count in
+    ///   the span after the reset.
     /// - The bytes of the lines that a failed flush didn't write.
+    /// - The bytes that a ring in RTC memory that isn't valid holds, up to the ring's size. A ring
+    ///   is not valid when other code changes its memory while the log runs. Its bytes can't be
+    ///   trusted, so they are lost. They count as soon as @ref status, a flush or a clear finds
+    ///   the ring.
     ///
     /// The count never becomes lower within its span. @ref clear empties the RTC ring, but the
     /// bytes that the ring dropped stay counted. The lines that clear removes from RTC memory are
-    /// not counted.
+    /// not counted. A ring that isn't valid counts as lost, whether a flush or a clear finds it.
     uint64_t dropped = 0;
     /// The number of appends of entries to the log in flash that failed, including the sector
     /// erases that they make. Each failed append counts once. A flush makes up to two appends:
-    /// one for the `dropped` entry, and one for the lines. Faults are not included.
+    /// one for the `dropped` entry, and one for the lines. @ref start makes one append when it
+    /// ends a line that a power cut left unfinished in flash. Faults are not included.
     uint32_t write_failures = 0;
 };
 

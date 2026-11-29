@@ -274,7 +274,8 @@ struct ring_counts {
 // Returns what count_ring() returns. Call it with s_ring_lock held.
 ring_counts count_ring_locked() noexcept {
     if (!s_ring.valid()) {
-        // A flush counts what a ring that isn't valid holds as lost (see flush_locked()).
+        // What a ring that isn't valid holds can't be trusted, so it is lost. A flush and a clear
+        // both count it as lost (see flush_locked() and try_clear()).
         return {.lost = static_cast<uint32_t>(std::min(s_ring.unflushed(), ring_size))};
     }
     return {.unflushed = s_ring.unflushed(), .lost = s_ring.dropped - s_ring.dropped_at_flush};
@@ -298,17 +299,27 @@ void count_dropped(uint64_t lost) noexcept {
 
 size_t stamp(std::span<char> out);
 
-// Appends text to the log in flash, and counts in RTC memory the bytes that reached flash. If the
-// append fails, it counts the failure, and logs an error. @p appended is set to the number of
-// bytes at the start of @p text that reached flash, which is all of them on success. Call it with
+// Counts in RTC memory an append to the log in flash: the bytes that reached flash, which are
+// @p counts' text and newline, and the failure when @p written holds an error. Call it with
 // s_flash held.
-idfxx::result<void> append_to_log(std::string_view text, size_t& appended) {
-    auto written = s_log->try_append(text, appended);
-    s_rtc.counters.bytes_written.add(appended);
+void count_append(const append_counts& counts, const idfxx::result<void>& written) noexcept {
+    s_rtc.counters.bytes_written.add(counts.text + counts.newline);
     if (!written) {
         ++s_rtc.counters.write_failures;
     }
     internal::seal(s_rtc.counters);
+}
+
+// Appends text to the log in flash, and counts in RTC memory the bytes that reached flash. If the
+// append fails, it counts the failure, and logs an error. @p appended is set to the number of
+// bytes at the start of @p text that reached flash, which is all of them on success. It doesn't
+// include the newline that the append may write first to end the last line, which is counted
+// only as written. Call it with s_flash held.
+idfxx::result<void> append_to_log(std::string_view text, size_t& appended) {
+    append_counts counts;
+    auto written = s_log->try_append(text, counts);
+    count_append(counts, written);
+    appended = counts.text;
     if (!written) {
         ESP_LOGE(
             TAG,
@@ -711,8 +722,12 @@ open_faults(size_t slot_size, size_t log_sectors, size_t fault_sectors) {
         }
     }
     // A line in flash that a power cut left unfinished is ended, so that the first line flushed
-    // isn't joined to it. If ending the line fails, start still keeps the log.
-    if (auto ended = opened->try_end_line(); !ended) {
+    // isn't joined to it. The append is counted as a flush's appends are. If ending the line
+    // fails, start still keeps the log.
+    append_counts ended_with;
+    auto ended = opened->try_end_line(ended_with);
+    count_append(ended_with, ended);
+    if (!ended) {
         warn_end_line_failed(ended.error());
     }
     // These are set before the log is published, because a flush that has waited for the lock
@@ -1668,7 +1683,8 @@ void internal::check_rtc(bool deep_sleep_wake) noexcept {
     const bool woke = keep_or_reset(s_rtc.wake) && deep_sleep_wake;
     s_rtc.wake.wake = woke ? s_rtc.wake.wake + 1 : 0;
     internal::seal(s_rtc.wake);
-    // The counts cover the same boot as the wake count, so they are cleared with it.
+    // The counts cover the same boot as the wake count, so they are cleared with it. The ring is
+    // kept. So this boot's counts include the lines and the loss that a reset leaves in it.
     if (!woke) {
         std::memset(&s_rtc.counters, 0, sizeof s_rtc.counters);
         internal::seal(s_rtc.counters);
@@ -1964,7 +1980,8 @@ idfxx::result<void> try_clear() {
     // though a failed clear then loses its lines. Lines are kept without s_flash, so emptying the
     // ring afterward would drop the lines kept while the flash was erased.
     // The bytes lost that no flush has reported are counted before the ring forgets them. The
-    // unflushed lines are cleared, not lost, so they are not counted.
+    // unflushed lines are cleared, not lost, so they are not counted. What a ring that isn't valid
+    // holds is lost, not cleared, so it is counted, as a flush and status() count it.
     portENTER_CRITICAL_SAFE(&s_ring_lock);
     const uint32_t lost = count_ring_locked().lost;
     s_ring.reset();
