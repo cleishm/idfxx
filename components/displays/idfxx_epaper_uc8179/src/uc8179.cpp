@@ -117,9 +117,9 @@ constexpr auto border_init = border_params(border::white, false, false);
 constexpr std::initializer_list<uint8_t> border_float{0xF7};
 
 // The fast and grayscale waveform tables below, and the initialization
-// sequences that load them (_init_fast, _init_gray), are from Seeed Studio's
-// Seeed_GFX UC8179 driver (the vendor driver of the XIAO ePaper Display Board
-// EE05), used under the MIT License:
+// sequences that load them (_init_fast, _init_gray), are from the UC8179
+// driver in Seeed Studio's Seeed_GFX2 (the vendor driver of the XIAO ePaper
+// Display Board EE05), used under the MIT License:
 //
 // Copyright (c) 2026 Seeed Studio
 //

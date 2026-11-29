@@ -42,6 +42,9 @@ component changes.
   their constraint to `^0.7.0`. Code that fills every member of `epi_colour_panel_config_t` or
   `epi_config_t` by name, such as for `calibration::make`, sets the new `cast_field` and
   `skip_colour_correction` members, or `-Wmissing-field-initializers` reports them.
+- `idfxx_epaper_ssd1680` `3.0.1`, `idfxx_epaper_el133uf1` `2.1.0`, `idfxx_epaper_uc8179` `3.0.1` —
+  the sources carry the MIT license notices of the Seeed_GFX2 and Adafruit_EPD code that their
+  waveform tables and register sequences come from.
 
 ## v2026.11.18
 

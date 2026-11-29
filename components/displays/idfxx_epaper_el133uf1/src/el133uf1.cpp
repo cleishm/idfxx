@@ -22,9 +22,31 @@ namespace idfxx::epaper {
 namespace {
 
 // EL133UF1 command set. The controller IC is unpublished. The commands
-// follow UltraChip's command family (cf. UC8179). The initialization
-// sequence and register values follow Seeed Studio's Seeed_GFX driver
-// for the T133A01 module built on this glass (MIT/BSD-licensed).
+// follow UltraChip's command family (cf. UC8179).
+//
+// The initialization sequence and register values (_init) are from the
+// T133A01 driver in Seeed Studio's Seeed_GFX2 (the T133A01 module is built on
+// this glass), used under the MIT License:
+//
+// Copyright (c) 2026 Seeed Studio
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
 constexpr uint8_t cmd_panel_setting = 0x00; // Panel setting
 constexpr uint8_t cmd_power_setting = 0x01; // Power setting (gate/source voltages)
 constexpr uint8_t cmd_power_off = 0x02;     // Power off the drive rails

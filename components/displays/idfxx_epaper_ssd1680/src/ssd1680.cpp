@@ -19,8 +19,30 @@ namespace idfxx::epaper {
 
 namespace {
 
-// SSD1680 command set (Solomon Systech SSD1680 datasheet; sequences follow
-// Seeed Studio's Seeed_GFX SSD1680 ePaper driver, MIT/BSD-licensed).
+// The initialization and fast-refresh sequences follow the SSD1680 driver in
+// Seeed Studio's Seeed_GFX2, used under the MIT License:
+//
+// Copyright (c) 2026 Seeed Studio
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+// SSD1680 command set (Solomon Systech SSD1680 datasheet).
 constexpr uint8_t cmd_driver_output = 0x01;   // Driver output control (MUX, gate scan)
 constexpr uint8_t cmd_gate_voltage = 0x03;    // Gate driving voltage (VGH)
 constexpr uint8_t cmd_source_voltage = 0x04;  // Source driving voltage (VSH1/VSH2/VSL)
@@ -65,11 +87,31 @@ constexpr uint8_t border_vcom = 0x80;
 constexpr uint8_t temp_fast = 0x64;
 
 // 4-level grayscale waveform for GDEY0213B74-class SSD1680 panels: the
-// Good Display reference recipe, as published in Adafruit_EPD (MIT) and
-// GxEPD2_4G. Each pixel's LUT row is selected by its two RAM bits as
-// (0x26-plane << 1) | 0x24-plane: L0 white, L1 light gray, L2 dark gray,
-// L3 black. Loaded with cmd_write_lut. The voltage registers below
-// (_init_gray) belong to the same recipe.
+// Good Display reference recipe. Each pixel's LUT row is selected by its
+// two RAM bits as (0x26-plane << 1) | 0x24-plane: L0 white, L1 light gray,
+// L2 dark gray, L3 black. Loaded with cmd_write_lut. The voltage registers below
+// (_init_gray) belong to the same recipe. The table and the registers are
+// from Adafruit_EPD, used under the MIT License:
+//
+// Copyright (c) 2025 limor fried
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
 // clang-format off
 constexpr std::array<uint8_t, 153> lut_gray4 = {
     // VS: voltage sequence per level (L0-L3), then VCOM (L4)
