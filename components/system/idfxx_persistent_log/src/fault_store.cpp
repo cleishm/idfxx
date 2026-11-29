@@ -11,6 +11,7 @@
 #include <charconv>
 #include <cstring>
 #include <limits>
+#include <vector>
 
 namespace idfxx::persistent_log {
 
@@ -436,6 +437,10 @@ idfxx::result<void> fault_store::_scan() {
     _has_head = false;
     _floor.reset();
     _last_dump_crc.reset();
+    // The newest clear is known only once every slot is read, so the entries that it hides are
+    // counted after the loop.
+    _count.reset();
+    _slot_ids.assign(_slots, slot_id{});
     for (uint32_t i = 0; i < _slots; ++i) {
         auto h = read_header_id(*_store, i * _slot_size);
         if (!h) {
@@ -446,6 +451,7 @@ idfxx::result<void> fault_store::_scan() {
             continue;
         }
         uint32_t seq = h->seq;
+        _slot_ids[i] = {.entry = true, .seq = seq};
         // Sequence numbers rise by one per entry, so they would wrap only after billions of
         // faults.
         if (!_has_head || seq > _seq) {
@@ -466,7 +472,39 @@ idfxx::result<void> fault_store::_scan() {
         }
         _last_dump_crc = *dump_crc;
     }
+    _count = _count_listed();
     return {};
+}
+
+idfxx::result<void> fault_store::_read_slots() const {
+    _count.reset();
+    for (uint32_t i = 0; i < _slots; ++i) {
+        auto h = read_header_id(*_store, i * _slot_size);
+        if (!h) {
+            return idfxx::error(h.error());
+        }
+        _slot_ids[i] =
+            h->state == header_state::entry ? slot_id{.entry = true, .seq = h->seq} : slot_id{};
+    }
+    _count = _count_listed();
+    return {};
+}
+
+bool fault_store::_listed(const slot_id& id) const {
+    // This is the rule by which a reader lists an entry (see read() and reader::try_next()). A
+    // failed write may still leave a whole entry after the newest one. That entry is newer than
+    // the newest entry, so it isn't listed. Without a newest entry, nothing is listed.
+    return id.entry && _has_head && id.seq <= _seq && (!_floor || id.seq > *_floor);
+}
+
+size_t fault_store::_count_listed() const {
+    return static_cast<size_t>(std::ranges::count_if(_slot_ids, [this](const slot_id& id) {
+        return _listed(id);
+    }));
+}
+
+uint32_t fault_store::_next_slot() const {
+    return _has_head ? static_cast<uint32_t>((_head + 1) % _slots) : 0;
 }
 
 namespace {
@@ -538,11 +576,33 @@ idfxx::result<void> fault_store::try_clear() {
 
 idfxx::result<uint32_t>
 fault_store::_write_entry(std::string_view kind, const fault_input& f, fault_context* context) {
+    const uint32_t slot = _next_slot();
+    const bool was_listed = _listed(_slot_ids[slot]);
+    auto seq = _put_entry(kind, f, context);
+    if (!seq) {
+        // The failed entry may have erased an entry, or left a slot that holds part of an entry.
+        // So every slot's header is read again. If that fails too, try_count() reads them.
+        (void)_read_slots();
+        return seq;
+    }
+    _slot_ids[slot] = {.entry = true, .seq = *seq};
+    // A clear hides every entry up to and including itself. Any other entry is listed, in place
+    // of what its slot held before.
+    if (kind == cleared_kind) {
+        _count = 0;
+    } else if (_count) {
+        _count = *_count - (was_listed ? 1 : 0) + 1;
+    }
+    return seq;
+}
+
+idfxx::result<uint32_t>
+fault_store::_put_entry(std::string_view kind, const fault_input& f, fault_context* context) {
     // The entry always goes in the slot after the newest entry. On failure, nothing here changes,
     // so the next try takes the same slot and sequence number. So no slot is ever skipped, and
     // entries leave the ring in the order that they were recorded. That order is what keeps a
     // clear in force (see read()).
-    uint32_t slot = _has_head ? static_cast<uint32_t>((_head + 1) % _slots) : 0;
+    uint32_t slot = _next_slot();
     uint32_t seq = _has_head ? _seq + 1 : 0;
     const size_t length = context != nullptr ? context->size() : 0;
 
@@ -659,17 +719,12 @@ fault_store::_write_entry(std::string_view kind, const fault_input& f, fault_con
 }
 
 idfxx::result<size_t> fault_store::try_count() const {
-    size_t n = 0;
-    for (uint32_t i = 0; i < _slots; ++i) {
-        auto h = read_header_id(*_store, i * _slot_size);
-        if (!h) {
-            return idfxx::error(h.error());
-        }
-        if (h->state == header_state::entry && (!_floor || h->seq > *_floor)) {
-            ++n;
+    if (!_count) {
+        if (auto r = _read_slots(); !r) {
+            return idfxx::error(r.error());
         }
     }
-    return n;
+    return *_count;
 }
 
 fault_store::reader fault_store::read() const {

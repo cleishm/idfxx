@@ -6,6 +6,7 @@
 
 #include "../src/fault_store.hpp"
 #include "../src/sector_store.hpp"
+#include "counting_store.hpp"
 #include "esp_rom_crc.h"
 #include "unity.h"
 
@@ -948,6 +949,239 @@ TEST_CASE("fault_store clear works on an empty store", "[persistent_log]") {
     assert_seqs({}, faults);
     TEST_ASSERT_EQUAL_UINT32(1, record(faults, make_fault("one")));
     assert_seqs({1}, open_store(store));
+}
+
+// =============================================================================
+// The count
+// =============================================================================
+
+namespace {
+
+// A store that passes each call on to another store, and fails every write while its writes are
+// set to fail. It can also make the write that covers one byte land and then report a failure.
+// Its reads and erases always succeed.
+class write_failing_store final : public sector_store {
+public:
+    explicit write_failing_store(ram_sector_store& inner)
+        : sector_store(inner.size(), inner.sector_size(), inner.write_size())
+        , _inner(&inner) {}
+
+    void fail_writes(bool on) { _failing = on; }
+
+    // Makes the next write that covers the byte at `offset` land, and then report a failure.
+    void land_and_fail_at(size_t offset) { _land_and_fail = offset; }
+
+private:
+    idfxx::result<void> do_read(size_t offset, idfxx::byte_span dst) const override {
+        return _inner->try_read(offset, dst);
+    }
+    idfxx::result<void> do_read_raw(size_t offset, idfxx::byte_span dst) const override {
+        return _inner->try_read_raw(offset, dst);
+    }
+    idfxx::result<void> do_write(size_t offset, idfxx::byte_view src) override {
+        if (_failing) {
+            return idfxx::error(idfxx::errc::fail);
+        }
+        if (auto r = _inner->try_write(offset, src); !r) {
+            return r;
+        }
+        if (_land_and_fail && *_land_and_fail >= offset && *_land_and_fail < offset + src.size()) {
+            _land_and_fail.reset();
+            return idfxx::error(idfxx::errc::fail);
+        }
+        return {};
+    }
+    idfxx::result<void> do_erase_sector(size_t index) override {
+        return _inner->try_erase_sector(index);
+    }
+
+    ram_sector_store* _inner;
+    bool _failing = false;
+    std::optional<size_t> _land_and_fail;
+};
+
+// Checks the count that `faults` keeps against the entries that a reader lists once the store is
+// opened again, and against the count that the reopened store finds.
+void assert_count_matches(const fault_store& faults, sector_store& store) {
+    const size_t listed = list_all(open_store(store)).size();
+    TEST_ASSERT_EQUAL_size_t(listed, count(faults));
+    TEST_ASSERT_EQUAL_size_t(listed, count(open_store(store)));
+}
+
+} // namespace
+
+TEST_CASE("fault_store keeps its count across records, a wrap and clears", "[persistent_log]") {
+    ram_sector_store store(small_sectors, small_sector);
+    auto faults = open_store(store);
+    TEST_ASSERT_EQUAL_size_t(0, count(faults));
+    for (int i = 0; i < 3; ++i) {
+        record(faults, make_fault("panic"), lines(i, 3));
+        assert_count_matches(faults, store);
+    }
+    TEST_ASSERT_EQUAL_size_t(3, count(faults));
+    // The ring wraps, and the count stops at the number of slots.
+    for (int i = 0; i < 4; ++i) {
+        record(faults, make_fault("panic"), lines(i, 3));
+        assert_count_matches(faults, store);
+    }
+    TEST_ASSERT_EQUAL_size_t(faults.slots(), count(faults));
+    clear(faults);
+    assert_count_matches(faults, store);
+    TEST_ASSERT_EQUAL_size_t(0, count(faults));
+    record(faults, make_fault("after"));
+    assert_count_matches(faults, store);
+    TEST_ASSERT_EQUAL_size_t(1, count(faults));
+    // The records after the clear take the other slots, then the clear's own slot.
+    for (int i = 0; i < 4; ++i) {
+        record(faults, make_fault("after"));
+        assert_count_matches(faults, store);
+    }
+    TEST_ASSERT_EQUAL_size_t(faults.slots(), count(faults));
+    // A clear, then a record, with the store opened again between them.
+    clear(faults);
+    auto reopened = open_store(store);
+    TEST_ASSERT_EQUAL_size_t(0, count(reopened));
+    record(reopened, make_fault("reopened"));
+    assert_count_matches(reopened, store);
+    TEST_ASSERT_EQUAL_size_t(1, count(reopened));
+}
+
+TEST_CASE(
+    "fault_store counts a record over a listed entry past a damaged slot",
+    "[persistent_log]"
+) {
+    ram_sector_store store(small_sectors, small_sector);
+    {
+        auto faults = open_store(store);
+        for (int i = 0; i < 4; ++i) {
+            record(faults, make_fault("panic"));
+        }
+    }
+    // The ring holds [s0][s1][damaged][s3]. The next record goes in slot 0, over s0.
+    store.bytes()[2 * small_slot + 100] ^= std::byte{0x55}; // in the detail field
+    auto faults = open_store(store);
+    TEST_ASSERT_EQUAL_size_t(3, count(faults));
+    TEST_ASSERT_EQUAL_UINT32(4, record(faults, make_fault("over_s0")));
+    TEST_ASSERT_EQUAL_size_t(3, count(faults));
+    assert_count_matches(faults, store);
+    TEST_ASSERT_EQUAL_UINT32(5, record(faults, make_fault("over_s1")));
+    TEST_ASSERT_EQUAL_size_t(3, count(faults));
+    assert_count_matches(faults, store);
+    // The next record takes the damaged slot, which held nothing that is listed.
+    TEST_ASSERT_EQUAL_UINT32(6, record(faults, make_fault("over_damaged")));
+    TEST_ASSERT_EQUAL_size_t(4, count(faults));
+    assert_count_matches(faults, store);
+}
+
+TEST_CASE("fault_store returns its count without reading flash", "[persistent_log]") {
+    testing::counting_store store(small_sectors, small_sector);
+    auto faults = open_store(store);
+    record(faults, make_fault("first"));
+    record(faults, make_fault("second"));
+    clear(faults);
+    record(faults, make_fault("third"));
+    store.reset_count();
+    TEST_ASSERT_EQUAL_size_t(1, count(faults));
+    TEST_ASSERT_EQUAL_size_t(0, store.bytes_read());
+}
+
+TEST_CASE(
+    "fault_store counts its entries again after a failed record or clear",
+    "[persistent_log]"
+) {
+    ram_sector_store ram(small_sectors, small_sector);
+    write_failing_store store(ram);
+    auto faults = open_store(store);
+    for (int i = 0; i < 4; ++i) {
+        record(faults, make_fault("panic"), lines(i, 3));
+    }
+    TEST_ASSERT_EQUAL_size_t(4, count(faults));
+
+    // The record erases the oldest entry's slot, then its first write fails.
+    store.fail_writes(true);
+    TEST_ASSERT_FALSE(faults.try_record(make_fault("failed"), lines(10, 3)).has_value());
+    store.fail_writes(false);
+    TEST_ASSERT_EQUAL_size_t(3, count(faults));
+    assert_count_matches(faults, store);
+    record(faults, make_fault("again"));
+    TEST_ASSERT_EQUAL_size_t(4, count(faults));
+    assert_count_matches(faults, store);
+
+    // The clear erases the oldest entry's slot, then its first write fails. It hides nothing.
+    store.fail_writes(true);
+    TEST_ASSERT_FALSE(faults.try_clear().has_value());
+    store.fail_writes(false);
+    TEST_ASSERT_EQUAL_size_t(3, count(faults));
+    assert_count_matches(faults, store);
+
+    // While the power is cut, the count after the failed record fails too. Once the power is back,
+    // the store counts the entries.
+    ram.cut_after(0);
+    TEST_ASSERT_FALSE(faults.try_record(make_fault("cut")).has_value());
+    TEST_ASSERT_FALSE(faults.try_count().has_value());
+    ram.restore_power();
+    assert_count_matches(faults, store);
+    ram.cut_after(0);
+    TEST_ASSERT_FALSE(faults.try_clear().has_value());
+    ram.restore_power();
+    assert_count_matches(faults, store);
+    record(faults, make_fault("after_cut"));
+    assert_count_matches(faults, store);
+}
+
+TEST_CASE(
+    "fault_store counts what its reader lists after a failed write that landed",
+    "[persistent_log]"
+) {
+    ram_sector_store ram(small_sectors, small_sector);
+    write_failing_store store(ram);
+    // The last byte of a slot's header is in the header's last write, which holds its CRC.
+    const auto header_end = [](uint32_t slot) { return slot * small_slot + fault_header_size - 1; };
+    auto faults = open_store(store);
+
+    // The first record lands whole but reports a failure. The store has no entry yet, so the
+    // reader lists nothing, and the count is 0.
+    store.land_and_fail_at(header_end(0));
+    TEST_ASSERT_FALSE(faults.try_record(make_fault("landed"), lines(0, 3)).has_value());
+    TEST_ASSERT_EQUAL_size_t(1, list_all(open_store(store)).size());
+    assert_seqs({}, faults);
+    TEST_ASSERT_EQUAL_UINT32(0, record(faults, make_fault("again"), lines(0, 3)));
+    assert_seqs({0}, faults);
+    assert_count_matches(faults, store);
+
+    // A record after the newest entry lands whole but reports a failure. The reader leaves out the
+    // entry that landed, and so does the count. The next record takes the same slot and sequence
+    // number.
+    record(faults, make_fault("panic"), lines(1, 3));
+    store.land_and_fail_at(header_end(2));
+    TEST_ASSERT_FALSE(faults.try_record(make_fault("landed"), lines(2, 3)).has_value());
+    TEST_ASSERT_EQUAL_size_t(3, list_all(open_store(store)).size());
+    assert_seqs({0, 1}, faults);
+    TEST_ASSERT_EQUAL_UINT32(2, record(faults, make_fault("again"), lines(2, 3)));
+    assert_seqs({0, 1, 2}, faults);
+    assert_count_matches(faults, store);
+
+    // With the ring full, the entry that lands takes the oldest entry's slot.
+    record(faults, make_fault("panic"), lines(3, 3));
+    store.land_and_fail_at(header_end(0));
+    TEST_ASSERT_FALSE(faults.try_record(make_fault("landed"), lines(4, 3)).has_value());
+    TEST_ASSERT_EQUAL_size_t(4, list_all(open_store(store)).size());
+    assert_seqs({1, 2, 3}, faults);
+    TEST_ASSERT_EQUAL_UINT32(4, record(faults, make_fault("again"), lines(4, 3)));
+    assert_seqs({1, 2, 3, 4}, faults);
+    TEST_ASSERT_TRUE(list_all(faults).back().entry.kind() == "again");
+    assert_count_matches(faults, store);
+
+    // A clear lands whole but reports a failure. The store doesn't take it as a clear, so the
+    // reader and the count leave out only the entry that it overwrote.
+    store.land_and_fail_at(header_end(1));
+    TEST_ASSERT_FALSE(faults.try_clear().has_value());
+    TEST_ASSERT_EQUAL_size_t(0, list_all(open_store(store)).size());
+    assert_seqs({2, 3, 4}, faults);
+    TEST_ASSERT_EQUAL_UINT32(5, record(faults, make_fault("again")));
+    assert_seqs({2, 3, 4, 5}, faults);
+    assert_count_matches(faults, store);
+    TEST_ASSERT_EQUAL_size_t(0, ram.overwrites());
 }
 
 // =============================================================================

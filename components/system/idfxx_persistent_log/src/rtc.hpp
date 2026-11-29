@@ -61,6 +61,39 @@ struct wake_record {
     uint32_t crc;
 };
 
+/// A 64-bit count, held as two words so that a record holds only words.
+struct count_words {
+    uint32_t low;
+    uint32_t high;
+
+    [[nodiscard]] uint64_t value() const noexcept { return (uint64_t{high} << 32) | low; }
+
+    void add(uint64_t n) noexcept {
+        const uint64_t v = value() + n;
+        low = static_cast<uint32_t>(v);
+        high = static_cast<uint32_t>(v >> 32);
+    }
+};
+
+/// The counts that status() reports, since the wake count was last cleared. check_rtc clears them
+/// whenever it clears the wake count. The counts change at every flush, so they are held apart
+/// from the wake record. A reset in the middle of a change to them then leaves the wake count
+/// valid.
+struct counter_record {
+    static constexpr uint32_t record_magic = 0x31434c50; // "PLC1"
+
+    uint32_t magic;
+    // The bytes of log entries that reached the log in flash.
+    count_words bytes_written;
+    // The bytes of lines lost before they reached flash: the losses that a flush reported or a
+    // clear discarded, and the bytes that a failed flush didn't write.
+    count_words dropped;
+    // The appends to the log in flash that failed.
+    uint32_t write_failures;
+    // The CRC of the words before it.
+    uint32_t crc;
+};
+
 /// The number of reset kinds that are faults. Each has a bit of its own in
 /// fault_record::reset_kinds.
 inline constexpr size_t fault_reset_count = 7;
@@ -97,6 +130,7 @@ struct rtc_state {
     hint_record hint;
     wake_record wake;
     fault_record faults;
+    counter_record counters;
 };
 
 // A dynamic initializer would wipe them on every boot.
@@ -104,6 +138,7 @@ static_assert(std::is_trivially_default_constructible_v<rtc_state>);
 static_assert(std::has_unique_object_representations_v<hint_record>);
 static_assert(std::has_unique_object_representations_v<wake_record>);
 static_assert(std::has_unique_object_representations_v<fault_record>);
+static_assert(std::has_unique_object_representations_v<counter_record>);
 static_assert(check_fault_memory<CONFIG_IDFXX_PERSISTENT_LOG_SUPPRESSED_FAULTS>());
 
 /// The CRC of a record's words before its `crc`.
@@ -135,6 +170,10 @@ inline bool valid(const wake_record& r) noexcept {
     return sealed(r);
 }
 
+inline bool valid(const counter_record& r) noexcept {
+    return sealed(r);
+}
+
 inline bool valid(const fault_record& r) noexcept {
     return sealed(r) && r.has_core_dump_crc <= 1 && r.recording <= 1 &&
         r.reset_kinds < (uint32_t{1} << fault_reset_count);
@@ -144,8 +183,9 @@ inline bool valid(const fault_record& r) noexcept {
 rtc_state& rtc() noexcept;
 
 /// Checks each record separately, and zeroes and seals any record that isn't valid. Then it counts
-/// the wake. After a wake from deep sleep, the count is one more than before. Otherwise, it is 0.
-/// Start runs it once per boot, and the tests run it as a boot would.
+/// the wake. After a wake from deep sleep, the count is one more than before. Otherwise, it is 0,
+/// and the counts in the counter record are cleared too. Start runs it once per boot, and the
+/// tests run it as a boot would.
 ///
 /// @param deep_sleep_wake Whether the boot is a wake from deep sleep.
 void check_rtc(bool deep_sleep_wake) noexcept;

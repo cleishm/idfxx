@@ -18,6 +18,7 @@
 
 #include <array>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <esp_app_desc.h>
 #include <freertos/FreeRTOS.h>
@@ -339,6 +340,101 @@ TEST_CASE(
     // Leave the wake count as a boot other than a wake leaves it.
     TEST_ASSERT_TRUE(pl::try_stop().has_value());
     internal::check_rtc(false);
+}
+
+TEST_CASE(
+    "persistent_log status counts survive a wake and clear at another reset",
+    "[persistent_log]"
+) {
+    start_clean();
+    start_after(reset_reason::software);
+    auto st = pl::try_status();
+    TEST_ASSERT_TRUE(st.has_value());
+    TEST_ASSERT_EQUAL_UINT32(0, st->wake);
+    TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(st->bytes_written));
+    TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(st->dropped));
+    TEST_ASSERT_EQUAL_UINT32(0, st->write_failures);
+    // The flush writes the entry for the reset.
+    TEST_ASSERT_TRUE(pl::try_flush().has_value());
+    st = pl::try_status();
+    TEST_ASSERT_TRUE(st.has_value());
+    const auto written = static_cast<uint32_t>(st->bytes_written);
+    TEST_ASSERT_GREATER_THAN_UINT32(0, written);
+    // Set the other counts as a lost line and failed writes would.
+    TEST_ASSERT_TRUE(pl::try_stop().has_value());
+    auto& counters = internal::rtc().counters;
+    counters.dropped.add(9);
+    counters.write_failures += 2;
+    internal::seal(counters);
+
+    // A wake from deep sleep keeps the counts.
+    start_after(reset_reason::deep_sleep);
+    st = pl::try_status();
+    TEST_ASSERT_TRUE(st.has_value());
+    TEST_ASSERT_EQUAL_UINT32(1, st->wake);
+    TEST_ASSERT_EQUAL_UINT32(written, static_cast<uint32_t>(st->bytes_written));
+    TEST_ASSERT_EQUAL_UINT32(9, static_cast<uint32_t>(st->dropped));
+    TEST_ASSERT_EQUAL_UINT32(2, st->write_failures);
+
+    // Any other reset clears them, with the wake count.
+    start_after(reset_reason::software);
+    st = pl::try_status();
+    TEST_ASSERT_TRUE(st.has_value());
+    TEST_ASSERT_EQUAL_UINT32(0, st->wake);
+    TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(st->bytes_written));
+    TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(st->dropped));
+    TEST_ASSERT_EQUAL_UINT32(0, st->write_failures);
+}
+
+TEST_CASE(
+    "persistent_log status counts what a reset leaves in RTC memory after the reset",
+    "[persistent_log]"
+) {
+    start_clean();
+    // Lines that a reset leaves in RTC memory before a flush writes them. They are more than the
+    // ring holds, so the ring drops the oldest of them.
+    auto& ring = internal::rtc_ring();
+    std::array<char, 48> line;
+    for (int i = 0; i < 2 * CONFIG_IDFXX_PERSISTENT_LOG_RTC_RING_SIZE / 32; ++i) {
+        const int n =
+            std::snprintf(line.data(), line.size(), "3.0 +1 - pl left by reset %05d\n", i);
+        ring.append(std::string_view(line.data(), static_cast<size_t>(n)));
+    }
+    TEST_ASSERT_GREATER_THAN_UINT32(0, ring.dropped - ring.dropped_at_flush);
+    auto& counters = internal::rtc().counters;
+    counters.write_failures = 2;
+    internal::seal(counters);
+
+    // The reset sets the counts to 0. The lines and the loss stay in RTC memory, and they count in
+    // the new span.
+    start_after(reset_reason::software);
+    auto st = pl::try_status();
+    TEST_ASSERT_TRUE(st.has_value());
+    const uint32_t pending = ring.dropped - ring.dropped_at_flush;
+    TEST_ASSERT_GREATER_THAN_UINT32(0, pending);
+    TEST_ASSERT_EQUAL_UINT32(0, st->wake);
+    TEST_ASSERT_EQUAL_UINT32(0, st->write_failures);
+    TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(st->bytes_written));
+    TEST_ASSERT_EQUAL_UINT32(pending, static_cast<uint32_t>(st->dropped));
+    TEST_ASSERT_EQUAL_size_t(ring.unflushed(), st->unflushed);
+
+    // The flush writes the lines and reports the loss, and both count.
+    TEST_ASSERT_TRUE(pl::try_flush().has_value());
+    const std::string all = read_all();
+    TEST_ASSERT_EQUAL_size_t(1, occurrences(all, " I persistent_log: reset reason=software\n"));
+    TEST_ASSERT_GREATER_THAN_size_t(0, occurrences(all, " - pl left by reset "));
+    constexpr std::string_view label = " - W persistent_log: dropped ";
+    const size_t at = all.find(label);
+    TEST_ASSERT_TRUE(at != std::string::npos);
+    const auto reported =
+        static_cast<uint32_t>(std::strtoul(all.c_str() + at + label.size(), nullptr, 10));
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(pending, reported);
+    st = pl::try_status();
+    TEST_ASSERT_TRUE(st.has_value());
+    TEST_ASSERT_EQUAL_UINT32(reported, static_cast<uint32_t>(st->dropped));
+    TEST_ASSERT_EQUAL_UINT32(all.size(), static_cast<uint32_t>(st->bytes_written));
+    TEST_ASSERT_EQUAL_UINT32(0, st->write_failures);
+    TEST_ASSERT_EQUAL_size_t(0, st->unflushed);
 }
 
 TEST_CASE("persistent_log start logs the name of any other reset", "[persistent_log]") {

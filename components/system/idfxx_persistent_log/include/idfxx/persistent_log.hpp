@@ -1431,6 +1431,21 @@ void stop();
  */
 idfxx::result<void> try_stop();
 
+/**
+ * @brief Returns true while the log takes lines.
+ *
+ * It takes no lock, so it never waits. It returns true from the point in @ref start where the log
+ * begins to take lines. That point is before start handles the reset that preceded the boot. If
+ * start then fails, this function returns false again before start returns. It returns false from
+ * the point in @ref stop where the log stops taking lines, which is before the final flush.
+ *
+ * Other calls can succeed while it returns false: from the point in start where the log is open,
+ * and in stop until the log is closed. @ref try_status is one of them.
+ *
+ * @return True while the log takes lines, and false otherwise.
+ */
+[[nodiscard]] bool started() noexcept;
+
 // =============================================================================
 // Adding lines
 // =============================================================================
@@ -2760,31 +2775,145 @@ void clear_faults();
 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
 /**
- * @brief Counts the stored faults: the faults that a reader created now would list.
+ * @brief Returns the number of stored faults: the faults that a reader created now would list.
  *
- * Reads only each slot's header.
+ * The log keeps the count in memory, so this function usually reads no flash. A fault record or a
+ * clear that fails counts the faults again by reading each slot's header. If that count also
+ * fails, this function counts the faults the next time it is called. This function takes the
+ * log's lock, so it may wait for a flush, a fault record or a clear in progress.
  *
  * @return The count.
  * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
  * @throws std::system_error with `idfxx::errc::invalid_state` if the log isn't started,
  *         `idfxx::errc::not_supported` if it was started without fault slots
- *         (@ref config::faults), or with the flash error if a read fails.
+ *         (@ref config::faults), or with the flash error if this function counts the faults and a
+ *         read fails.
  */
 [[nodiscard]] size_t fault_count();
 #endif
 
 /**
- * @brief Counts the stored faults: the faults that a reader created now would list.
+ * @brief Returns the number of stored faults: the faults that a reader created now would list.
  *
- * Reads only each slot's header.
+ * The log keeps the count in memory, so this function usually reads no flash. A fault record or a
+ * clear that fails counts the faults again by reading each slot's header. If that count also
+ * fails, this function counts the faults the next time it is called. This function takes the
+ * log's lock, so it may wait for a flush, a fault record or a clear in progress.
  *
  * @return The count, or an error.
  * @retval idfxx::errc::invalid_state The log isn't started.
  * @retval idfxx::errc::not_supported The log was started without fault slots
  *         (@ref config::faults).
- * @retval other The flash error, if a read fails.
+ * @retval other The flash error, if this function counts the faults and a read fails.
  */
 [[nodiscard]] idfxx::result<size_t> try_fault_count();
+
+// =============================================================================
+// Status
+// =============================================================================
+
+/**
+ * @headerfile <idfxx/persistent_log>
+ * @brief The log's state, as @ref status returns it.
+ *
+ * @ref bytes_written, @ref dropped and @ref write_failures are counts that the log keeps in RTC
+ * memory. They continue across a wake from deep sleep, and across a stop and a start. They cover
+ * the same span as the wake count: a reset that isn't a wake from deep sleep sets them to 0. A
+ * start that finds the record of the counts or the wake count in RTC memory damaged also sets
+ * them to 0. A reset keeps the lines in RTC memory that no flush has written, and the loss that no
+ * flush has reported. They count in the span in which a flush writes or reports them. So the
+ * counts after a reset can include lines and losses from before it.
+ */
+struct log_status {
+    /// The boot count that @ref start was given (@ref config::boot_count).
+    uint32_t boot = 0;
+    /// The number of wakes from deep sleep since the last reset of another kind.
+    uint32_t wake = 0;
+    /// The number of bytes of flash that hold the log's entries. The fault slots are not included.
+    size_t log_size = 0;
+    /// The number of fault slots (@ref fault_config::slot_count), or 0 when the log was started
+    /// without fault slots.
+    size_t fault_slots = 0;
+    /// The size of each fault slot in bytes (@ref fault_config::slot_size), or 0 when the log was
+    /// started without fault slots. The first 512 bytes of a slot hold the fault, and the rest
+    /// holds its context.
+    size_t fault_slot_size = 0;
+    /// The size of the ring in RTC memory in bytes (`CONFIG_IDFXX_PERSISTENT_LOG_RTC_RING_SIZE`).
+    size_t rtc_ring_size = 0;
+    /// The number of bytes in RTC memory that are not yet written to flash.
+    size_t unflushed = 0;
+    /// The number of stored faults, as @ref fault_count returns it, or 0 when the log was started
+    /// without fault slots.
+    size_t faults = 0;
+    /// The number of bytes of entry text that reached the log in flash. The records that hold the
+    /// text in flash take more room than the text, and that extra room is not counted. A write
+    /// that fails counts the part of its text that reached flash. It includes the newline that
+    /// ends a line left unfinished in flash, which @ref start appends after a power cut and a
+    /// flush appends after a failed write. Lines that a reset leaves in RTC memory count in the
+    /// span in which a flush writes them. Faults and their context are not included.
+    uint64_t bytes_written = 0;
+    /// The number of bytes of lines that were lost before they reached flash. It counts these
+    /// bytes:
+    /// - The bytes that the RTC ring dropped. A flush reports them in a
+    ///   `W persistent_log: dropped <n> bytes` entry. They count as soon as they are dropped,
+    ///   before a flush reports them, and also when the entry that reports them fails to be
+    ///   written. Bytes that the ring dropped before a reset, and that no flush reported, count in
+    ///   the span after the reset.
+    /// - The bytes of the lines that a failed flush didn't write.
+    /// - The bytes that a ring in RTC memory that isn't valid holds, up to the ring's size. A ring
+    ///   is not valid when other code changes its memory while the log runs. Its bytes can't be
+    ///   trusted, so they are lost. They count as soon as @ref status, a flush or a clear finds
+    ///   the ring.
+    ///
+    /// The count never becomes lower within its span. @ref clear empties the RTC ring, but the
+    /// bytes that the ring dropped stay counted. The lines that clear removes from RTC memory are
+    /// not counted. A ring that isn't valid counts as lost, whether a flush or a clear finds it.
+    uint64_t dropped = 0;
+    /// The number of appends of entries to the log in flash that failed, including the sector
+    /// erases that they make. Each failed append counts once. A flush makes up to two appends:
+    /// one for the `dropped` entry, and one for the lines. @ref start makes one append when it
+    /// ends a line that a power cut left unfinished in flash. Faults are not included.
+    uint32_t write_failures = 0;
+};
+
+#ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
+/**
+ * @brief Returns the log's state: its geometry, the bytes waiting in RTC memory, the number of
+ *        stored faults, and the counts of what was written to flash and lost.
+ *
+ * It reads no flash, except when it counts the faults (see @ref fault_count). It takes the log's
+ * lock, so it may wait for a flush, a fault record or a clear in progress, for up to about the
+ * time of one slot erase. It takes the lock of the ring in RTC memory only to read
+ * @ref log_status::unflushed and the bytes lost that no flush has reported yet.
+ *
+ * @code
+ * const auto s = idfxx::persistent_log::status();
+ * send(std::format("written={} dropped={} failures={}", s.bytes_written, s.dropped,
+ *                  s.write_failures));
+ * @endcode
+ *
+ * @return The state.
+ * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
+ * @throws std::system_error with `idfxx::errc::invalid_state` if the log isn't started, or with
+ *         the flash error if this function counts the faults and a read fails.
+ */
+[[nodiscard]] log_status status();
+#endif
+
+/**
+ * @brief Returns the log's state: its geometry, the bytes waiting in RTC memory, the number of
+ *        stored faults, and the counts of what was written to flash and lost.
+ *
+ * It reads no flash, except when it counts the faults (see @ref try_fault_count). It takes the
+ * log's lock, so it may wait for a flush, a fault record or a clear in progress, for up to about
+ * the time of one slot erase. It takes the lock of the ring in RTC memory only to read
+ * @ref log_status::unflushed and the bytes lost that no flush has reported yet.
+ *
+ * @return The state, or an error.
+ * @retval idfxx::errc::invalid_state The log isn't started.
+ * @retval other The flash error, if this function counts the faults and a read fails.
+ */
+[[nodiscard]] idfxx::result<log_status> try_status();
 
 /** @cond INTERNAL */
 inline idfxx::result<bool> try_record_fault(std::string_view kind, suppress_repeats_t tag) {
@@ -2846,6 +2975,10 @@ inline void clear_faults() {
 
 inline size_t fault_count() {
     return unwrap(try_fault_count());
+}
+
+inline log_status status() {
+    return unwrap(try_status());
 }
 #endif
 

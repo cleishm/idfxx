@@ -510,6 +510,98 @@ TEST_CASE("flash_log moves on from a record a power cut tore", "[persistent_log]
     TEST_ASSERT_EQUAL_size_t(0, store.overwrites());
 }
 
+TEST_CASE("flash_log gives the part of a failed append that is in the log", "[persistent_log]") {
+    ram_sector_store store(8, small_sector);
+    auto flash = open_log(store);
+    // A whole append gives all of its text.
+    append_counts counts;
+    const std::string first = lines(0, 3);
+    TEST_ASSERT_TRUE(flash.try_append(first, counts).has_value());
+    TEST_ASSERT_EQUAL_size_t(first.size(), counts.text);
+    TEST_ASSERT_EQUAL_size_t(0, counts.newline);
+
+    // Text that takes several records, with the power cut in the second sector. The records
+    // before the cut are in the log.
+    const std::string text = lines(100, 60);
+    store.cut_after(small_sector);
+    TEST_ASSERT_FALSE(flash.try_append(text, counts).has_value());
+    store.restore_power();
+    TEST_ASSERT_GREATER_THAN_size_t(0, counts.text);
+    TEST_ASSERT_LESS_THAN_size_t(text.size(), counts.text);
+    TEST_ASSERT_EQUAL_size_t(0, counts.newline);
+    // The reader ends the line that the torn record cut.
+    std::string kept = first + text.substr(0, counts.text);
+    if (!kept.ends_with('\n')) {
+        kept += '\n';
+    }
+    assert_same(kept, read_all(open_log(store)));
+
+    // An append that fails before it writes anything gives 0.
+    store.cut_after(0);
+    TEST_ASSERT_FALSE(flash.try_append(text, counts).has_value());
+    store.restore_power();
+    TEST_ASSERT_EQUAL_size_t(0, counts.text);
+    TEST_ASSERT_EQUAL_size_t(0, counts.newline);
+}
+
+TEST_CASE(
+    "flash_log counts the newline that ends a line a failed append left",
+    "[persistent_log]"
+) {
+    ram_sector_store store(8, small_sector);
+    auto flash = open_log(store);
+    append(flash, "e00000\ne00001 cut");
+    // The append fails before it writes anything, so the log ends partway through a line.
+    store.cut_after(0);
+    TEST_ASSERT_FALSE(flash.try_append(" lost\n").has_value());
+    store.restore_power();
+    // The next append ends the line first, and counts the newline apart from its text.
+    append_counts counts;
+    TEST_ASSERT_TRUE(flash.try_append("e00002\n", counts).has_value());
+    TEST_ASSERT_EQUAL_size_t(7, counts.text);
+    TEST_ASSERT_EQUAL_size_t(1, counts.newline);
+    TEST_ASSERT_TRUE(flash.try_append("e00003\n", counts).has_value());
+    TEST_ASSERT_EQUAL_size_t(7, counts.text);
+    TEST_ASSERT_EQUAL_size_t(0, counts.newline);
+    assert_same("e00000\ne00001 cut\ne00002\ne00003\n", read_all(flash));
+
+    // The newline lands, and then the text fails partway. The counts give both.
+    append(flash, "e00004 cut");
+    store.cut_after(0);
+    TEST_ASSERT_FALSE(flash.try_append(" lost\n").has_value());
+    store.restore_power();
+    const std::string text = lines(100, 60);
+    store.cut_after(2 * small_sector);
+    TEST_ASSERT_FALSE(flash.try_append(text, counts).has_value());
+    store.restore_power();
+    TEST_ASSERT_EQUAL_size_t(1, counts.newline);
+    TEST_ASSERT_GREATER_THAN_size_t(0, counts.text);
+    TEST_ASSERT_LESS_THAN_size_t(text.size(), counts.text);
+    std::string kept = "e00000\ne00001 cut\ne00002\ne00003\ne00004 cut\n";
+    kept += text.substr(0, counts.text);
+    if (!kept.ends_with('\n')) {
+        kept += '\n';
+    }
+    assert_same(kept, read_all(open_log(store)));
+}
+
+TEST_CASE("flash_log end_line after a failed append ends the line once", "[persistent_log]") {
+    ram_sector_store store(8, small_sector);
+    auto flash = open_log(store);
+    append(flash, "e00000\ne00001 cut");
+    store.cut_after(0);
+    TEST_ASSERT_FALSE(flash.try_append(" lost\n").has_value());
+    store.restore_power();
+    append_counts counts;
+    TEST_ASSERT_TRUE(flash.try_end_line(counts).has_value());
+    TEST_ASSERT_EQUAL_size_t(1, counts.newline);
+    TEST_ASSERT_EQUAL_size_t(0, counts.text);
+    // The line is ended, so the next append writes no newline of its own.
+    TEST_ASSERT_TRUE(flash.try_append("e00002\n", counts).has_value());
+    TEST_ASSERT_EQUAL_size_t(0, counts.newline);
+    assert_same("e00000\ne00001 cut\ne00002\n", read_all(flash));
+}
+
 TEST_CASE("flash_log reads on from a torn record at the start of a line", "[persistent_log]") {
     for (size_t chunk : {1, 3, 7, 64}) {
         ram_sector_store store(8, small_sector);
@@ -534,7 +626,10 @@ TEST_CASE("flash_log end_line ends a last line cut short", "[persistent_log]") {
         // With an empty log, nothing is written.
         ram_sector_store store(8, small_sector);
         auto flash = open_log(store);
-        TEST_ASSERT_TRUE(flash.try_end_line().has_value());
+        append_counts counts{.text = 5, .newline = 5};
+        TEST_ASSERT_TRUE(flash.try_end_line(counts).has_value());
+        TEST_ASSERT_EQUAL_size_t(0, counts.text);
+        TEST_ASSERT_EQUAL_size_t(0, counts.newline);
         TEST_ASSERT_FALSE(flash.head().has_value());
         assert_same("", read_all(flash));
     }
@@ -555,12 +650,17 @@ TEST_CASE("flash_log end_line ends a last line cut short", "[persistent_log]") {
         assert_same("", read_all(flash));
     }
     {
-        // When the log ends partway through a line, a newline is appended, and only once.
+        // When the log ends partway through a line, a newline is appended, and only once. The
+        // count of bytes appended is 1, and then 0.
         ram_sector_store store(8, small_sector);
         auto flash = open_log(store);
         append(flash, "e00000\ne00001 cut");
-        TEST_ASSERT_TRUE(flash.try_end_line().has_value());
-        TEST_ASSERT_TRUE(flash.try_end_line().has_value());
+        append_counts counts{.text = 5, .newline = 5};
+        TEST_ASSERT_TRUE(flash.try_end_line(counts).has_value());
+        TEST_ASSERT_EQUAL_size_t(0, counts.text);
+        TEST_ASSERT_EQUAL_size_t(1, counts.newline);
+        TEST_ASSERT_TRUE(flash.try_end_line(counts).has_value());
+        TEST_ASSERT_EQUAL_size_t(0, counts.newline);
         append(flash, "e00002\n");
         assert_same("e00000\ne00001 cut\ne00002\n", read_all(flash));
     }
@@ -1531,6 +1631,13 @@ TEST_CASE("flash_log's throwing calls throw what the try_ calls return", "[persi
     flash.append("cut");
     flash.end_line();
     TEST_ASSERT_TRUE("after\ncut\n" == read_all(flash));
+    flash.append("cut again");
+    append_counts counts;
+    flash.end_line(counts);
+    TEST_ASSERT_EQUAL_size_t(1, counts.newline);
+    flash.append("more\n", counts);
+    TEST_ASSERT_EQUAL_size_t(5, counts.text);
+    TEST_ASSERT_TRUE("after\ncut\ncut again\nmore\n" == read_all(flash));
 
     store.cut_after(0);
     TEST_ASSERT_TRUE(code_of([&] { flash.append("lost\n"); }) == idfxx::errc::invalid_state);
@@ -1538,6 +1645,7 @@ TEST_CASE("flash_log's throwing calls throw what the try_ calls return", "[persi
     TEST_ASSERT_TRUE(code_of([&] { (void)flash.read(); }) == idfxx::errc::invalid_state);
     TEST_ASSERT_TRUE(code_of([&] { (void)flash.tail(tail); }) == idfxx::errc::invalid_state);
     TEST_ASSERT_TRUE(code_of([&] { flash.end_line(); }) == idfxx::errc::invalid_state);
+    TEST_ASSERT_TRUE(code_of([&] { flash.end_line(counts); }) == idfxx::errc::invalid_state);
 }
 #endif
 

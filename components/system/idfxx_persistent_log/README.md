@@ -210,6 +210,7 @@ idfxx::result<void> send_this_boot(uint32_t boot_count) {
 | ---- | ----------- |
 | `start(config)` / `try_start` | Opens the log, and starts capture and the writer task. The first start of a boot also logs the reset that caused the boot, or records it as a fault. A wake from deep sleep adds nothing. |
 | `stop()` / `try_stop` | Stops accepting lines, stops the writer task, flushes, and closes the log. |
+| `started()` | Returns true while the log takes lines. It takes no lock. |
 | `append(text)` | Adds an entry from the app to the RTC ring. It never waits for flash. |
 | `append(fmt, args...)` | Formats `args` with `fmt`, as `std::format` does, then adds the result as `append(text)` does. A call with only text and no arguments uses `append(text)`, so braces in it are stored as they are. |
 | `flush()`, `flush_if_pending(threshold)` | Writes the lines waiting in RTC memory to flash. `flush_if_pending` does so only when at least `threshold` bytes are waiting. |
@@ -227,7 +228,8 @@ idfxx::result<void> send_this_boot(uint32_t boot_count) {
 | `record_fault(kind, detail, suppress_repeats)`, `record_fault(kind, suppress_repeats)` | Records the fault as above, then suppresses its kind. Later faults of that kind are only logged. |
 | `lift_suppression(kind)` | Lifts the suppression of `kind`, so that its next fault is recorded again. |
 | `read_faults()` → `fault_reader` | Steps through the stored faults, oldest first: each fault's header, then its context, either one entry at a time or as text. `for (const auto& f : faults)` or `next(f)` reads the faults. `for (const auto& e : faults.context())` or `next_context(e)` reads a context's entries, and `next_context_text(out)` reads it as text. |
-| `clear_faults()`, `fault_count()` | `clear_faults()` forgets the stored faults and the suppressed kinds. `fault_count()` counts the stored faults. |
+| `clear_faults()`, `fault_count()` | `clear_faults()` forgets the stored faults and the suppressed kinds. `fault_count()` returns the number of stored faults, which the log keeps in memory. |
+| `status()` → `log_status` | Returns the boot and wake counts, the sizes of the log, the fault slots and the RTC ring, the bytes waiting in RTC memory, the number of stored faults, and the counts of bytes written to flash, bytes lost and failed writes. |
 | `fault` | A fault read from storage: `sequence()`, `kind()`, `detail()`, `boot()`, `wake()`, `wall_time()`, `uptime()`, `version()`, `elf_sha256()`, `task()`, `exception_pc()`, `frames()`, `damaged()`, `context_size()`. |
 | `std::format("{}", f)` | A `fault` as one line, at most `max_fault_line_size` characters. |
 | `config` | Storage, boot count, wall clock, writer, capture and fault slots. |
@@ -238,17 +240,18 @@ idfxx::result<void> send_this_boot(uint32_t boot_count) {
 | `partition_sector_store(part)`, `(part, offset, length)` / `make` | A store for a whole partition, or for part of one. |
 
 Every call that can fail has a `try_` form returning `idfxx::result`. `append()`,
-`copy_newest_in_memory()`, `entries()`, `next_entry()` and `lift_suppression()` don't fail. An
-exception that a formatter throws passes out of the formatting `append()`. The readers are ranges
-only when `CONFIG_COMPILER_CXX_EXCEPTIONS` is enabled, because their iterators throw a read's
-error. Without exceptions, read with `try_next()`, `try_next_context()` and `try_next_context_text()`.
+`copy_newest_in_memory()`, `entries()`, `next_entry()`, `lift_suppression()` and `started()` don't
+fail. An exception that a formatter throws passes out of the formatting `append()`. The readers
+are ranges only when `CONFIG_COMPILER_CXX_EXCEPTIONS` is enabled, because their iterators throw a
+read's error. Without exceptions, read with `try_next()`, `try_next_context()` and
+`try_next_context_text()`.
 
 ## Error Handling
 
 | Error | Returned by | When |
 | ----- | ----------- | ---- |
 | `idfxx::errc::invalid_state` | `start` | The log is already started, or capture is on and `CONFIG_IDFXX_LOG_MAX_SINKS` sinks are already added to `idfxx::log`. |
-| `idfxx::errc::invalid_state` | `stop`, `flush`, `flush_if_pending`, `read`, `read_newest`, `read_text`, `copy_newest`, `clear`, the fault calls | The log isn't started. |
+| `idfxx::errc::invalid_state` | `stop`, `flush`, `flush_if_pending`, `read`, `read_newest`, `read_text`, `copy_newest`, `clear`, the fault calls, `status` | The log isn't started. |
 | `idfxx::errc::invalid_state` | `entry_reader::next`, `text_reader::next`, `fault_reader::next`, `next_context`, `next_context_text`, and the readers' iterators | The log was stopped after the reader was created. |
 | `idfxx::errc::not_found` | `start` | No partition has the label in `config::storage`. |
 | `idfxx::errc::invalid_arg` | `start` | The store is null, the store's geometry is not one the log supports, the writer's interval or threshold is out of range, the writer's stack is smaller than `configMINIMAL_STACK_SIZE`, the writer's priority is not less than `configMAX_PRIORITIES`, the fault slot count is 0, the fault slot size is 512 bytes or less or is not a multiple of the storage's sector size, or the fault slots do not fit in the storage with at least two sectors left for the log. |
@@ -399,6 +402,21 @@ as it was written is listed with `damaged()` set.
 - **Fault slots add to the time of each start.** With fault slots, every `start()` reads the
   header of every fault slot. This includes the start after a wake from deep sleep. So each slot
   adds to the time that `start()` takes.
+- **`status()` counts since the last reset that isn't a wake.** The log keeps
+  `log_status::bytes_written`, `dropped` and `write_failures` in RTC memory. They continue across a
+  wake from deep sleep, and across `stop()` and `start()`. A reset that isn't a wake from deep
+  sleep sets them to 0, as it does the wake count. `clear()` doesn't set them to 0, and the counts
+  never become lower in between. `dropped` counts the bytes that the RTC ring dropped as soon as
+  they are dropped, and the bytes of the lines that a failed flush didn't write. The lines that
+  `clear()` removes are not counted. A ring in RTC memory that isn't valid, because other code
+  changed its memory, counts as lost, whether a flush or a clear finds it.
+  `bytes_written` counts the text that reached flash, not the room that its records take. A reset
+  keeps the lines in RTC memory that no flush has written, and the loss that no flush has
+  reported. They count in the span in which a flush writes or reports them. So the counts after a
+  reset can include lines and losses from before it.
+- **`status()` and `fault_count()` may wait.** They usually read no flash, but they take the log's
+  lock. So they may wait for a flush, a fault record or a clear in progress, for up to about one
+  slot erase. `started()` takes no lock.
 - **Readers stay valid.** An `entry_reader`, `text_reader` or `fault_reader` can be kept while the
   log is written, flushed or cleared, and any task can call it. A reader ends where the log (or the
   list of faults) ended when the reader was created. A `fault_reader` leaves out a fault that is

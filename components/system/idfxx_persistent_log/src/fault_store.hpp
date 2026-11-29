@@ -59,6 +59,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <vector>
 
 namespace idfxx::persistent_log {
 
@@ -195,8 +196,9 @@ public:
     /**
      * @brief Opens the fault store in a sector store, finding where the next entry goes.
      *
-     * It reads every slot's header, and nothing else. The next entry goes in the slot after the
-     * entry with the highest sequence number, and it takes the next sequence number.
+     * It reads every slot's header, and nothing else. It counts the entries that a reader would
+     * list (see @ref try_count). The next entry goes in the slot after the entry with the highest
+     * sequence number, and it takes the next sequence number.
      *
      * @param store     The region that holds the entries. Bytes past the last whole slot are
      *                  unused.
@@ -222,8 +224,9 @@ public:
     /**
      * @brief Opens the fault store in a sector store, finding where the next entry goes.
      *
-     * It reads every slot's header, and nothing else. The next entry goes in the slot after the
-     * entry with the highest sequence number, and it takes the next sequence number.
+     * It reads every slot's header, and nothing else. It counts the entries that a reader would
+     * list (see @ref try_count). The next entry goes in the slot after the entry with the highest
+     * sequence number, and it takes the next sequence number.
      *
      * @param store     The region that holds the entries. Bytes past the last whole slot are
      *                  unused.
@@ -368,23 +371,33 @@ public:
 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
     /**
-     * @brief Counts the entries that a reader would list.
+     * @brief Returns the number of entries that a reader would list.
      *
-     * It reads every slot's header.
+     * The store keeps the count in memory. @ref open counts the entries, and each record and clear
+     * that succeeds updates the count. A record or clear that fails counts the entries again,
+     * because the slots may then hold something that the update doesn't account for. If that
+     * count fails too, this function counts the entries the next time it is called, by reading
+     * every slot's header. Otherwise, it reads nothing.
      *
      * @return The count.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
-     * @throws std::system_error with the store's error if a read fails.
+     * @throws std::system_error with the store's error if this function counts the entries and a
+     *         read fails.
      */
     [[nodiscard]] size_t count() const { return unwrap(try_count()); }
 #endif
 
     /**
-     * @brief Counts the entries that a reader would list.
+     * @brief Returns the number of entries that a reader would list.
      *
-     * It reads every slot's header.
+     * The store keeps the count in memory. @ref try_open counts the entries, and each record and
+     * clear that succeeds updates the count. A record or clear that fails counts the entries
+     * again, because the slots may then hold something that the update doesn't account for. If
+     * that count fails too, this function counts the entries the next time it is called, by
+     * reading every slot's header. Otherwise, it reads nothing.
      *
-     * @return The count, or the store's error.
+     * @return The count, or the store's error if this function counts the entries and a read
+     *         fails.
      */
     [[nodiscard]] idfxx::result<size_t> try_count() const;
 
@@ -404,6 +417,9 @@ public:
 
     /** @brief Returns the number of slots, which is the most entries that the store holds. */
     [[nodiscard]] size_t slots() const { return _slots; }
+
+    /** @brief Returns the size of each slot, as given to @ref try_open. */
+    [[nodiscard]] size_t slot_size() const { return _slot_size; }
 
     /**
      * @brief Returns true when @ref open read an entry header with a newer layout than this one.
@@ -430,9 +446,22 @@ public:
 private:
     explicit fault_store(sector_store& store, size_t slot_size);
 
+    // What a slot's header held when it was last read or written: whether it holds an entry, and
+    // the entry's sequence number.
+    struct slot_id {
+        bool entry = false;
+        uint32_t seq = 0;
+    };
+
     [[nodiscard]] idfxx::result<void> _scan();
+    [[nodiscard]] idfxx::result<void> _read_slots() const;
+    [[nodiscard]] bool _listed(const slot_id& id) const;
+    [[nodiscard]] size_t _count_listed() const;
+    [[nodiscard]] uint32_t _next_slot() const;
     [[nodiscard]] idfxx::result<uint32_t>
     _write_entry(std::string_view kind, const fault_input& f, fault_context* context);
+    [[nodiscard]] idfxx::result<uint32_t>
+    _put_entry(std::string_view kind, const fault_input& f, fault_context* context);
 
     sector_store* _store;
     size_t _slot_size;
@@ -447,6 +476,12 @@ private:
     // The CRC of the last core dump taken, as the newest entry holds it. The next entry carries it
     // forward unless its fault took a newer dump.
     std::optional<uint32_t> _last_dump_crc;
+    // What each slot holds, as the store last read or wrote it. After a read fails, it may be out
+    // of date, and _count is std::nullopt.
+    mutable std::vector<slot_id> _slot_ids;
+    // The number of entries that a reader would list, or std::nullopt when a count failed. Then
+    // try_count() reads every slot's header again.
+    mutable std::optional<size_t> _count;
 };
 
 /**

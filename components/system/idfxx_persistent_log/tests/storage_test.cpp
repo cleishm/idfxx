@@ -1080,6 +1080,97 @@ TEST_CASE(
     TEST_ASSERT_TRUE(pl::try_stop().has_value());
 }
 
+namespace {
+
+// A store that passes each call on to a RAM store, and fails its erases once a number of them is
+// used up. While the number is below 0, every erase succeeds.
+class erase_budget_store final : public pl::sector_store {
+public:
+    erase_budget_store(std::shared_ptr<pl::ram_sector_store> ram, std::shared_ptr<int> erases)
+        : sector_store(ram->size(), ram->sector_size(), ram->write_size())
+        , _ram(std::move(ram))
+        , _erases(std::move(erases)) {}
+
+private:
+    idfxx::result<void> do_read(size_t offset, idfxx::byte_span dst) const override {
+        return _ram->try_read(offset, dst);
+    }
+    idfxx::result<void> do_read_raw(size_t offset, idfxx::byte_span dst) const override {
+        return _ram->try_read_raw(offset, dst);
+    }
+    idfxx::result<void> do_write(size_t offset, idfxx::byte_view src) override {
+        return _ram->try_write(offset, src);
+    }
+    idfxx::result<void> do_erase_sector(size_t index) override {
+        if (*_erases == 0) {
+            return idfxx::error(idfxx::errc::fail);
+        }
+        if (*_erases > 0) {
+            --*_erases;
+        }
+        return _ram->try_erase_sector(index);
+    }
+
+    std::shared_ptr<pl::ram_sector_store> _ram;
+    std::shared_ptr<int> _erases;
+};
+
+pl::log_status status_now() {
+    auto st = pl::try_status();
+    TEST_ASSERT_TRUE(st.has_value());
+    return *st;
+}
+
+} // namespace
+
+TEST_CASE(
+    "persistent_log status counts the newline that a failed flush writes first",
+    "[persistent_log]"
+) {
+    idfxx::test::run_after_each_test(stop_log);
+    auto erases = std::make_shared<int>(-1);
+    auto store = std::make_unique<erase_budget_store>(make_ram(8, 256), erases);
+    TEST_ASSERT_TRUE(pl::try_start(store_config(std::move(store))).has_value());
+    TEST_ASSERT_TRUE(pl::try_clear().has_value());
+
+    // The entry is longer than a sector holds. The flush writes its first part to the head
+    // sector, and then fails to start the next sector. The log ends partway through a line.
+    pl::append(std::string(CONFIG_IDFXX_PERSISTENT_LOG_MAX_LINE, 'y'));
+    const auto before = status_now();
+    *erases = 0;
+    TEST_ASSERT_FALSE(pl::try_flush().has_value());
+    const auto first = status_now();
+    const auto first_written = static_cast<uint32_t>(first.bytes_written - before.bytes_written);
+    const auto first_lost = static_cast<uint32_t>(first.dropped - before.dropped);
+    TEST_ASSERT_GREATER_THAN_UINT32(0, first_written);
+    TEST_ASSERT_GREATER_THAN_UINT32(0, first_lost);
+    TEST_ASSERT_EQUAL_UINT32(before.unflushed, first_written + first_lost);
+
+    // The next flush starts a sector for the newline that ends that line. It writes the first part
+    // of the next entry after the newline, and then fails to start another sector. The newline
+    // counts as written, and the entry's bytes that didn't reach flash count as dropped.
+    pl::append(std::string(CONFIG_IDFXX_PERSISTENT_LOG_MAX_LINE, 'z'));
+    const size_t waiting = status_now().unflushed;
+    *erases = 1;
+    TEST_ASSERT_FALSE(pl::try_flush().has_value());
+    *erases = -1;
+    const auto second = status_now();
+    const auto written = static_cast<uint32_t>(second.bytes_written - first.bytes_written);
+    const auto lost = static_cast<uint32_t>(second.dropped - first.dropped);
+    TEST_ASSERT_GREATER_THAN_UINT32(1, written);
+    TEST_ASSERT_GREATER_THAN_UINT32(0, lost);
+    TEST_ASSERT_EQUAL_UINT32(waiting + 1, written + lost);
+    TEST_ASSERT_EQUAL_UINT32(first.write_failures + 1, second.write_failures);
+
+    // Flash holds the first entry's part, the newline, and the second entry's part.
+    const std::string all = read_all();
+    const size_t end = all.find("y\n");
+    TEST_ASSERT_TRUE(end != std::string::npos);
+    TEST_ASSERT_EQUAL_size_t(first_written, end + 1);
+    TEST_ASSERT_TRUE(all.substr(end + 2, written - 1).ends_with('z'));
+    TEST_ASSERT_TRUE(pl::try_stop().has_value());
+}
+
 TEST_CASE(
     "persistent_log entry reader cuts an entry and resumes across an overwritten sector",
     "[persistent_log]"
