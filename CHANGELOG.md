@@ -8,6 +8,8 @@ component changes.
 
 ## Unreleased
 
+- `idfxx_http_server` `3.0.1` — `send_error` and `try_send_error` with a code that has no default
+  error response and an empty message no longer crash.
 - `idfxx_core` `1.4.0` — `<idfxx/hex>` parses hexadecimal text with `parse_hex` and
   `try_parse_hex`. The bytes go into the caller's buffer or into a `std::array`. The text can
   have a separator between bytes.

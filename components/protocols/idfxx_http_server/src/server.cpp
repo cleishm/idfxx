@@ -1013,11 +1013,11 @@ result<void> request::try_send_error(int code, std::string_view message) {
         err_code = HTTPD_505_VERSION_NOT_SUPPORTED;
         break;
     default:
-        // For unmapped codes, use custom error response
+        // For unmapped codes, use custom error response. httpd reads the message as a C string, so
+        // an empty message is passed as "" and never as a null pointer.
         _status_str = std::to_string(code);
-        esp_err_t err = httpd_resp_send_custom_err(
-            _req, _status_str.c_str(), message.empty() ? nullptr : std::string(message).c_str()
-        );
+        std::string msg_str{message};
+        esp_err_t err = httpd_resp_send_custom_err(_req, _status_str.c_str(), msg_str.c_str());
         if (err != ESP_OK) {
             return http_server_error(err);
         }
