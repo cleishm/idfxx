@@ -10,7 +10,7 @@ dependencies:
     public: true
     override_path: ../../core/idfxx_core
   cleishm/idfxx_epaper:
-    version: "^2.0.0"
+    version: "^2.1.0"
     public: true
     override_path: ../../displays/idfxx_epaper
   cleishm/idfxx_gpio:

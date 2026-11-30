@@ -35,8 +35,10 @@ result<void> panel::_try_write_rows(
     if (x + fb.width() > _width || y + row_end > _height) {
         return error(errc::invalid_arg);
     }
-    if (auto r = do_wait(std::nullopt); !r) {
-        return r;
+    if (!do_has_shadow_frame()) {
+        if (auto r = do_wait(std::nullopt); !r) {
+            return r;
+        }
     }
     return do_write(fb, row_start, row_end, x, y);
 }

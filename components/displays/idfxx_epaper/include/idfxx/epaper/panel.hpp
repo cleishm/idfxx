@@ -613,8 +613,10 @@ public:
         if (_asleep) {
             return error(errc::invalid_state);
         }
-        if (auto r = do_wait(std::nullopt); !r) {
-            return r;
+        if (!do_has_shadow_frame()) {
+            if (auto r = do_wait(std::nullopt); !r) {
+                return r;
+            }
         }
         if (auto r = do_clear(); !r) {
             return r;
@@ -752,7 +754,10 @@ public:
      * The panel must not be commanded while the glass is updating, so the
      * next panel operation (a write, clear, refresh, color-mode change, or
      * sleep) first completes the outstanding update. A caller that only
-     * refreshes periodically therefore does not wait for the update.
+     * refreshes periodically therefore does not wait for the update. Some
+     * drivers keep a shadow frame: a copy of the frame in host memory.
+     * Their writes and clears do not wait, so the next frame can be written
+     * while the glass updates. Such a driver says so in its documentation.
      *
      * Dropping the future is safe: the update continues and is completed
      * by the next operation. To check later whether the update is done, keep
@@ -1166,8 +1171,10 @@ protected:
     // color-mode match, refresh-mode support, partial-refresh baseline
     // promotion). Every hook that commands the controller (do_write,
     // do_clear, do_restore_baseline, do_refresh, do_set_color_mode,
-    // do_sleep) is preceded by a do_wait() that completes any update that a
-    // previous do_refresh left running.
+    // do_sleep, and do_wake on an awake panel) is preceded by a do_wait()
+    // that completes any update that a previous do_refresh left running.
+    // When do_has_shadow_frame() reports true, do_write and do_clear are
+    // called without that wait.
     // =========================================================================
 
     /// Hook for @ref try_write / @ref try_write_rows (monochrome). Uploads
@@ -1240,7 +1247,9 @@ protected:
     ///
     /// May return as soon as the update is started, while the glass is
     /// still updating. The base class waits via @ref do_wait before the
-    /// next controller hook (and in @ref try_refresh). The BUSY line must
+    /// next controller hook (and in @ref try_refresh). When
+    /// @ref do_has_shadow_frame reports true, it does not wait before
+    /// @ref do_write and @ref do_clear. The BUSY line must
     /// already be asserted on return, so that a @ref try_start_refresh
     /// future cannot read a stale idle level. A driver with post-update work
     /// (for example re-arming an old-image plane) defers it to its
@@ -1310,6 +1319,21 @@ protected:
         return wait_busy(timeout);
     }
 
+    /// Hook that reports whether the driver keeps a shadow frame: a copy of
+    /// the frame in host memory. Such a driver's @ref do_write and
+    /// @ref do_clear change only the shadow frame and send nothing to the
+    /// controller. Its @ref do_refresh sends the shadow frame to the
+    /// controller before it starts the update, and nothing else reads the
+    /// shadow frame while the glass updates. When this hook
+    /// reports true, the base calls @ref do_write and @ref do_clear without
+    /// first calling @ref do_wait. A write or clear then does not block
+    /// while the glass updates. Work that @ref do_wait finishes after an
+    /// update stays outstanding until the next hook that the base waits
+    /// before, unless the driver finishes it itself (see @ref is_busy). The
+    /// other hooks are still preceded by @ref do_wait. The default reports
+    /// false.
+    [[nodiscard]] virtual bool do_has_shadow_frame() const noexcept { return false; }
+
     /**
      * @brief Configures the direction of the BUSY and reset pins.
      *
@@ -1340,6 +1364,18 @@ protected:
      */
     [[nodiscard]] result<void>
     wait_busy(std::optional<std::chrono::milliseconds> timeout = std::nullopt);
+
+    /**
+     * @brief Reports whether the controller is busy.
+     *
+     * Reads the BUSY pin configured at construction once, without waiting.
+     *
+     * @return True if the BUSY pin is at the busy level. False if it is not,
+     *         or if no BUSY pin is configured.
+     */
+    [[nodiscard]] bool is_busy() const noexcept {
+        return _busy_gpio.is_connected() && _busy_gpio.get_level() == _busy_level;
+    }
 
     /**
      * @brief Pulses the reset line and waits for the controller to settle.
