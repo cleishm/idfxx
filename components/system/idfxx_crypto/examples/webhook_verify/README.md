@@ -16,6 +16,8 @@ malformed, or if the signature doesn't match.
 - Importing the shared secret as a key with `idfxx::crypto::mac::hmac_sha256::import_key()`
 - Starting an `idfxx::http::server` and registering a POST handler with `on_post()`
 - Reading the `X-Signature` header with `header()`, and the body piece by piece with `read()`
+- Decoding the hex digits of the signature with `idfxx::try_parse_hex<N>()`, which fails if the
+  text is not exactly `N` bytes of hex
 - Authenticating the body with an `idfxx::crypto::mac::hmac_sha256` created from the key, adding
   each piece with `update()`, then checking the sender's signature with `verify()`, which compares
   the tags in constant time

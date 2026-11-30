@@ -18,8 +18,9 @@ allocators, and chrono utilities for modern C++ ESP-IDF development.
 - **Random number generation** — hardware RNG with `UniformRandomBitGenerator` support
 - **Byte views** — `byte_view` and `byte_span`, non-owning views that accept any `std::byte`
   or `uint8_t` buffer, so that one API accepts both kinds of buffer
-- **Hex formatting** — `hex(bytes, options)` renders any byte buffer as hexadecimal text, with an
-  optional separator and letter case, for `std::format` and `to_string`
+- **Hex formatting and parsing** — `hex(bytes, options)` renders any byte buffer as hexadecimal
+  text, with an optional separator and letter case, for `std::format` and `to_string`.
+  `parse_hex()` reads hexadecimal text into the caller's buffer or into a `std::array`
 - **Byte sources** — the `byte_source` concept for code that consumes a stream of bytes, with
   in-memory and `FILE*` sources
 - **UTF-8 decoding** — `utf8_view` iterates UTF-8 text as code points, replacing malformed input
@@ -201,7 +202,7 @@ memory::walk(memory::capabilities::default_heap, [](memory::region rgn, memory::
 bool ok = memory::check_integrity();
 ```
 
-### Hex Formatting
+### Hex Formatting and Parsing
 
 `idfxx::hex` presents any byte buffer accepted by `idfxx::byte_view` as hexadecimal text, two digits
 per byte. Choose a separator and letter case with `hex_options`, and render it with `std::format`
@@ -216,6 +217,23 @@ auto plain = idfxx::to_string(idfxx::hex(mac)); // "aabbcc010203"
 
 idfxx::hex_options opts{.separator = ":", .letter_case = idfxx::hex_case::upper};
 auto text = std::format("MAC {}", idfxx::hex(mac, opts)); // "MAC AA:BB:CC:01:02:03"
+```
+
+`idfxx::parse_hex()` reads hexadecimal text back into bytes. Each byte is two hex digits, in either
+letter case. Give a separator if the text has one between bytes. The buffer form fills the front of
+the caller's buffer and returns the filled prefix. The `parse_hex<N>()` form returns a
+`std::array<std::byte, N>` and requires the text to encode exactly `N` bytes:
+
+```cpp
+auto addr = idfxx::parse_hex<6>("AA:BB:CC:01:02:03", ":"); // std::array<std::byte, 6>
+
+std::array<uint8_t, 64> buf;
+idfxx::byte_span key = idfxx::parse_hex("000102030405", buf); // the first 6 bytes of buf
+
+// Result-based: check the text before using it
+if (auto digest = idfxx::try_parse_hex<32>(text); digest) {
+    // use *digest
+}
 ```
 
 ### Byte Views
@@ -423,7 +441,7 @@ be moved out with `std::move(cfg.callback).get()`.
 - `fill_random(byte_span)` - Fill a buffer of `std::byte` or `uint8_t` with random bytes
 - `random_device` - `UniformRandomBitGenerator` for use with standard distributions
 
-### Hex Formatting (`<idfxx/hex>`)
+### Hex Formatting and Parsing (`<idfxx/hex>`)
 
 - `hex(bytes, options)` - Non-owning hexadecimal presentation of a `byte_view`-compatible buffer,
   two digits per byte in buffer order. The bytes and separator must outlive its use
@@ -432,6 +450,14 @@ be moved out with `std::move(cfg.callback).get()`.
 - `to_string(hex)` - The text as a `std::string`. A `hex` also works with `std::format` (requires
   `CONFIG_IDFXX_STD_FORMAT`). There, the standard fill, alignment and width spec applies to the
   whole text, and precision and `?` are rejected
+- `parse_hex(text, out, separator)` / `try_parse_hex(text, out, separator)` - Parse hexadecimal
+  text into the front of `out` (`std::byte` or `uint8_t`), and return the filled prefix. Two digits
+  per byte in either letter case. A non-empty separator must appear exactly once between
+  consecutive bytes. Fails with `errc::invalid_arg` if the text is badly formed, and with
+  `errc::invalid_size` if it encodes more bytes than `out` holds
+- `parse_hex<N>(text, separator)` / `try_parse_hex<N>(text, separator)` - Parse text that encodes
+  exactly `N` bytes into a `std::array<std::byte, N>`. Fails with `errc::invalid_size` if the text
+  encodes a different number of bytes
 
 ### Byte Views (`<idfxx/byte_view>`)
 

@@ -14,6 +14,9 @@ dependencies:
   cleishm/idfxx_event:
     version: "^1.0.0"
     override_path: ../../../../../system/idfxx_event
+  cleishm/idfxx_core:
+    version: "^1.4.0"
+    override_path: ../../../../../core/idfxx_core
   cleishm/idfxx_log:
     version: "^1.0.0"
     override_path: ../../../../../core/idfxx_log

@@ -2,6 +2,7 @@
 
 #include <idfxx/crypto/mac>
 #include <idfxx/event>
+#include <idfxx/hex>
 #include <idfxx/http/server>
 #include <idfxx/log>
 #include <idfxx/netif>
@@ -10,10 +11,8 @@
 #include <idfxx/wifi>
 
 #include <array>
-#include <charconv>
 #include <chrono>
 #include <cstddef>
-#include <cstdint>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -35,21 +34,14 @@ using signature = idfxx::crypto::mac::hmac_sha256::tag_type;
 // Decodes an X-Signature header value: "sha256=" followed by the tag as 64 hex digits.
 static std::optional<signature> parse_signature(std::string_view header) {
     constexpr std::string_view prefix = "sha256=";
-    signature sig;
-    if (!header.starts_with(prefix) || header.size() != prefix.size() + 2 * sig.size()) {
+    if (!header.starts_with(prefix)) {
         return std::nullopt;
     }
-    const char* hex = header.data() + prefix.size();
-    for (std::byte& b : sig) {
-        uint8_t value;
-        auto [end, ec] = std::from_chars(hex, hex + 2, value, 16);
-        if (ec != std::errc{} || end != hex + 2) {
-            return std::nullopt;
-        }
-        b = std::byte{value};
-        hex += 2;
+    auto sig = idfxx::try_parse_hex<std::tuple_size_v<signature>>(header.substr(prefix.size()));
+    if (!sig) {
+        return std::nullopt;
     }
-    return sig;
+    return *sig;
 }
 
 // The response to a request whose body couldn't be read or authenticated.
