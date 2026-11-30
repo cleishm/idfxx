@@ -1,4 +1,4 @@
-version: "1.0.0"
+version: "1.0.1"
 description: "SD and MMC/eMMC memory cards over SPI or SDMMC, with raw sector access"
 url: "https://github.com/cleishm/idfxx/tree/main/components/storage/idfxx_sdcard"
 repository: "https://github.com/cleishm/idfxx.git"

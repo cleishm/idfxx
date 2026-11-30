@@ -45,6 +45,8 @@ component changes.
 - `idfxx_epaper_ssd1680` `3.0.1`, `idfxx_epaper_el133uf1` `2.1.0`, `idfxx_epaper_uc8179` `3.0.1` —
   the sources carry the MIT license notices of the Seeed_GFX2 and Adafruit_EPD code that their
   waveform tables and register sequences come from.
+- `idfxx_sdcard` `1.0.1` — `card::make` over SPI checks that the bus has DMA before it adds the
+  card's device to the bus. A bus without DMA no longer has a device added and removed again.
 
 ## v2026.11.18
 

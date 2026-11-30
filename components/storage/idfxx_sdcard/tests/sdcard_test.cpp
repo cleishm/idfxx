@@ -236,9 +236,8 @@ TEST_CASE("sdcard make over SPI rejects a bus without DMA", "[idfxx][sdcard]") {
     // Without DMA, a transaction is limited to the SPI peripheral's own buffer, which is shorter
     // than a data block
     TEST_ASSERT_LESS_THAN_UINT32(512, bus.get().max_transaction_length());
-    // The check is made after the card's device is added to the bus, and the device is removed
-    // again. If the device were left on the bus, the bus would run out of device slots (six), and
-    // make() would fail with invalid_state instead
+    // No device is left on the bus after a rejection. If one were, the bus would run out of device
+    // slots (six), and make() would fail with invalid_state instead
     for (int i = 0; i < 8; ++i) {
         assert_invalid_arg(card::make(bus.get(), {.cs = spare_pin_a}));
     }

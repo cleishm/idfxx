@@ -1452,6 +1452,27 @@ TEST_CASE("fatfs replace_file and recover_file reject paths that don't name a fi
     TEST_ASSERT_TRUE(list_dir("/fat/dir").empty());
 }
 
+TEST_CASE("fatfs replace_file rejects a name that FAT can't store with invalid_name", "[idfxx][fatfs]") {
+    mounts_fixture mounts;
+    auto& vol = mount_empty_storage();
+    TEST_ASSERT_EQUAL_INT(0, mkdir("/fat/dir", 0755));
+    for (std::string_view path : {
+             std::string_view("/fat/a*b.txt"),
+             std::string_view("/fat/a?.txt"),
+             std::string_view("/fat/a:b.txt"),
+             std::string_view("/fat/a<b>.txt"),
+             std::string_view("/fat/a|b.txt"),
+             std::string_view("/fat/a\"b.txt"),
+             std::string_view("/fat/dir/a*b.txt"),
+             std::string_view("/fat/a*b/cfg.txt"),
+         }) {
+        assert_error(vol.try_replace_file(path, bytes_of("x")), make_error_code(fatfs::errc::invalid_name));
+    }
+    // Nothing was written
+    TEST_ASSERT_EQUAL_UINT32(1, list_dir("/fat").size());
+    TEST_ASSERT_TRUE(list_dir("/fat/dir").empty());
+}
+
 TEST_CASE("fatfs replace_file in a missing directory fails with no_path; recover_file has nothing to do", "[idfxx][fatfs]") {
     mounts_fixture mounts;
     auto& vol = mount_empty_storage();

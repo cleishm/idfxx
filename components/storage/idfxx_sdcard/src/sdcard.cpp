@@ -574,6 +574,13 @@ result<card> card::make(spi::master_bus& bus, const spi_config& cfg) {
     }
 #endif
 
+    // On a bus without DMA, the card's data transfers would fail. (With DMA, transactions can be
+    // at least 4092 bytes long, whatever the bus's max_transfer_sz.) The check is made before the
+    // card's device is added to the bus.
+    if (bus.max_transaction_length() < sdspi_max_transaction_length) {
+        return error(errc::invalid_arg);
+    }
+
     auto s = std::make_unique<state>();
     s->card_detect = cfg.card_detect;
     s->write_protect = cfg.write_protect;
@@ -609,16 +616,7 @@ result<card> card::make(spi::master_bus& bus, const spi_config& cfg) {
     s->spi_device = handle;
     s->spi_cs = cs;
 
-    // On a bus without DMA, the card's data transfers would fail. (With DMA, transactions can be
-    // at least 4092 bytes long, whatever the bus's max_transfer_sz.) The check is made after the
-    // card's device is added to the bus (ESP-IDF reports the length only for a bus with a device),
-    // and before the card is contacted. On failure, destroying the state removes the device again.
-    if (bus.max_transaction_length() < sdspi_max_transaction_length) {
-        return error(errc::invalid_arg);
-    }
-    // Found by setting clocks on the card's device, before the card is contacted. Done after the
-    // check above, because that check would fail while the device is removed from the bus after a
-    // rejected clock.
+    // Found by setting clocks on the card's device, before the card is contacted.
     auto clock = internal::choose_sdspi_clock(handle, dev_cfg.host_id, cfg.max_frequency);
     if (!clock) {
         return error(clock.error());
