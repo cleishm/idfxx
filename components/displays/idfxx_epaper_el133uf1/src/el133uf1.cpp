@@ -319,6 +319,9 @@ result<void> el133uf1::do_write(
     if (_moved_from()) {
         return error(errc::invalid_state);
     }
+    if (auto r = _settle_if_finished(); !r) {
+        return r;
+    }
     // Expand 1-bpp ink/paper into the shadow's six-color nibbles: ink is
     // black, paper is white. The destination column is a multiple of 8, so
     // each source byte expands to 4 consecutive shadow bytes. The plane
@@ -367,6 +370,9 @@ result<void> el133uf1::do_write(
     if (_moved_from()) {
         return error(errc::invalid_state);
     }
+    if (auto r = _settle_if_finished(); !r) {
+        return r;
+    }
     // The framebuffer's nibble packing matches the shadow's, and x is even,
     // so each row is a byte copy, split at the master/slave boundary (byte
     // 300 of the panel row). An odd-width framebuffer's last byte holds a
@@ -401,6 +407,9 @@ result<void> el133uf1::do_write(
 result<void> el133uf1::do_clear() {
     if (_moved_from()) {
         return error(errc::invalid_state);
+    }
+    if (auto r = _settle_if_finished(); !r) {
+        return r;
     }
     // White in both supported color modes is the same nibble code.
     std::ranges::fill(_shadow, pair_white);
@@ -449,7 +458,9 @@ result<void> el133uf1::do_refresh(refresh_mode mode) {
     // Give the controllers time to assert BUSY before anything polls it.
     // Then return while the glass is still updating. The base class calls
     // do_wait before the next controller command, and _settle (through
-    // do_wait) powers the rails off when the update finishes.
+    // do_wait) powers the rails off when the update finishes. A write or
+    // clear in the meantime does not wait (see do_has_shadow_frame), but powers
+    // the rails off if the update has finished.
     idfxx::delay(10ms);
     return {};
 }
@@ -509,6 +520,12 @@ result<void> el133uf1::do_wait(std::optional<std::chrono::milliseconds> timeout)
         return wait_busy(timeout);
     }
     return _settle(timeout);
+}
+
+bool el133uf1::do_has_shadow_frame() const noexcept {
+    // Writes and clears change only the PSRAM shadow. do_refresh uploads it
+    // before the update starts, and nothing reads it during the update.
+    return true;
 }
 
 // =============================================================================
@@ -681,8 +698,9 @@ result<void> el133uf1::_settle(std::optional<std::chrono::milliseconds> timeout)
     // Completes the work that do_refresh left pending after the rails came
     // up. It waits for BUSY to release (the update, if one started), then
     // powers the rails off. The base class calls this (through do_wait)
-    // before every controller hook, so a running refresh delays the *next*
-    // operation instead of blocking the caller of refresh. The destructor
+    // before every controller hook except writes and clears, so a running
+    // refresh delays the next such operation instead of blocking the caller
+    // of refresh. Writes and clears call _settle_if_finished. The destructor
     // and move-assignment call it directly. On failure, the work stays
     // pending for the next attempt.
     if (_pending == pending::none) {
@@ -700,6 +718,17 @@ result<void> el133uf1::_settle(std::optional<std::chrono::milliseconds> timeout)
     idfxx::delay(30ms);
     _pending = pending::none;
     return {};
+}
+
+result<void> el133uf1::_settle_if_finished() {
+    // Writes and clears do not wait for a running update, so they cannot
+    // rely on do_wait to power the rails off. When the update has finished,
+    // this powers them off now, instead of leaving them up until the next
+    // refresh or sleep. It never waits for a running update.
+    if (_pending == pending::none || is_busy()) {
+        return {};
+    }
+    return _settle();
 }
 
 result<void> el133uf1::_enter_deep_sleep() {

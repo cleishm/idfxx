@@ -54,11 +54,17 @@ public:
     // time of the last one, for ordering assertions.
     size_t waits = 0;
     size_t hooks_before_last_wait = 0;
+    // Reported by do_has_shadow_frame. When set, the base calls do_write and
+    // do_clear without waiting first.
+    bool has_shadow_frame = false;
 
     [[nodiscard]] size_t hooks() const noexcept {
         return mono_writes.size() + gray_writes.size() + color6_writes.size() + refreshes.size() + clears + restores +
             sleeps + wakes;
     }
+
+    // Exposes the protected is_busy helper.
+    [[nodiscard]] bool busy() const noexcept { return is_busy(); }
 
 private:
     [[nodiscard]] idfxx::result<void>
@@ -148,6 +154,8 @@ private:
         hooks_before_last_wait = hooks();
         return idfxx::epaper::panel::do_wait(timeout);
     }
+
+    [[nodiscard]] bool do_has_shadow_frame() const noexcept override { return has_shadow_frame; }
 };
 
 } // namespace idfxx_epaper_test

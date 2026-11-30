@@ -781,6 +781,42 @@ TEST_CASE("epaper panel settles an outstanding refresh before every controller h
     TEST_ASSERT_EQUAL(2, display.wakes);
 }
 
+TEST_CASE("epaper panel with a shadow frame writes and clears without waiting", "[idfxx][epaper]") {
+    recording_epaper_panel display(122, 250);
+    display.has_shadow_frame = true;
+    auto fb = mono_framebuffer::make(122, 250).value();
+
+    // Writes and clears reach the driver without a wait.
+    TEST_ASSERT_TRUE(display.try_write(fb).has_value());
+    TEST_ASSERT_TRUE(display.try_write_rows(fb, 0, 8).has_value());
+    TEST_ASSERT_TRUE(display.try_clear().has_value());
+    TEST_ASSERT_EQUAL(0, display.waits);
+    TEST_ASSERT_EQUAL(2, display.mono_writes.size());
+    TEST_ASSERT_EQUAL(1, display.clears);
+
+    // A clear still invalidates the baseline, so the next partial refresh
+    // is promoted to full.
+    TEST_ASSERT_TRUE(display.try_refresh(refresh_mode::partial).has_value());
+    TEST_ASSERT_EQUAL(1, display.refreshes.size());
+    TEST_ASSERT_EQUAL(std::to_underlying(refresh_mode::full), std::to_underlying(display.refreshes[0]));
+    // The refresh waits before the driver hook and again for completion.
+    TEST_ASSERT_EQUAL(2, display.waits);
+
+    // Every other operation still waits before its hook.
+    TEST_ASSERT_TRUE(display.try_restore_baseline(fb).has_value());
+    TEST_ASSERT_EQUAL(3, display.waits);
+    TEST_ASSERT_TRUE(display.try_set_color_mode(color_mode::gray4).has_value());
+    TEST_ASSERT_EQUAL(4, display.waits);
+    TEST_ASSERT_TRUE(display.try_sleep().has_value());
+    TEST_ASSERT_EQUAL(5, display.waits);
+    TEST_ASSERT_EQUAL(display.hooks() - 1, display.hooks_before_last_wait);
+}
+
+TEST_CASE("epaper panel without a BUSY line is never busy", "[idfxx][epaper]") {
+    recording_epaper_panel display(122, 250);
+    TEST_ASSERT_FALSE(display.busy());
+}
+
 TEST_CASE("epaper panel restore_baseline keeps the next partial refresh partial", "[idfxx][epaper]") {
     recording_epaper_panel display(128, 64);
     auto fb = mono_framebuffer::make(128, 64).value();

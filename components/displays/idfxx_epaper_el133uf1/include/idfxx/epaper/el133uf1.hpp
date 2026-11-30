@@ -78,7 +78,9 @@ namespace idfxx::epaper {
  * Because the controllers have no addressable window, every refresh
  * uploads the whole frame. The driver keeps a 960 KB shadow of the frame in
  * PSRAM. Writes update the shadow only. @ref refresh streams the shadow to
- * the two controllers before it runs the update. Because of the shadow,
+ * the two controllers before it runs the update. Writes and clears do not
+ * wait for an outstanding update (see @ref start_refresh), so the next
+ * frame can be written while the glass updates. Because of the shadow,
  * band-by-band rendering through a small framebuffer works without a
  * frame-sized application buffer. A write can start at any row, and at any
  * even column in color6 or any column that is a multiple of 8 in mono.
@@ -361,8 +363,8 @@ public:
      * @param quality Image quality to run the fast refresh at.
      * @return Success, or an error.
      * @retval timeout The BUSY line did not release in time. The update
-     *         keeps running. The next panel operation waits for it to
-     *         complete before proceeding.
+     *         keeps running. The next refresh, color-mode change, sleep or
+     *         wake waits for it to complete before proceeding.
      * @retval invalid_state The panel is asleep.
      */
     [[nodiscard]] result<void> try_refresh(fast_quality quality);
@@ -430,6 +432,7 @@ private:
     [[nodiscard]] result<void> do_sleep() override;
     [[nodiscard]] result<void> do_wake() override;
     [[nodiscard]] result<void> do_wait(std::optional<std::chrono::milliseconds> timeout) override;
+    [[nodiscard]] bool do_has_shadow_frame() const noexcept override;
 
     // Command sequencing helpers (see src/el133uf1.cpp).
     [[nodiscard]] result<void> _cmd(target to, uint8_t cmd);
@@ -441,6 +444,7 @@ private:
     [[nodiscard]] result<void> _upload();
     [[nodiscard]] result<void>
     _settle(std::optional<std::chrono::milliseconds> timeout = std::nullopt);
+    [[nodiscard]] result<void> _settle_if_finished();
     [[nodiscard]] result<void> _enter_deep_sleep();
 
     // Shadow-frame addressing: each controller's plane is native_height
@@ -471,7 +475,8 @@ private:
 
     /// Work that do_refresh leaves running, so that it can return while the
     /// glass updates. _settle (called through do_wait) completes it before
-    /// the next controller command.
+    /// the next controller command. Writes and clears do not wait, but
+    /// complete it through _settle_if_finished once the update is done.
     enum class pending : uint8_t {
         /// Controllers idle. Nothing deferred.
         none,

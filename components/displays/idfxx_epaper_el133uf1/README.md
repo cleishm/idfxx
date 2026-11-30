@@ -209,8 +209,12 @@ Using a moved-from driver object is undefined behavior.
   flashes through several color passes. There is no partial mode. A fast refresh runs the same
   waveform on a faster frame clock. It still flashes and still redraws every pixel, and takes about
   11-18 s, depending on `fast_refresh_quality`. `refresh` blocks on BUSY for that long (tick-sleep
-  polling, not a busy-spin). `start_refresh` returns a future, and the next panel operation waits
-  for any remaining part of the update. The default `busy_timeout` is 60 s for this reason.
+  polling, not a busy-spin). `start_refresh` returns a future, and the next refresh, color-mode
+  change, sleep or wake waits for any remaining part of the update. The default `busy_timeout` is
+  60 s for this reason.
+- **Writes and clears do not wait for an update.** They change only the shadow frame, so the next
+  frame can be written while the glass updates. When the update has finished, the next write or
+  clear powers the controllers' drive rails off. Otherwise the next refresh, sleep or wake does.
 - **Fast refreshes reduce image quality.** White turns cream at the faster clocks, and colors other
   than black and white may shift, so use fast refreshes only for black-and-white content. A full
   refresh afterward removes any artifacts that the fast refresh left.

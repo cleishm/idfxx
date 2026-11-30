@@ -138,6 +138,11 @@ task that refreshes once a minute and then puts the panel to sleep therefore blo
 `sleep()`, for the part of the update that is still running. Dropping the future is safe. To check
 later whether the update is done, keep the future.
 
+Some drivers keep a shadow frame: a copy of the frame in host memory, which they send to the
+controller only in a refresh. On those panels, `write` and `clear` do not wait for an outstanding
+update, so the next frame can be written while the glass updates. A driver that does this says so
+in its README.
+
 ### Grayscale
 
 ```cpp
