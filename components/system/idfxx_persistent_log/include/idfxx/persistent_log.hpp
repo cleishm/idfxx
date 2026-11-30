@@ -66,6 +66,7 @@
 
 #include <idfxx/byte_view>
 #include <idfxx/cpu>
+#include <idfxx/detail/function_ref.hpp>
 #include <idfxx/error>
 #ifdef CONFIG_IDFXX_STD_FORMAT
 #include <idfxx/log>
@@ -1939,8 +1940,8 @@ struct fault_fields {
 // Fills and reads a fault's fields, for the code that reads faults back.
 struct fault_access;
 
-// Writes a fault as one line, in pieces. Each piece is passed to emit, together with sink.
-void format_fault(const fault& f, void (*emit)(void* sink, std::string_view piece), void* sink);
+// Writes a fault as one line, in pieces. Each piece is passed to emit.
+void format_fault(const fault& f, idfxx::detail::function_ref<void(std::string_view)> emit);
 
 } // namespace detail
 /// @endcond
@@ -3136,14 +3137,9 @@ struct formatter<idfxx::persistent_log::fault> {
     template<typename FormatContext>
     auto format(const idfxx::persistent_log::fault& f, FormatContext& ctx) const {
         auto out = ctx.out();
-        idfxx::persistent_log::detail::format_fault(
-            f,
-            [](void* sink, std::string_view piece) {
-                auto& o = *static_cast<decltype(out)*>(sink);
-                o = std::copy(piece.begin(), piece.end(), o);
-            },
-            &out
-        );
+        idfxx::persistent_log::detail::format_fault(f, [&out](std::string_view piece) {
+            out = std::copy(piece.begin(), piece.end(), out);
+        });
         return out;
     }
 

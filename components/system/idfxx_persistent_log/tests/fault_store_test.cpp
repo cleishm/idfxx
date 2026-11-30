@@ -145,11 +145,7 @@ std::string header_line(const fault& e) {
     std::string line = std::format("{}", e);
 #else
     std::string line;
-    detail::format_fault(
-        e,
-        [](void* sink, std::string_view piece) { static_cast<std::string*>(sink)->append(piece); },
-        &line
-    );
+    detail::format_fault(e, [&line](std::string_view piece) { line.append(piece); });
 #endif
     TEST_ASSERT_LESS_OR_EQUAL_size_t(max_fault_line_size, line.size());
     return line;

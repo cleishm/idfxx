@@ -194,8 +194,7 @@ result<void> resolve_for_each(
     std::string_view host,
     port_number port,
     const resolver_options& opts,
-    bool (*sink)(void*, const endpoint&),
-    void* ctx
+    resolve_sink sink
 ) {
     char host_buf[host_buf_size];
     if (!copy_to_cstr(host, host_buf)) {
@@ -205,26 +204,21 @@ result<void> resolve_for_each(
     format_port(port_buf, port);
     resolver_options o = opts;
     o.numeric_port = true;
-    return for_each_addrinfo(host_buf, port_buf, o, [sink, ctx](endpoint ep) {
-        return sink(ctx, ep);
-    });
+    return for_each_addrinfo(host_buf, port_buf, o, sink);
 }
 
 result<void> resolve_for_each(
     std::string_view host,
     std::string_view service,
     const resolver_options& opts,
-    bool (*sink)(void*, const endpoint&),
-    void* ctx
+    resolve_sink sink
 ) {
     char host_buf[host_buf_size];
     char service_buf[service_buf_size];
     if (!copy_to_cstr(host, host_buf) || !copy_to_cstr(service, service_buf)) {
         return error(errc::invalid_argument);
     }
-    return for_each_addrinfo(host_buf, service_buf, opts, [sink, ctx](endpoint ep) {
-        return sink(ctx, ep);
-    });
+    return for_each_addrinfo(host_buf, service_buf, opts, sink);
 }
 
 } // namespace detail

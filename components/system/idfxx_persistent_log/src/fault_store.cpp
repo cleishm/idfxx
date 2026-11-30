@@ -309,9 +309,8 @@ struct joined {
 // Writes a line in pieces to a sink, through a small buffer.
 class line_writer {
 public:
-    line_writer(void (*emit)(void*, std::string_view), void* sink)
-        : _emit(emit)
-        , _sink(sink) {}
+    explicit line_writer(idfxx::detail::function_ref<void(std::string_view)> emit)
+        : _emit(emit) {}
 
     line_writer(const line_writer&) = delete;
     line_writer& operator=(const line_writer&) = delete;
@@ -327,7 +326,7 @@ public:
         if (s.size() > _buf.size() - _n) {
             flush();
             if (s.size() > _buf.size()) {
-                _emit(_sink, s);
+                _emit(s);
                 return;
             }
         }
@@ -400,14 +399,13 @@ public:
     // throw.
     void flush() {
         if (_n > 0) {
-            _emit(_sink, std::string_view(_buf.data(), _n));
+            _emit(std::string_view(_buf.data(), _n));
             _n = 0;
         }
     }
 
 private:
-    void (*_emit)(void*, std::string_view);
-    void* _sink;
+    idfxx::detail::function_ref<void(std::string_view)> _emit;
     std::array<char, 64> _buf;
     size_t _n = 0;
 };
@@ -830,15 +828,14 @@ idfxx::result<size_t> fault_store::reader::try_next_context(std::span<char> out)
 
 void detail::format_fault(
     const fault& f,
-    void (*emit)(void* sink, std::string_view piece),
-    void* sink
+    idfxx::detail::function_ref<void(std::string_view)> emit
 ) {
     // The line is at most 10 + 10 ("fault seq=" and the number), 6 + 92 (the kind, every byte
     // escaped), 6 + 10, 6 + 10, 5 + 20, 8 + 10, 10 + 124 + 1 (the version), 9 + 636 + 1 (the
     // detail), 5 + 16 (the ELF SHA-256), 7 + 60 + 1 (the task), 6 + 8 (the PC), 8 + 16 * 10 + 15
     // (the frames), 9 + 10 and 10 characters. That is 1289 characters, which is within
     // max_fault_line_size.
-    line_writer w(emit, sink);
+    line_writer w(emit);
     w.put("fault seq=");
     w.number(f.sequence());
     w.put(" kind=");

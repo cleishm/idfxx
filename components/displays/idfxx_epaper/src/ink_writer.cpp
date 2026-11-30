@@ -55,9 +55,10 @@ place(size_t dest_width, size_t dest_height, size_t x_alignment, const ink_optio
 
 // Fills the buffer from the source. Reads nothing past the buffer's end, and doesn't wait for the
 // end of the stream.
-[[nodiscard]] result<void> read_exactly(const ink_source& source, std::span<uint8_t> into) {
+[[nodiscard]] result<void>
+read_exactly(idfxx::detail::byte_source_ref source, std::span<uint8_t> into) {
     while (!into.empty()) {
-        auto n = source.read(source.source, into);
+        auto n = source(into);
         if (!n) {
             return error(n.error());
         }
@@ -74,7 +75,7 @@ place(size_t dest_width, size_t dest_height, size_t x_alignment, const ink_optio
 [[nodiscard]] result<void> read_band(
     mono_framebuffer& band,
     size_t rows,
-    const ink_source& source,
+    idfxx::detail::byte_source_ref source,
     std::span<uint8_t> /* packed_row */
 ) {
     const size_t stride = band.stride_bytes();
@@ -95,7 +96,7 @@ place(size_t dest_width, size_t dest_height, size_t x_alignment, const ink_optio
 [[nodiscard]] result<void> read_band(
     color6_framebuffer& band,
     size_t rows,
-    const ink_source& source,
+    idfxx::detail::byte_source_ref source,
     std::span<uint8_t> /* packed_row */
 ) {
     const auto bytes = band.data().first(rows * band.stride_bytes());
@@ -123,7 +124,7 @@ place(size_t dest_width, size_t dest_height, size_t x_alignment, const ink_optio
 [[nodiscard]] result<void> read_band(
     gray4_framebuffer& band,
     size_t rows,
-    const ink_source& source,
+    idfxx::detail::byte_source_ref source,
     std::span<uint8_t> packed_row
 ) {
     const size_t stride = band.stride_bytes();
@@ -155,7 +156,7 @@ place(size_t dest_width, size_t dest_height, size_t x_alignment, const ink_optio
 // number of rows that it holds and the destination row of the first.
 template<typename Framebuffer, typename WriteBand>
 [[nodiscard]] result<void> write_bands(
-    const ink_source& source,
+    idfxx::detail::byte_source_ref source,
     const rectangle& at,
     size_t band_rows,
     WriteBand&& write_band
@@ -184,7 +185,7 @@ template<typename Framebuffer, typename WriteBand>
 
 template<typename Framebuffer>
 [[nodiscard]] result<void>
-write_to_panel(panel& display, const ink_source& source, const ink_options& options) {
+write_to_panel(panel& display, idfxx::detail::byte_source_ref source, const ink_options& options) {
     const auto at =
         place(display.display_width(), display.display_height(), Framebuffer::x_alignment, options);
     if (!at) {
@@ -219,8 +220,11 @@ void copy_rows(
 }
 
 template<typename Framebuffer>
-[[nodiscard]] result<void>
-write_to_framebuffer(Framebuffer& dest, const ink_source& source, const ink_options& options) {
+[[nodiscard]] result<void> write_to_framebuffer(
+    Framebuffer& dest,
+    idfxx::detail::byte_source_ref source,
+    const ink_options& options
+) {
     const auto at = place(dest.width(), dest.height(), Framebuffer::x_alignment, options);
     if (!at) {
         return error(at.error());
@@ -247,7 +251,8 @@ write_to_framebuffer(Framebuffer& dest, const ink_source& source, const ink_opti
 
 } // namespace
 
-result<void> try_write_inks(panel& display, const ink_source& source, const ink_options& options) {
+result<void>
+try_write_inks(panel& display, idfxx::detail::byte_source_ref source, const ink_options& options) {
     if (display.asleep()) {
         return error(errc::invalid_state);
     }
@@ -264,7 +269,7 @@ result<void> try_write_inks(panel& display, const ink_source& source, const ink_
 
 result<void> try_write_inks(
     mono_framebuffer& framebuffer,
-    const ink_source& source,
+    idfxx::detail::byte_source_ref source,
     const ink_options& options
 ) {
     return write_to_framebuffer(framebuffer, source, options);
@@ -272,7 +277,7 @@ result<void> try_write_inks(
 
 result<void> try_write_inks(
     gray4_framebuffer& framebuffer,
-    const ink_source& source,
+    idfxx::detail::byte_source_ref source,
     const ink_options& options
 ) {
     return write_to_framebuffer(framebuffer, source, options);
@@ -280,7 +285,7 @@ result<void> try_write_inks(
 
 result<void> try_write_inks(
     color6_framebuffer& framebuffer,
-    const ink_source& source,
+    idfxx::detail::byte_source_ref source,
     const ink_options& options
 ) {
     return write_to_framebuffer(framebuffer, source, options);

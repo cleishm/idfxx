@@ -813,8 +813,8 @@ struct volume::state : detail::mount_base {
     };
 
     // Writes the temporary file through stdio, at its VFS path, with no lock held. `write` is given
-    // the file as a FILE* (together with `writer`). The file is then closed.
-    result<void> write_temp(const replace_paths& p, void* writer, write_fn write) {
+    // the file as a FILE*. The file is then closed.
+    result<void> write_temp(const replace_paths& p, volume::writer_ref write) {
         // "/sdcard/dir/<HASH>.~RT"
         const std::string temp_file = std::string(base_path).append(p.temp, 2);
         errno = 0;
@@ -826,7 +826,7 @@ struct volume::state : detail::mount_base {
         temp_remover remover{*this, p};
         std::unique_ptr<FILE, file_closer> file(f);
         errno = 0;
-        if (auto r = write(writer, file.get()); !r) {
+        if (auto r = write(file.get()); !r) {
             return r;
         }
         // A write that failed without being reported.
@@ -842,9 +842,9 @@ struct volume::state : detail::mount_base {
         return {};
     }
 
-    // Replaces the target of `p` with the contents that `write` writes to the FILE* it is given,
-    // with `writer` (see volume::try_replace_file()).
-    result<void> replace(const replace_paths& p, void* writer, write_fn write) {
+    // Replaces the target of `p` with the contents that `write` writes to the FILE* it is given
+    // (see volume::try_replace_file()).
+    result<void> replace(const replace_paths& p, volume::writer_ref write) {
         {
             auto lock = lock_open();
             if (!lock) {
@@ -858,7 +858,7 @@ struct volume::state : detail::mount_base {
             }
         }
         // No lock is held while the contents are written.
-        if (auto r = write_temp(p, writer, write); !r) {
+        if (auto r = write_temp(p, write); !r) {
             return r;
         }
         auto lock = lock_open();
@@ -1370,14 +1370,15 @@ void volume::replace_file(std::string_view path, std::string_view text) {
 
 result<void> volume::try_replace_file(std::string_view path, byte_view contents) {
     auto write = [contents](FILE* file) { return write_all(file, contents); };
-    return _try_replace_file_with(path, &write, &_write<decltype(write)>);
+    return _try_replace_file_with(path, write);
 }
 
 result<void> volume::try_replace_file(std::string_view path, std::string_view text) {
     return try_replace_file(path, std::as_bytes(std::span{text}));
 }
 
-result<void> volume::_try_replace_file_from(std::string_view path, void* source, read_fn read) {
+result<void>
+volume::_try_replace_file_from(std::string_view path, idfxx::detail::byte_source_ref read) {
     auto p = _state->paths_for_replace(path);
     if (!p) {
         return error(p.error());
@@ -1387,7 +1388,7 @@ result<void> volume::_try_replace_file_from(std::string_view path, void* source,
     const byte_span buf{storage.get(), replace_buffer_size};
     auto write = [&](FILE* file) -> result<void> {
         while (true) {
-            auto n = read(source, buf);
+            auto n = read(buf);
             if (!n) {
                 return error(n.error());
             }
@@ -1399,15 +1400,15 @@ result<void> volume::_try_replace_file_from(std::string_view path, void* source,
             }
         }
     };
-    return _state->replace(*p, &write, &_write<decltype(write)>);
+    return _state->replace(*p, write);
 }
 
-result<void> volume::_try_replace_file_with(std::string_view path, void* writer, write_fn write) {
+result<void> volume::_try_replace_file_with(std::string_view path, volume::writer_ref write) {
     auto p = _state->paths_for_replace(path);
     if (!p) {
         return error(p.error());
     }
-    return _state->replace(*p, writer, write);
+    return _state->replace(*p, write);
 }
 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
