@@ -233,6 +233,18 @@ private:
     status_code _code;
 };
 
+/** @cond INTERNAL */
+namespace detail {
+
+// The shape of a route that ends with a wildcard, as httpd_uri_match_wildcard() reads it.
+struct wildcard_shape {
+    size_t prefix;      // length of the part of the route that a path must match exactly
+    bool optional_char; // the character after that part is optional ("?*" or "*?")
+};
+
+} // namespace detail
+/** @endcond */
+
 /**
  * @headerfile <idfxx/http/server>
  * @brief Non-owning view of an HTTP request.
@@ -267,6 +279,54 @@ public:
      * @return The request URI string.
      */
     [[nodiscard]] std::string_view uri() const;
+
+    /**
+     * @brief Returns the path of the request URI.
+     *
+     * The server matches routes against the path. The path does not include
+     * the query string, and it is not percent-decoded. When the server calls a
+     * WebSocket handler for a frame, the request URI is empty, so the path is
+     * also empty.
+     *
+     * @code
+     * // GET /items/apple?color=red
+     * req.path(); // "/items/apple"
+     * @endcode
+     *
+     * @return The path, or an empty view if the URI has no path. The view points into the
+     *         request URI and is valid during the handler invocation.
+     */
+    [[nodiscard]] std::string_view path() const;
+
+    /// @brief Returns the part of the path that the trailing `*` of the route matched.
+    ///
+    /// With server::config::wildcard_uri_match enabled, a route can end with
+    /// `*`. The `*` matches any characters at the end of path(), and this
+    /// method returns those characters. For a route that ends with `?*` or
+    /// `*?`, the character before these two is optional. The result does not
+    /// include that character. The result is not percent-decoded.
+    ///
+    /// @code
+    /// // Route "/items/*", GET /items/a/b?x=1
+    /// req.wildcard(); // "a/b"
+    ///
+    /// // Route "/items/?*"
+    /// // GET /items    -> ""
+    /// // GET /items/   -> ""
+    /// // GET /items/x  -> "x"
+    /// @endcode
+    ///
+    /// @return The matched part of path(), which can be empty, or std::nullopt if any of
+    ///         these is true:
+    ///         - The server does not have server::config::wildcard_uri_match enabled. A `*`
+    ///           in the route is then an ordinary character.
+    ///         - The route does not end with `*`, `?*` or `*?`.
+    ///         - The request did not reach a URI handler, as for an error handler that the
+    ///           server calls for an unknown URI.
+    ///         - The request is a WebSocket frame. Its path is empty.
+    ///
+    ///         The view points into the request URI and is valid during the handler invocation.
+    [[nodiscard]] std::optional<std::string_view> wildcard() const;
 
     /**
      * @brief Returns the content length of the request body.
@@ -304,6 +364,8 @@ public:
 
     /**
      * @brief Retrieves a single query parameter value by key.
+     *
+     * The value is not percent-decoded.
      *
      * @param key The query parameter name.
      * @return The parameter value, or std::nullopt if the key is not present.
@@ -458,12 +520,27 @@ public:
     /**
      * @brief Sets the HTTP response status code.
      *
-     * Maps common status codes to their standard reason phrases. Falls back
-     * to just the numeric code for unrecognized values.
+     * The status line holds the code and its reason phrase (e.g. "409 Conflict").
+     * For a value that is not a listed status_code, the status line holds the
+     * number followed by a space (e.g. "599 ").
      *
-     * @param code The HTTP status code (e.g. 200, 404).
+     * @code
+     * req.set_status(idfxx::http::status_code::created);
+     * req.send("stored");
+     * @endcode
+     *
+     * @param code The HTTP status code. It must be in the range 100 to 999.
      */
-    void set_status(int code);
+    void set_status(status_code code);
+
+    /**
+     * @brief Sets the HTTP response status code.
+     *
+     * Behaves as the status_code overload.
+     *
+     * @param code The HTTP status code (e.g. 200, 404). It must be in the range 100 to 999.
+     */
+    void set_status(int code) { set_status(static_cast<status_code>(code)); }
 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
     /**
@@ -612,10 +689,47 @@ public:
     /**
      * @brief Sends an HTTP error response.
      *
-     * @param code The HTTP error status code (e.g. 404, 500).
-     * @param message Optional error message body.
+     * send_error() sends the response itself. Unlike handle_error(), it does
+     * not call an error handler.
+     *
+     * For a code that error_status accepts, the response is the server's
+     * default error response for that code. @p message replaces its default
+     * body. The status line holds the server's own reason phrase, which can
+     * differ from the one that set_status() sends. For example, the status
+     * line for 505 is "505 Version Not Supported". For any other code, the
+     * status line holds the code and its reason phrase, as for set_status(),
+     * and the body is @p message.
+     *
+     * The response always has the Content-Type `text/html`. It replaces a
+     * Content-Type that set_content_type() set earlier.
+     *
+     * @code
+     * if (exists(name)) {
+     *     req.send_error(idfxx::http::status_code::conflict, "Name already taken");
+     *     return {};
+     * }
+     * @endcode
+     *
+     * @param code The HTTP error status code.
+     * @param message The response body. If it is empty, a code that error_status
+     *                accepts gets its default body, and any other code gets an empty body.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
-     * @throws std::system_error on failure.
+     * @throws std::system_error on failure, with the error codes listed for try_send_error().
+     */
+    void send_error(status_code code, std::string_view message = {}) {
+        unwrap(try_send_error(code, message));
+    }
+
+    /**
+     * @brief Sends an HTTP error response.
+     *
+     * Behaves as the status_code overload.
+     *
+     * @param code The HTTP error status code (e.g. 404, 500).
+     * @param message The response body. If it is empty, a code that error_status
+     *                accepts gets its default body, and any other code gets an empty body.
+     * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
+     * @throws std::system_error on failure, with the error codes listed for try_send_error().
      */
     void send_error(int code, std::string_view message = {}) {
         unwrap(try_send_error(code, message));
@@ -674,11 +788,44 @@ public:
     /**
      * @brief Sends an HTTP error response.
      *
-     * @param code The HTTP error status code (e.g. 404, 500).
-     * @param message Optional error message body.
+     * try_send_error() sends the response itself. Unlike try_handle_error(), it
+     * does not call an error handler.
+     *
+     * For a code that error_status accepts, the response is the server's
+     * default error response for that code. @p message replaces its default
+     * body. The status line holds the server's own reason phrase, which can
+     * differ from the one that set_status() sends. For example, the status
+     * line for 505 is "505 Version Not Supported". For any other code, the
+     * status line holds the code and its reason phrase, as for set_status(),
+     * and the body is @p message.
+     *
+     * The response always has the Content-Type `text/html`. It replaces a
+     * Content-Type that set_content_type() set earlier.
+     *
+     * @param code The HTTP error status code.
+     * @param message The response body. If it is empty, a code that error_status
+     *                accepts gets its default body, and any other code gets an empty body.
      * @return Success, or an error.
+     * @retval idfxx::errc::invalid_arg @p code is not in the range 100 to 999, or is a code whose
+     * response must not have a body: a 1xx code, 204 or 304.
      */
-    [[nodiscard]] result<void> try_send_error(int code, std::string_view message = {});
+    [[nodiscard]] result<void> try_send_error(status_code code, std::string_view message = {});
+
+    /**
+     * @brief Sends an HTTP error response.
+     *
+     * Behaves as the status_code overload.
+     *
+     * @param code The HTTP error status code (e.g. 404, 500).
+     * @param message The response body. If it is empty, a code that error_status
+     *                accepts gets its default body, and any other code gets an empty body.
+     * @return Success, or an error.
+     * @retval idfxx::errc::invalid_arg @p code is not in the range 100 to 999, or is a code whose
+     * response must not have a body: a 1xx code, 204 or 304.
+     */
+    [[nodiscard]] result<void> try_send_error(int code, std::string_view message = {}) {
+        return try_send_error(static_cast<status_code>(code), message);
+    }
 
     // =========================================================================
     // Error Handling
@@ -1145,7 +1292,13 @@ private:
     explicit request(httpd_req_t* req)
         : _req(req) {}
 
+    // The status line for code. A code without a reason phrase uses _status_str.
+    const char* _status_line(status_code code);
+
     httpd_req_t* _req;
+    // Wildcard shape of the route that the request matched, if the server matches wildcards and
+    // the route ends with one. Only set for a call from the URI handler trampoline.
+    std::optional<detail::wildcard_shape> _wildcard_shape = std::nullopt;
     std::string _status_str;
     std::string _content_type;
     // A list, so that strings passed to httpd stay in place as headers are added.
@@ -1319,7 +1472,20 @@ public:
         std::optional<int> keep_alive_count = std::nullopt;
 
         // URI matching
-        bool wildcard_uri_match = false; ///< Enable wildcard URI matching
+        /// @brief Enable wildcard URI matching.
+        ///
+        /// When enabled, a route can end with one of these:
+        /// - `*` matches any trailing characters. `/items/*` matches `/items/` and
+        ///   `/items/a/b`.
+        /// - `?` makes the character before it optional. `/items/?` matches `/items`
+        ///   and `/items/`.
+        /// - `?*` (or `*?`) combines both. `/items/?*` matches `/items`, `/items/` and
+        ///   `/items/a/b`.
+        ///
+        /// Routes match against request::path(), which does not include the query
+        /// string. request::wildcard() returns the part of the path that the `*`
+        /// matched. When disabled, `*` and `?` in a route are ordinary characters.
+        bool wildcard_uri_match = false;
 
         // Session callbacks
         /**
@@ -1529,7 +1695,7 @@ public:
      * idfxx::http::server srv({});
      * srv.on_error(idfxx::http::status_code::not_found,
      *              [](idfxx::http::request& req, idfxx::http::status_code) -> idfxx::result<void> {
-     *     req.set_status(404);
+     *     req.set_status(idfxx::http::status_code::not_found);
      *     req.set_content_type("text/html");
      *     req.send("<h1>Page not found</h1>");
      *     return {};
@@ -1831,6 +1997,7 @@ protected:
 
     struct server_ctx {
         server* self;
+        bool wildcard_uri_match = false; // set from the config by _populate_httpd_config
     };
 
     server(
@@ -1868,6 +2035,9 @@ private:
         std::string uri;
         unsigned httpd_method; // httpd_method_t value (from http_parser enum)
         handler_type handler;
+        // Set if the server matches wildcards, the route is not a WebSocket route, and uri ends
+        // with a wildcard
+        std::optional<detail::wildcard_shape> wildcard = std::nullopt;
 #ifdef CONFIG_HTTPD_WS_SUPPORT
         bool is_websocket = false;
         bool handle_ws_control_frames = false;
@@ -1946,15 +2116,11 @@ private:
 
 namespace idfxx {
 
-/**
- * @headerfile <idfxx/http/server>
- * @brief Returns a string representation of an HTTP status code.
- *
- * @param c The status code to convert.
- * @return The status number and standard reason phrase for a listed code (e.g. "404 Not Found"),
- *         or just the number (e.g. "599") for any other value.
- */
-[[nodiscard]] inline std::string to_string(http::status_code c) {
+/** @cond INTERNAL */
+namespace http::detail {
+// The status number and reason phrase of c (e.g. "404 Not Found"), or nullptr if c is not a listed
+// status_code
+[[nodiscard]] constexpr const char* status_line(status_code c) noexcept {
     switch (c) {
     case http::status_code::continue_:
         return "100 Continue";
@@ -2079,8 +2245,25 @@ namespace idfxx {
     case http::status_code::network_authentication_required:
         return "511 Network Authentication Required";
     default:
-        return std::to_string(std::to_underlying(c));
+        return nullptr;
     }
+}
+} // namespace http::detail
+/** @endcond */
+
+/**
+ * @headerfile <idfxx/http/server>
+ * @brief Returns a string representation of an HTTP status code.
+ *
+ * @param c The status code to convert.
+ * @return The status number and standard reason phrase for a listed code (e.g. "404 Not Found"),
+ *         or just the number (e.g. "599") for any other value.
+ */
+[[nodiscard]] inline std::string to_string(http::status_code c) {
+    if (const char* line = http::detail::status_line(c)) {
+        return line;
+    }
+    return std::to_string(std::to_underlying(c));
 }
 
 } // namespace idfxx

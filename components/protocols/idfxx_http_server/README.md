@@ -106,7 +106,7 @@ itself or a URI handler raises it with `handle_error()`:
 using idfxx::http::status_code;
 
 srv.on_error(status_code::not_found, [](idfxx::http::request& req, status_code) -> idfxx::result<void> {
-    req.set_status(404);
+    req.set_status(status_code::not_found);
     req.set_content_type("text/html");
     req.send("<h1>Page not found</h1>");
     return {}; // keep the connection open
@@ -176,6 +176,9 @@ idfxx::http::server srv({.server_port = 80, .bind_to_device = "st1"});
 **Properties:**
 - `method()` - HTTP method
 - `uri()` - Request URI
+- `path()` - Path of the request URI, without the query string. Routes match against it
+- `wildcard()` - Part of the path that the route's trailing `*` matched (returns `std::optional`,
+  needs `config::wildcard_uri_match`)
 - `content_length()` - Body length
 - `socket_fd()` - Connection socket
 
@@ -193,7 +196,8 @@ idfxx::http::server srv({.server_port = 80, .bind_to_device = "st1"});
   `invalid_request` if the connection closes before the whole body arrives
 
 **Response:**
-- `set_status(code)` / `set_status(str)` / `try_set_status(str)` - Set response status
+- `set_status(code)` / `set_status(str)` / `try_set_status(str)` - Set response status. `code` is a
+  `status_code` or an `int`. For a listed `status_code`, the status line holds its reason phrase
 - `set_content_type(type)` / `try_set_content_type(type)` - Set Content-Type
 - `set_header(field, value)` / `try_set_header(field, value)` - Add response header (at most
   `max_resp_headers`)
@@ -201,7 +205,8 @@ idfxx::http::server srv({.server_port = 80, .bind_to_device = "st1"});
 - `send_chunk(data)` / `try_send_chunk(data)` - Send one chunk of a chunked response (text or
   bytes). Empty data sends nothing
 - `end_chunked()` / `try_end_chunked()` - End chunked response
-- `send_error(code, msg)` / `try_send_error(code, msg)` - Send error response
+- `send_error(code, msg)` / `try_send_error(code, msg)` - Send error response for a `status_code`
+  or an `int`
 - `handle_error(status)` / `try_handle_error(status)` - Respond with the server's error handler for
   `status`, or the default error response
 
@@ -227,6 +232,9 @@ idfxx::http::server srv({.server_port = 80, .bind_to_device = "st1"});
 - `server(cfg)` - Constructor (exception-based, if enabled)
 - `make(cfg)` - Create server (result-based)
 - `config::bind_to_device` - Accept connections on one network interface only (ESP-IDF 6.1+)
+- `config::wildcard_uri_match` - Match routes that end with `*` (any trailing characters), `?` (the
+  character before it is optional) or `?*` (both). `request::wildcard()` returns the part of the
+  path that the `*` matched
 
 **Handler Registration:**
 - `on(method, uri, handler)` / `try_on(...)` - Register for specific method
@@ -284,8 +292,10 @@ idfxx::http::server srv({.server_port = 80, .bind_to_device = "st1"});
   and keep them until the response is sent. They reject text that would corrupt the response
   (`invalid_arg`): a carriage return, line feed or null character, or a header name that isn't an
   HTTP token. The string forms throw, so without exceptions use `try_set_status()`,
-  `try_set_content_type()` and `try_set_header()`. `set_status(int)` can't fail and is always
-  available
+  `try_set_content_type()` and `try_set_header()`. `set_status(status_code)` and `set_status(int)`
+  can't fail and are always available
+- **Percent-encoding**: `path()`, `wildcard()` and `query_param()` return the text as it is in the
+  request URI. They do not percent-decode it
 - **WebSocket**: WebSocket support requires `CONFIG_HTTPD_WS_SUPPORT` to be enabled in menuconfig
 - **WebSocket frame size**: `ws_recv()` needs the whole payload to fit in the buffer. A larger frame
   fails with `invalid_size`, and its payload is left unread. The server cannot receive further

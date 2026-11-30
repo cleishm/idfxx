@@ -162,7 +162,19 @@ public:
         std::optional<int> keep_alive_count = std::nullopt;
 
         // URI matching
-        /// Enable wildcard URI matching
+        /// @brief Enable wildcard URI matching.
+        ///
+        /// When enabled, a route can end with one of these:
+        /// - `*` matches any trailing characters. `/items/*` matches `/items/` and
+        ///   `/items/a/b`.
+        /// - `?` makes the character before it optional. `/items/?` matches `/items`
+        ///   and `/items/`.
+        /// - `?*` (or `*?`) combines both. `/items/?*` matches `/items`, `/items/` and
+        ///   `/items/a/b`.
+        ///
+        /// Routes match against request::path(), which does not include the query
+        /// string. request::wildcard() returns the part of the path that the `*`
+        /// matched. When disabled, `*` and `?` in a route are ordinary characters.
         bool wildcard_uri_match = false;
 
         // Session callbacks

@@ -60,6 +60,8 @@ idfxx::result<void> idfxx::http::server::_populate_httpd_config(
     if (cfg.wildcard_uri_match) {
         httpd_cfg.uri_match_fn = httpd_uri_match_wildcard;
     }
+    // Handler registration reads this to decide which routes have a wildcard
+    ctx->wildcard_uri_match = cfg.wildcard_uri_match;
 
     // ESP-IDF calls free() on global_user_ctx if no free function is set.
     // Provide a no-op since the server destructor manages this via unique_ptr.

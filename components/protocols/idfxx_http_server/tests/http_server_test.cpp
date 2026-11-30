@@ -889,6 +889,7 @@ class http_test_conn {
 public:
     struct response {
         int status = 0;
+        std::string status_line; // after "HTTP/1.1 ", e.g. "404 Not Found"
         std::string body;
     };
 
@@ -961,6 +962,7 @@ public:
 
         response resp;
         resp.status = std::atoi(head.c_str() + 9);
+        resp.status_line = head.substr(9, head.find("\r\n") - 9);
         size_t len = 0;
         auto pos = head.find("Content-Length: ");
         if (pos != std::string::npos) {
@@ -1305,6 +1307,290 @@ TEST_CASE("http server rejects an empty error handler", "[idfxx][http]") {
 }
 
 // =============================================================================
+// Status lines and error responses
+// =============================================================================
+
+namespace {
+
+/// Sends a GET request on a new connection and receives the response.
+http_test_conn::response get_once(uint16_t port, std::string_view uri) {
+    http_test_conn conn{port};
+    return conn.get(uri);
+}
+
+} // namespace
+
+TEST_CASE("request set_status sends the reason phrase of a status_code", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({.server_port = port, .ctrl_port = alloc_ctrl_port()});
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    auto r = srv->try_on_get("/conflict", [](request& req) -> result<void> {
+        req.set_status(status_code::conflict);
+        return req.try_send("conflict");
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+    r = srv->try_on_get("/unprocessable", [](request& req) -> result<void> {
+        req.set_status(status_code::unprocessable_content);
+        return req.try_send("unprocessable");
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+    r = srv->try_on_get("/unlisted", [](request& req) -> result<void> {
+        req.set_status(static_cast<status_code>(599));
+        return req.try_send("unlisted");
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+
+    http_test_conn conn{port};
+    auto conflict = conn.get("/conflict");
+    TEST_ASSERT_EQUAL(409, conflict.status);
+    TEST_ASSERT_EQUAL_STRING("409 Conflict", conflict.status_line.c_str());
+    TEST_ASSERT_EQUAL_STRING("conflict", conflict.body.c_str());
+
+    auto unprocessable = conn.get("/unprocessable");
+    TEST_ASSERT_EQUAL_STRING("422 Unprocessable Content", unprocessable.status_line.c_str());
+    TEST_ASSERT_EQUAL_STRING("unprocessable", unprocessable.body.c_str());
+
+    // A value outside status_code keeps the space that the status line needs after the code
+    auto unlisted = conn.get("/unlisted");
+    TEST_ASSERT_EQUAL(599, unlisted.status);
+    TEST_ASSERT_EQUAL_STRING("599 ", unlisted.status_line.c_str());
+    TEST_ASSERT_EQUAL_STRING("unlisted", unlisted.body.c_str());
+}
+
+TEST_CASE("request set_status with an int sends the same status line as with a status_code", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({.server_port = port, .ctrl_port = alloc_ctrl_port()});
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    auto r = srv->try_on_get("/conflict", [](request& req) -> result<void> {
+        req.set_status(409);
+        return req.try_send("conflict");
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+    r = srv->try_on_get("/teapot", [](request& req) -> result<void> {
+        req.set_status(418);
+        return req.try_send("teapot");
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+
+    http_test_conn conn{port};
+    auto conflict = conn.get("/conflict");
+    TEST_ASSERT_EQUAL_STRING("409 Conflict", conflict.status_line.c_str());
+
+    // 418 is not a status_code value
+    auto teapot = conn.get("/teapot");
+    TEST_ASSERT_EQUAL(418, teapot.status);
+    TEST_ASSERT_EQUAL_STRING("418 ", teapot.status_line.c_str());
+    TEST_ASSERT_EQUAL_STRING("teapot", teapot.body.c_str());
+}
+
+TEST_CASE("request try_send_error sends an error response for any status code that allows a body", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({.server_port = port, .ctrl_port = alloc_ctrl_port()});
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    auto r = srv->try_on_get("/forbidden-message", [](request& req) -> result<void> {
+        return req.try_send_error(status_code::forbidden, "nope");
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+    r = srv->try_on_get("/forbidden", [](request& req) -> result<void> {
+        return req.try_send_error(status_code::forbidden);
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+    r = srv->try_on_get("/conflict-message", [](request& req) -> result<void> {
+        return req.try_send_error(status_code::conflict, "taken");
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+    r = srv->try_on_get("/conflict", [](request& req) -> result<void> {
+        return req.try_send_error(status_code::conflict);
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+    r = srv->try_on_get("/int-conflict", [](request& req) -> result<void> { return req.try_send_error(409); });
+    TEST_ASSERT_TRUE(r.has_value());
+    r = srv->try_on_get("/unlisted", [](request& req) -> result<void> {
+        return req.try_send_error(static_cast<status_code>(599));
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+
+    // A code that error_status accepts gets the server's default error response
+    auto forbidden_message = get_once(port, "/forbidden-message");
+    TEST_ASSERT_EQUAL_STRING("403 Forbidden", forbidden_message.status_line.c_str());
+    TEST_ASSERT_EQUAL_STRING("nope", forbidden_message.body.c_str());
+
+    auto forbidden = get_once(port, "/forbidden");
+    TEST_ASSERT_EQUAL(403, forbidden.status);
+    TEST_ASSERT_TRUE(forbidden.body.size() > 0);
+
+    // Any other code gets the status line of set_status, and the message as the body
+    auto conflict_message = get_once(port, "/conflict-message");
+    TEST_ASSERT_EQUAL_STRING("409 Conflict", conflict_message.status_line.c_str());
+    TEST_ASSERT_EQUAL_STRING("taken", conflict_message.body.c_str());
+
+    // Without a message, the body is empty
+    auto conflict = get_once(port, "/conflict");
+    TEST_ASSERT_EQUAL_STRING("409 Conflict", conflict.status_line.c_str());
+    TEST_ASSERT_EQUAL_STRING("", conflict.body.c_str());
+
+    auto int_conflict = get_once(port, "/int-conflict");
+    TEST_ASSERT_EQUAL_STRING("409 Conflict", int_conflict.status_line.c_str());
+    TEST_ASSERT_EQUAL_STRING("", int_conflict.body.c_str());
+
+    auto unlisted = get_once(port, "/unlisted");
+    TEST_ASSERT_EQUAL_STRING("599 ", unlisted.status_line.c_str());
+    TEST_ASSERT_EQUAL_STRING("", unlisted.body.c_str());
+}
+
+TEST_CASE("request try_send_error rejects a code outside 100 to 999 or whose response has no body", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({.server_port = port, .ctrl_port = alloc_ctrl_port()});
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    // Reports, for each code, whether try_send_error rejected it with invalid_arg. A rejected call
+    // sends nothing, so the handler can still send its own response.
+    auto r = srv->try_on_get("/rejected", [](request& req) -> result<void> {
+        std::string body;
+        for (int code : {304, 204, 100, 0, 1000}) {
+            bool rejected = error_of(req.try_send_error(code, "body")) == idfxx::errc::invalid_arg;
+            body += std::to_string(code) + (rejected ? "=rejected " : "=accepted ");
+        }
+        bool rejected = error_of(req.try_send_error(status_code::not_modified)) == idfxx::errc::invalid_arg;
+        body += rejected ? "not_modified=rejected" : "not_modified=accepted";
+        return req.try_send(body);
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+    r = srv->try_on_get("/conflict", [](request& req) -> result<void> { return req.try_send_error(409, "taken"); });
+    TEST_ASSERT_TRUE(r.has_value());
+    r = srv->try_on_get("/teapot", [](request& req) -> result<void> { return req.try_send_error(418); });
+    TEST_ASSERT_TRUE(r.has_value());
+
+    auto rejected = get_once(port, "/rejected");
+    TEST_ASSERT_EQUAL_INT32(200, rejected.status);
+    TEST_ASSERT_EQUAL_STRING(
+        "304=rejected 204=rejected 100=rejected 0=rejected 1000=rejected not_modified=rejected",
+        rejected.body.c_str()
+    );
+
+    auto conflict = get_once(port, "/conflict");
+    TEST_ASSERT_EQUAL_STRING("409 Conflict", conflict.status_line.c_str());
+    TEST_ASSERT_EQUAL_STRING("taken", conflict.body.c_str());
+
+    auto teapot = get_once(port, "/teapot");
+    TEST_ASSERT_EQUAL_INT32(418, teapot.status);
+    TEST_ASSERT_EQUAL_STRING("418 ", teapot.status_line.c_str());
+}
+
+// =============================================================================
+// Request path and wildcard
+// =============================================================================
+
+namespace {
+
+/// The text that a handler sends for req.wildcard(): the value in brackets, or "none".
+std::string describe_wildcard(const request& req) {
+    auto w = req.wildcard();
+    return w ? "[" + std::string(*w) + "]" : std::string("none");
+}
+
+} // namespace
+
+TEST_CASE("request path excludes the query string", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({.server_port = port, .ctrl_port = alloc_ctrl_port()});
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    auto r = srv->try_on_get("/info", [](request& req) -> result<void> { return req.try_send(req.path()); });
+    TEST_ASSERT_TRUE(r.has_value());
+
+    http_test_conn conn{port};
+    auto plain = conn.get("/info");
+    TEST_ASSERT_EQUAL(200, plain.status);
+    TEST_ASSERT_EQUAL_STRING("/info", plain.body.c_str());
+
+    auto query = conn.get("/info?x=1&y=2");
+    TEST_ASSERT_EQUAL(200, query.status);
+    TEST_ASSERT_EQUAL_STRING("/info", query.body.c_str());
+}
+
+TEST_CASE("request wildcard returns the part of the path that the route's * matched", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({.server_port = port, .ctrl_port = alloc_ctrl_port(), .wildcard_uri_match = true});
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    auto describe = [](request& req) -> result<void> { return req.try_send(describe_wildcard(req)); };
+    auto r = srv->try_on_get("/items/*", describe);
+    TEST_ASSERT_TRUE(r.has_value());
+    r = srv->try_on_get("/opt/?*", describe);
+    TEST_ASSERT_TRUE(r.has_value());
+    r = srv->try_on_get("/rev/*?", describe);
+    TEST_ASSERT_TRUE(r.has_value());
+    r = srv->try_on_get("/plain", describe);
+    TEST_ASSERT_TRUE(r.has_value());
+    r = srv->try_on_get("/quest/?", describe);
+    TEST_ASSERT_TRUE(r.has_value());
+    r = srv->try_on_error(status_code::not_found, [](request& req, status_code) -> result<void> {
+        req.set_status(status_code::not_found);
+        return req.try_send(describe_wildcard(req));
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+
+    http_test_conn conn{port};
+    auto check = [&conn](std::string_view uri, const char* expected) {
+        auto resp = conn.get(uri);
+        TEST_ASSERT_EQUAL(200, resp.status);
+        TEST_ASSERT_EQUAL_STRING(expected, resp.body.c_str());
+    };
+
+    // "*": the path without the route's start, and without the query string
+    check("/items/a/b?x=1", "[a/b]");
+    check("/items/", "[]");
+
+    // "?*" and "*?": the optional character is removed if the path has it
+    check("/opt", "[]");
+    check("/opt/", "[]");
+    check("/opt/x", "[x]");
+    check("/rev", "[]");
+    check("/rev/y/z", "[y/z]");
+
+    // A route without "*" has no wildcard part, even with "?"
+    check("/plain", "none");
+    check("/quest", "none");
+    check("/quest/", "none");
+
+    // An error handler called for a request that matched no route
+    auto missing = conn.get("/missing/thing");
+    TEST_ASSERT_EQUAL(404, missing.status);
+    TEST_ASSERT_EQUAL_STRING("none", missing.body.c_str());
+}
+
+TEST_CASE("request wildcard is nullopt when the server does not match wildcards", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({.server_port = port, .ctrl_port = alloc_ctrl_port()});
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    auto r = srv->try_on_get("/star/*", [](request& req) -> result<void> {
+        return req.try_send(describe_wildcard(req));
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+
+    http_test_conn conn{port};
+    // The "*" is an ordinary character, so only the literal path matches
+    auto literal = conn.get("/star/*");
+    TEST_ASSERT_EQUAL(200, literal.status);
+    TEST_ASSERT_EQUAL_STRING("none", literal.body.c_str());
+
+    auto other = conn.get("/star/abc");
+    TEST_ASSERT_EQUAL(404, other.status);
+}
+
+// =============================================================================
 // Exceptions thrown by callbacks
 // =============================================================================
 
@@ -1427,6 +1713,41 @@ TEST_CASE("http server rejects a session when the open handler throws", "[idfxx]
 
     assert_serves_ok(port);
     TEST_ASSERT_EQUAL(3, calls->load());
+}
+
+TEST_CASE("request send_error sends an error response for a status_code or an int", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({.server_port = port, .ctrl_port = alloc_ctrl_port()});
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    auto r = srv->try_on_get("/conflict", [](request& req) -> result<void> {
+        req.send_error(status_code::conflict, "taken");
+        return {};
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+    r = srv->try_on_get("/int-conflict", [](request& req) -> result<void> {
+        req.send_error(409);
+        return {};
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+    r = srv->try_on_get("/forbidden", [](request& req) -> result<void> {
+        req.send_error(status_code::forbidden, "nope");
+        return {};
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+
+    auto conflict = get_once(port, "/conflict");
+    TEST_ASSERT_EQUAL_STRING("409 Conflict", conflict.status_line.c_str());
+    TEST_ASSERT_EQUAL_STRING("taken", conflict.body.c_str());
+
+    auto int_conflict = get_once(port, "/int-conflict");
+    TEST_ASSERT_EQUAL_STRING("409 Conflict", int_conflict.status_line.c_str());
+    TEST_ASSERT_EQUAL_STRING("", int_conflict.body.c_str());
+
+    auto forbidden = get_once(port, "/forbidden");
+    TEST_ASSERT_EQUAL_STRING("403 Forbidden", forbidden.status_line.c_str());
+    TEST_ASSERT_EQUAL_STRING("nope", forbidden.body.c_str());
 }
 
 #endif // CONFIG_COMPILER_CXX_EXCEPTIONS
@@ -1623,6 +1944,28 @@ std::vector<uint8_t> payload_for_wire(std::span<const uint8_t> wire) {
 }
 
 } // namespace
+
+TEST_CASE("request path and wildcard are empty and nullopt for a WebSocket frame", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make(
+        {.stack_size = 6144, .server_port = port, .ctrl_port = alloc_ctrl_port(), .wildcard_uri_match = true}
+    );
+    TEST_ASSERT_TRUE(srv.has_value());
+    // The handshake for /ws matches the route. The frames that follow have an empty URI, which
+    // "/?*" would also match.
+    auto r = srv->try_on_ws("/?*", [](request& req) -> result<void> {
+        std::array<uint8_t, 64> buf;
+        auto f = req.try_ws_recv(buf);
+        if (!f) return idfxx::error(f.error());
+        return req.try_ws_send_text("path=[" + std::string(req.path()) + "] " + describe_wildcard(req));
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+
+    ws_test_client ws{port};
+    ws.send_text("hi");
+    TEST_ASSERT_EQUAL_STRING("path=[] none", ws.recv_text().c_str());
+}
 
 TEST_CASE("ws_recv keeps the connection in sync after an empty frame", "[idfxx][http]") {
     ensure_event_loop();

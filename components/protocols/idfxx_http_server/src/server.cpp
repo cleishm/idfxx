@@ -15,6 +15,7 @@
 #include <esp_http_server.h>
 #include <esp_idf_version.h>
 #include <esp_log.h>
+#include <http_parser.h>
 #include <optional>
 #include <unistd.h>
 #include <utility>
@@ -175,6 +176,24 @@ idfxx::http::status_code from_httpd_err_code(httpd_err_code_t code) {
     }
     // clang-format on
 }
+
+// The wildcard shape of a route template, or std::nullopt if the template does not end with a
+// wildcard or is too short for one. Follows httpd_uri_match_wildcard().
+std::optional<idfxx::http::detail::wildcard_shape> wildcard_shape_of(std::string_view tpl) {
+    if (!tpl.ends_with('*') && !tpl.ends_with("*?")) {
+        return std::nullopt;
+    }
+    // A '?' before or after the '*' makes the character before the "?*" or "*?" optional
+    bool optional_char = tpl.ends_with("?*") || tpl.ends_with('?');
+    size_t special = optional_char ? 3 : 1;
+    if (tpl.size() < special) {
+        return std::nullopt;
+    }
+    return idfxx::http::detail::wildcard_shape{
+        .prefix = tpl.size() - special,
+        .optional_char = optional_char,
+    };
+}
 } // namespace
 
 namespace idfxx::http {
@@ -258,6 +277,7 @@ std::string server::error_category::message(int ec) const {
 esp_err_t server::_uri_handler_trampoline(httpd_req_t* req) {
     auto* record = static_cast<handler_record*>(req->user_ctx);
     request r{req};
+    r._wildcard_shape = record->wildcard;
     auto res =
         idfxx::invoke_guarded(TAG, "Handler for", req->uri, [&] { return record->handler(r); });
     if (!res) {
@@ -477,6 +497,13 @@ void server::_stop() noexcept {
 // =============================================================================
 
 result<void> server::_register_handler(handler_record& record) {
+    bool match_wildcard = _ctx->wildcard_uri_match;
+#ifdef CONFIG_HTTPD_WS_SUPPORT
+    // A WebSocket frame has no path for a wildcard to match
+    match_wildcard = match_wildcard && !record.is_websocket;
+#endif
+    record.wildcard = match_wildcard ? wildcard_shape_of(record.uri) : std::nullopt;
+
     httpd_uri_t uri_def{};
     uri_def.uri = record.uri.c_str();
     uri_def.method = static_cast<httpd_method_t>(record.httpd_method);
@@ -698,6 +725,35 @@ std::string_view request::uri() const {
     return _req->uri;
 }
 
+std::string_view request::path() const {
+    // Parsed as httpd parses it, so the path is the part that httpd matched against the routes
+    std::string_view uri = _req->uri;
+    http_parser_url url;
+    http_parser_url_init(&url);
+    if (http_parser_parse_url(uri.data(), uri.size(), _req->method == HTTP_CONNECT, &url) != 0 ||
+        !(url.field_set & (1 << UF_PATH))) {
+        return {};
+    }
+    return uri.substr(url.field_data[UF_PATH].off, url.field_data[UF_PATH].len);
+}
+
+std::optional<std::string_view> request::wildcard() const {
+    if (!_wildcard_shape) {
+        return std::nullopt;
+    }
+    // httpd has matched the path against the route, so only the wildcard's start is found here.
+    // A path shorter than the exact part does not match.
+    auto p = path();
+    if (p.size() < _wildcard_shape->prefix) {
+        return std::nullopt;
+    }
+    size_t start = _wildcard_shape->prefix;
+    if (_wildcard_shape->optional_char && p.size() > start) {
+        ++start;
+    }
+    return p.substr(start);
+}
+
 size_t request::content_length() const {
     return _req->content_len;
 }
@@ -844,61 +900,19 @@ result<void> request::try_set_status(std::string_view status) {
     return {};
 }
 
-void request::set_status(int code) {
-    // Map common status codes to reason phrases
-    const char* phrase;
-    switch (code) {
-    case 200:
-        phrase = "200 OK";
-        break;
-    case 201:
-        phrase = "201 Created";
-        break;
-    case 204:
-        phrase = "204 No Content";
-        break;
-    case 301:
-        phrase = "301 Moved Permanently";
-        break;
-    case 302:
-        phrase = "302 Found";
-        break;
-    case 304:
-        phrase = "304 Not Modified";
-        break;
-    case 400:
-        phrase = "400 Bad Request";
-        break;
-    case 401:
-        phrase = "401 Unauthorized";
-        break;
-    case 403:
-        phrase = "403 Forbidden";
-        break;
-    case 404:
-        phrase = "404 Not Found";
-        break;
-    case 405:
-        phrase = "405 Method Not Allowed";
-        break;
-    case 408:
-        phrase = "408 Request Timeout";
-        break;
-    case 500:
-        phrase = "500 Internal Server Error";
-        break;
-    case 501:
-        phrase = "501 Not Implemented";
-        break;
-    case 503:
-        phrase = "503 Service Unavailable";
-        break;
-    default:
-        _status_str = std::to_string(code);
-        httpd_resp_set_status(_req, _status_str.c_str());
-        return;
+const char* request::_status_line(status_code code) {
+    if (const char* line = detail::status_line(code)) {
+        return line;
     }
-    httpd_resp_set_status(_req, phrase);
+    // The status line needs the space after the code even without a reason phrase (RFC 9112)
+    _status_str = std::to_string(std::to_underlying(code));
+    _status_str.push_back(' ');
+    return _status_str.c_str();
+}
+
+void request::set_status(status_code code) {
+    assert(std::to_underlying(code) >= 100 && std::to_underlying(code) <= 999);
+    httpd_resp_set_status(_req, _status_line(code));
 }
 
 result<void> request::try_set_content_type(std::string_view content_type) {
@@ -970,69 +984,27 @@ result<void> request::try_end_chunked() {
     return {};
 }
 
-result<void> request::try_send_error(int code, std::string_view message) {
-    httpd_err_code_t err_code;
-    switch (code) {
-    case 400:
-        err_code = HTTPD_400_BAD_REQUEST;
-        break;
-    case 401:
-        err_code = HTTPD_401_UNAUTHORIZED;
-        break;
-    case 403:
-        err_code = HTTPD_403_FORBIDDEN;
-        break;
-    case 404:
-        err_code = HTTPD_404_NOT_FOUND;
-        break;
-    case 405:
-        err_code = HTTPD_405_METHOD_NOT_ALLOWED;
-        break;
-    case 408:
-        err_code = HTTPD_408_REQ_TIMEOUT;
-        break;
-    case 411:
-        err_code = HTTPD_411_LENGTH_REQUIRED;
-        break;
-    case 413:
-        err_code = HTTPD_413_CONTENT_TOO_LARGE;
-        break;
-    case 414:
-        err_code = HTTPD_414_URI_TOO_LONG;
-        break;
-    case 431:
-        err_code = HTTPD_431_REQ_HDR_FIELDS_TOO_LARGE;
-        break;
-    case 500:
-        err_code = HTTPD_500_INTERNAL_SERVER_ERROR;
-        break;
-    case 501:
-        err_code = HTTPD_501_METHOD_NOT_IMPLEMENTED;
-        break;
-    case 505:
-        err_code = HTTPD_505_VERSION_NOT_SUPPORTED;
-        break;
-    default:
-        // For unmapped codes, use custom error response. httpd reads the message as a C string, so
-        // an empty message is passed as "" and never as a null pointer.
-        _status_str = std::to_string(code);
-        std::string msg_str{message};
-        esp_err_t err = httpd_resp_send_custom_err(_req, _status_str.c_str(), msg_str.c_str());
-        if (err != ESP_OK) {
-            return http_server_error(err);
-        }
-        return {};
+result<void> request::try_send_error(status_code code, std::string_view message) {
+    // A status code has three digits. A response with a 1xx, 204 or 304 code must not have a body
+    // (RFC 9110, section 6.4.1), so the codes below 200 are rejected too.
+    auto value = std::to_underlying(code);
+    if (value < 200 || value > 999 || value == 204 || value == 304) {
+        return error(idfxx::errc::invalid_arg);
     }
-
-    std::string msg_str;
-    const char* msg_ptr = nullptr;
-    if (!message.empty()) {
-        msg_str = std::string(message);
-        msg_ptr = msg_str.c_str();
+    // httpd reads the message as a C string
+    std::string msg_str{message};
+    esp_err_t err;
+    if (auto status = error_status::from(code)) {
+        // Without a message, httpd sends its default text for the code
+        err = httpd_resp_send_err(
+            _req, to_httpd_err_code(*status), message.empty() ? nullptr : msg_str.c_str()
+        );
+    } else {
+        // httpd takes the length of the message with strlen(), so it must not be null
+        err = httpd_resp_send_custom_err(_req, _status_line(code), msg_str.c_str());
     }
-    esp_err_t err = httpd_resp_send_err(_req, err_code, msg_ptr);
     if (err != ESP_OK) {
-        ESP_LOGD(TAG, "httpd_resp_send_err failed: %s", esp_err_to_name(err));
+        ESP_LOGD(TAG, "Sending error response failed: %s", esp_err_to_name(err));
         return http_server_error(err);
     }
     return {};

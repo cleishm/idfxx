@@ -8,8 +8,17 @@ component changes.
 
 ## Unreleased
 
-- `idfxx_http_server` `3.0.1` — `send_error` and `try_send_error` with a code that has no default
-  error response and an empty message no longer crash.
+- `idfxx_http_server` `3.1.0` — `request::set_status`, `send_error` and `try_send_error` take a
+  `status_code`. The `int` forms behave the same way. `set_status` sends the reason phrase of every
+  listed status code. For any other value, it sends the number followed by a space. Before, it sent
+  a reason phrase for 15 codes only. `request::path()` returns the path of the request URI, without
+  the query string. `request::wildcard()` returns the part of the path that the trailing `*` of a
+  wildcard route matched. The `error_pages` example reads the item name with `wildcard()`.
+  `send_error` and `try_send_error` with a code that has no default error response and an empty
+  message no longer crash. They fail with `invalid_arg` for a code outside 100 to 999, and for a
+  1xx code, 204 or 304, whose response must not have a body. `set_status` requires a code in 100 to
+  999.
+- `idfxx_https_server` `4.0.1` — the `wildcard_uri_match` docs match those of `server::config`.
 - `idfxx_core` `1.4.0` — `<idfxx/hex>` parses hexadecimal text with `parse_hex` and
   `try_parse_hex`. The bytes go into the caller's buffer or into a `std::array`. The text can
   have a separator between bytes.
