@@ -19,10 +19,13 @@
 #include <esp_http_server.h>
 #include <esp_idf_version.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include <freertos/task.h>
 #include <map>
 #include <memory>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <optional>
 #include <sdkconfig.h>
 #include <stdexcept>
 #include <string>
@@ -824,7 +827,7 @@ public:
 
 private:
     explicit flaky_stop_server(httpd_handle_t handle)
-        : server(handle, std::make_unique<server_ctx>(), {}, {}, flaky_stop) {}
+        : server(handle, std::make_unique<server_ctx>(), flaky_stop) {}
 };
 
 // Whether a new server can start on port and ctrl_port, i.e. no running server holds them.
@@ -1484,6 +1487,463 @@ TEST_CASE("request try_send_error rejects a code outside 100 to 999 or whose res
     TEST_ASSERT_EQUAL_STRING("418 ", teapot.status_line.c_str());
 }
 
+TEST_CASE("http server keeps a handler that unregisters its own route valid until it returns", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({.server_port = port, .ctrl_port = alloc_ctrl_port()});
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    auto token = std::make_shared<int>(42);
+    std::weak_ptr<int> weak = token;
+    auto expired_inside = std::make_shared<std::atomic<int>>(-1);
+    server* s = &*srv;
+    // Unregisters its own route, then uses its captures
+    auto r = srv->try_on_get("/once", [s, token = std::move(token), weak, expired_inside](request& req) -> result<void> {
+        auto u = s->try_unregister_handler(method::get, "/once");
+        expired_inside->store(weak.expired() ? 1 : 0);
+        return req.try_send((u ? "value=" : "failed=") + std::to_string(*token));
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+
+    auto first = get_once(port, "/once");
+    TEST_ASSERT_EQUAL_INT32(200, first.status);
+    TEST_ASSERT_EQUAL_STRING("value=42", first.body.c_str());
+    TEST_ASSERT_EQUAL_INT32(0, expired_inside->load());
+
+    // The server destroys the handler once the call returns
+    vTaskDelay(pdMS_TO_TICKS(100));
+    TEST_ASSERT_TRUE(weak.expired());
+
+    auto second = get_once(port, "/once");
+    TEST_ASSERT_EQUAL_INT32(404, second.status);
+}
+
+TEST_CASE("http server keeps an error handler that unregisters itself valid until it returns", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({.server_port = port, .ctrl_port = alloc_ctrl_port()});
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    auto token = std::make_shared<int>(42);
+    std::weak_ptr<int> weak = token;
+    auto expired_inside = std::make_shared<std::atomic<int>>(-1);
+    server* s = &*srv;
+    // Unregisters the handler for its own status, then uses its captures
+    auto r = srv->try_on_error(status_code::not_found, [s, token = std::move(token), weak, expired_inside](request& req, status_code) -> result<void> {
+        auto u = s->try_unregister_error_handler(status_code::not_found);
+        expired_inside->store(weak.expired() ? 1 : 0);
+        req.set_status(status_code::not_found);
+        return req.try_send((u ? "value=" : "failed=") + std::to_string(*token));
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+
+    auto first = get_once(port, "/missing");
+    TEST_ASSERT_EQUAL_INT32(404, first.status);
+    TEST_ASSERT_EQUAL_STRING("value=42", first.body.c_str());
+    TEST_ASSERT_EQUAL_INT32(0, expired_inside->load());
+
+    // The server destroys the handler once the call returns
+    vTaskDelay(pdMS_TO_TICKS(100));
+    TEST_ASSERT_TRUE(weak.expired());
+
+    // The default response follows
+    auto second = get_once(port, "/missing");
+    TEST_ASSERT_EQUAL_INT32(404, second.status);
+    TEST_ASSERT_TRUE(second.body.find("value=") == std::string::npos);
+}
+
+TEST_CASE("http server keeps an error handler that replaces itself valid until it returns", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({.server_port = port, .ctrl_port = alloc_ctrl_port()});
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    auto token = std::make_shared<int>(42);
+    std::weak_ptr<int> weak = token;
+    auto expired_inside = std::make_shared<std::atomic<int>>(-1);
+    server* s = &*srv;
+    // Replaces the handler for its own status, then uses its captures
+    auto r = srv->try_on_error(status_code::not_found, [s, token = std::move(token), weak, expired_inside](request& req, status_code) -> result<void> {
+        auto u = s->try_unregister_error_handler(status_code::not_found);
+        auto o = s->try_on_error(status_code::not_found, [](request& next_req, status_code) -> result<void> {
+            next_req.set_status(status_code::not_found);
+            return next_req.try_send("replaced");
+        });
+        expired_inside->store(weak.expired() ? 1 : 0);
+        req.set_status(status_code::not_found);
+        return req.try_send((u && o ? "value=" : "failed=") + std::to_string(*token));
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+
+    auto first = get_once(port, "/missing");
+    TEST_ASSERT_EQUAL_INT32(404, first.status);
+    TEST_ASSERT_EQUAL_STRING("value=42", first.body.c_str());
+    TEST_ASSERT_EQUAL_INT32(0, expired_inside->load());
+
+    // The server destroys the old handler once the call returns
+    vTaskDelay(pdMS_TO_TICKS(100));
+    TEST_ASSERT_TRUE(weak.expired());
+
+    auto second = get_once(port, "/missing");
+    TEST_ASSERT_EQUAL_INT32(404, second.status);
+    TEST_ASSERT_EQUAL_STRING("replaced", second.body.c_str());
+}
+
+TEST_CASE("http server unregistration from another task waits for a running handler", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({.server_port = port, .ctrl_port = alloc_ctrl_port()});
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    auto entered = std::make_shared<std::atomic<bool>>(false);
+    auto returned = std::make_shared<std::atomic<bool>>(false);
+    auto r = srv->try_on_get("/slow", [entered, returned](request& req) -> result<void> {
+        entered->store(true);
+        vTaskDelay(pdMS_TO_TICKS(200));
+        returned->store(true);
+        return req.try_send("slow");
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+
+    http_test_conn conn{port};
+    TEST_ASSERT_TRUE(conn.send_get("/slow"));
+    for (int i = 0; i < 50 && !entered->load(); ++i) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    TEST_ASSERT_TRUE(entered->load());
+
+    // The server task unregisters the handler after the running call returns
+    auto u = srv->try_unregister_handler(method::get, "/slow");
+    TEST_ASSERT_TRUE(u.has_value());
+    TEST_ASSERT_TRUE(returned->load());
+
+    auto first = conn.get_response();
+    TEST_ASSERT_EQUAL_INT32(200, first.status);
+    TEST_ASSERT_EQUAL_STRING("slow", first.body.c_str());
+
+    auto second = get_once(port, "/slow");
+    TEST_ASSERT_EQUAL_INT32(404, second.status);
+}
+
+TEST_CASE("http server registration from another task waits for a running handler", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({.server_port = port, .ctrl_port = alloc_ctrl_port()});
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    auto entered = std::make_shared<std::atomic<bool>>(false);
+    auto returned = std::make_shared<std::atomic<bool>>(false);
+    auto r = srv->try_on_get("/slow", [entered, returned](request& req) -> result<void> {
+        entered->store(true);
+        vTaskDelay(pdMS_TO_TICKS(200));
+        returned->store(true);
+        return req.try_send("slow");
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+
+    http_test_conn conn{port};
+    TEST_ASSERT_TRUE(conn.send_get("/slow"));
+    for (int i = 0; i < 50 && !entered->load(); ++i) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    TEST_ASSERT_TRUE(entered->load());
+
+    // The server task registers the handler after the running call returns
+    auto reg = srv->try_on_get("/new", send_hello);
+    TEST_ASSERT_TRUE(reg.has_value());
+    TEST_ASSERT_TRUE(returned->load());
+
+    auto first = conn.get_response();
+    TEST_ASSERT_EQUAL_INT32(200, first.status);
+    TEST_ASSERT_EQUAL_STRING("slow", first.body.c_str());
+
+    auto added = get_once(port, "/new");
+    TEST_ASSERT_EQUAL_INT32(200, added.status);
+    TEST_ASSERT_EQUAL_STRING("hello", added.body.c_str());
+}
+
+namespace {
+
+/// A call made from a server-task work item, and its outcome. Static, so that the server task can
+/// still write to it if the test gives up waiting.
+struct server_task_call {
+    server* srv = nullptr;
+    std::error_code error;
+    SemaphoreHandle_t done = nullptr;
+};
+
+server_task_call server_task_work;
+
+void unregister_on_server_task(void* arg) {
+    auto* work = static_cast<server_task_call*>(arg);
+    auto u = work->srv->try_unregister_handler(method::get, "/temp");
+    work->error = error_of(u);
+    xSemaphoreGive(work->done);
+}
+
+result<void> send_custom_not_found(request& req, status_code) {
+    req.set_status(status_code::not_found);
+    return req.try_send("custom not found");
+}
+
+void on_error_on_server_task(void* arg) {
+    auto* work = static_cast<server_task_call*>(arg);
+    auto r = work->srv->try_on_error(status_code::not_found, send_custom_not_found);
+    work->error = error_of(r);
+    xSemaphoreGive(work->done);
+}
+
+/// Runs fn with server_task_work on the server task of srv. Fails the test if the work does not
+/// finish within 2 s, or if the call it makes fails.
+void call_on_server_task(server& srv, httpd_work_fn_t fn) {
+    if (server_task_work.done == nullptr) {
+        server_task_work.done = xSemaphoreCreateBinary();
+    }
+    TEST_ASSERT_NOT_NULL(server_task_work.done);
+    server_task_work.srv = &srv;
+    server_task_work.error = std::make_error_code(std::errc::io_error);
+    auto queued = httpd_queue_work(srv.idf_handle(), fn, &server_task_work);
+    TEST_ASSERT_EQUAL(ESP_OK, queued);
+
+    // The work makes the call on the server task itself, so the call does not wait for itself
+    bool finished = xSemaphoreTake(server_task_work.done, pdMS_TO_TICKS(2000)) == pdTRUE;
+    TEST_ASSERT_TRUE(finished);
+    TEST_ASSERT_FALSE(server_task_work.error);
+}
+
+} // namespace
+
+TEST_CASE("http server unregisters a handler from server-task work outside a handler", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({.server_port = port, .ctrl_port = alloc_ctrl_port()});
+    TEST_ASSERT_TRUE(srv.has_value());
+    TEST_ASSERT_TRUE(srv->try_on_get("/temp", send_hello).has_value());
+    TEST_ASSERT_EQUAL_INT32(200, get_once(port, "/temp").status);
+
+    call_on_server_task(*srv, unregister_on_server_task);
+
+    auto after = get_once(port, "/temp");
+    TEST_ASSERT_EQUAL_INT32(404, after.status);
+}
+
+TEST_CASE("http server registers an error handler from server-task work outside a handler", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({.server_port = port, .ctrl_port = alloc_ctrl_port()});
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    call_on_server_task(*srv, on_error_on_server_task);
+
+    auto missing = get_once(port, "/missing");
+    TEST_ASSERT_EQUAL_INT32(404, missing.status);
+    TEST_ASSERT_EQUAL_STRING("custom not found", missing.body.c_str());
+}
+
+// =============================================================================
+// Moving a running server
+// =============================================================================
+
+namespace {
+
+/// What the client task of the move test did. Static, so that the client task can still write to
+/// it if the test gives up waiting.
+struct move_test_client {
+    uint16_t port = 0;
+    std::atomic<int> connections{0};
+    std::atomic<int> found{0};     // expected responses to GET /moving
+    std::atomic<int> not_found{0}; // expected responses to GET /missing
+    std::atomic<int> failures{0};  // failed exchanges and unexpected responses
+    SemaphoreHandle_t done = nullptr;
+};
+
+move_test_client move_client;
+
+/// Sends a GET request for uri on the connected socket fd and receives the response. Returns a
+/// response with a status of 0 if the exchange fails. Uses no Unity assertions, because it runs on
+/// the client task.
+http_test_conn::response exchange_get(int fd, std::string_view uri) {
+    std::string req = "GET " + std::string(uri) + " HTTP/1.1\r\n"
+                      "Host: 127.0.0.1\r\n"
+                      "\r\n";
+    size_t sent = 0;
+    while (sent < req.size()) {
+        int n = send(fd, req.data() + sent, req.size() - sent, 0);
+        if (n <= 0) {
+            return {};
+        }
+        sent += static_cast<size_t>(n);
+    }
+
+    std::string head;
+    while (head.size() < 4 || head.compare(head.size() - 4, 4, "\r\n\r\n") != 0) {
+        char ch;
+        if (recv(fd, &ch, 1, 0) != 1) {
+            return {};
+        }
+        head.push_back(ch);
+    }
+    if (!head.starts_with("HTTP/1.1 ")) {
+        return {};
+    }
+    size_t len = 0;
+    auto pos = head.find("Content-Length: ");
+    if (pos != std::string::npos) {
+        len = static_cast<size_t>(std::atoi(head.c_str() + pos + 16));
+    }
+    http_test_conn::response resp;
+    resp.body.resize(len);
+    size_t got = 0;
+    while (got < len) {
+        int n = recv(fd, resp.body.data() + got, len - got, 0);
+        if (n <= 0) {
+            return {};
+        }
+        got += static_cast<size_t>(n);
+    }
+    resp.status = std::atoi(head.c_str() + 9);
+    return resp;
+}
+
+/// For about 1.5 s, opens a connection to move_client.port, sends GET /moving and GET /missing on
+/// it, and closes it. Counts the outcomes in move_client and gives move_client.done at the end.
+void move_test_client_task(void*) {
+    auto& c = move_client;
+    TickType_t start = xTaskGetTickCount();
+    while (xTaskGetTickCount() - start < pdMS_TO_TICKS(1500)) {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) {
+            c.failures.fetch_add(1);
+            break;
+        }
+        timeval tv{.tv_sec = 5, .tv_usec = 0};
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(c.port);
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+            close(fd);
+            c.failures.fetch_add(1);
+            break;
+        }
+        c.connections.fetch_add(1);
+
+        auto found = exchange_get(fd, "/moving");
+        if (found.status == 200 && found.body == "moving") {
+            c.found.fetch_add(1);
+        } else {
+            c.failures.fetch_add(1);
+        }
+        auto missing = exchange_get(fd, "/missing");
+        if (missing.status == 404 && missing.body == "custom not found") {
+            c.not_found.fetch_add(1);
+        } else {
+            c.failures.fetch_add(1);
+        }
+        close(fd);
+    }
+    xSemaphoreGive(c.done);
+    vTaskDelete(nullptr);
+}
+
+} // namespace
+
+// The server task runs handlers, error handlers and session callbacks while the test task moves
+// the server. The test cannot prove that there is no race. A server that keeps the state that the
+// server task reads in the server object itself can fail it.
+TEST_CASE("http server can be moved while it serves requests", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto opened = std::make_shared<std::atomic<int>>(0);
+    auto closed = std::make_shared<std::atomic<int>>(0);
+    auto route_calls = std::make_shared<std::atomic<int>>(0);
+    auto error_calls = std::make_shared<std::atomic<int>>(0);
+
+    std::optional<server> a;
+    std::optional<server> b;
+    {
+        auto srv = server::make({
+            .server_port = port,
+            .ctrl_port = alloc_ctrl_port(),
+            .on_session_open = [opened](int sockfd) -> result<void> {
+                opened->fetch_add(1);
+                // Without this, each response waits about 250 ms for the client's delayed ACK
+                int nodelay = 1;
+                setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+                return {};
+            },
+            .on_session_close = [closed](int) { closed->fetch_add(1); },
+        });
+        TEST_ASSERT_TRUE(srv.has_value());
+        a.emplace(std::move(*srv));
+    }
+    auto r = a->try_on_get("/moving", [route_calls](request& req) -> result<void> {
+        route_calls->fetch_add(1);
+        return req.try_send("moving");
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+    auto not_found = [error_calls](request& req, status_code) -> result<void> {
+        error_calls->fetch_add(1);
+        req.set_status(status_code::not_found);
+        return req.try_send("custom not found");
+    };
+    auto e = a->try_on_error(status_code::not_found, std::move(not_found));
+    TEST_ASSERT_TRUE(e.has_value());
+
+    if (move_client.done == nullptr) {
+        move_client.done = xSemaphoreCreateBinary();
+    }
+    TEST_ASSERT_NOT_NULL(move_client.done);
+    move_client.port = port;
+    move_client.connections.store(0);
+    move_client.found.store(0);
+    move_client.not_found.store(0);
+    move_client.failures.store(0);
+    // The client task and the server task have a higher priority than this task. They interrupt
+    // this task whenever they can run, so they can run in the middle of a move.
+    auto created = xTaskCreate(
+        move_test_client_task, "move_client", 4096, nullptr, uxTaskPriorityGet(nullptr) + 1, nullptr
+    );
+    TEST_ASSERT_EQUAL(pdPASS, created);
+
+    int moves = 0;
+    bool client_done = false;
+    TickType_t start = xTaskGetTickCount();
+    while (!client_done && xTaskGetTickCount() - start < pdMS_TO_TICKS(10000)) {
+        for (int i = 0; i < 100; ++i) {
+            b.emplace(std::move(*a)); // move construction
+            *a = std::move(*b);       // move assignment to the moved-from server
+            b.reset();
+            moves += 2;
+        }
+        client_done = xSemaphoreTake(move_client.done, 0) == pdTRUE;
+        if (moves % 10000 == 0) {
+            // Lets the idle task run
+            vTaskDelay(1);
+        }
+    }
+    TEST_ASSERT_TRUE(client_done);
+    TEST_ASSERT_TRUE(moves >= 1000);
+
+    // Session teardown is asynchronous. Wait for the close callbacks.
+    int connections = move_client.connections.load();
+    for (int i = 0; i < 50 && closed->load() < connections; ++i) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    TEST_ASSERT_EQUAL_INT32(0, move_client.failures.load());
+    TEST_ASSERT_TRUE(connections >= 5);
+    TEST_ASSERT_EQUAL_INT32(connections, move_client.found.load());
+    TEST_ASSERT_EQUAL_INT32(connections, move_client.not_found.load());
+    TEST_ASSERT_EQUAL_INT32(connections, route_calls->load());
+    TEST_ASSERT_EQUAL_INT32(connections, error_calls->load());
+    TEST_ASSERT_EQUAL_INT32(connections, opened->load());
+    TEST_ASSERT_EQUAL_INT32(connections, closed->load());
+
+    // The server still serves requests after the moves
+    TEST_ASSERT_EQUAL_INT32(200, get_once(port, "/moving").status);
+}
+
 // =============================================================================
 // Request path and wildcard
 // =============================================================================
@@ -1588,6 +2048,28 @@ TEST_CASE("request wildcard is nullopt when the server does not match wildcards"
 
     auto other = conn.get("/star/abc");
     TEST_ASSERT_EQUAL(404, other.status);
+}
+
+TEST_CASE("request wildcard is valid after the handler unregisters its own route", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({.server_port = port, .ctrl_port = alloc_ctrl_port(), .wildcard_uri_match = true});
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    server* s = &*srv;
+    // Unregisters its own route, then reads the wildcard
+    auto r = srv->try_on_get("/once/*", [s](request& req) -> result<void> {
+        auto u = s->try_unregister_handler(method::get, "/once/*");
+        return req.try_send((u ? "" : "failed ") + describe_wildcard(req));
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+
+    auto first = get_once(port, "/once/a/b?x=1");
+    TEST_ASSERT_EQUAL_INT32(200, first.status);
+    TEST_ASSERT_EQUAL_STRING("[a/b]", first.body.c_str());
+
+    auto second = get_once(port, "/once/a/b");
+    TEST_ASSERT_EQUAL_INT32(404, second.status);
 }
 
 // =============================================================================
@@ -2022,6 +2504,103 @@ TEST_CASE("ws_recv closes the connection after a frame larger than its buffer", 
     vTaskDelay(pdMS_TO_TICKS(100));
     TEST_ASSERT_EQUAL(1, calls->load());
     TEST_ASSERT_EQUAL(1, too_large->load());
+}
+
+TEST_CASE("http server closes an open WebSocket session of an unregistered route", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    // Echoes each text frame
+    auto srv = make_ws_server(port, [calls](request& req) -> result<void> {
+        calls->fetch_add(1);
+        std::array<uint8_t, 64> buf;
+        auto f = req.try_ws_recv(buf);
+        if (!f) return idfxx::error(f.error());
+        return req.try_ws_send_text(as_text(f->data));
+    });
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    ws_test_client ws{port};
+    // A round trip shows that the session is open
+    ws.send_text("hi");
+    TEST_ASSERT_EQUAL_STRING("hi", ws.recv_text().c_str());
+    TEST_ASSERT_EQUAL_INT32(1, calls->load());
+
+    auto r = srv->try_unregister_handler(method::get, "/ws");
+    TEST_ASSERT_TRUE(r.has_value());
+    // The server destroyed the handler, and with it the handler's copy of calls
+    TEST_ASSERT_EQUAL_INT32(1, static_cast<int32_t>(calls.use_count()));
+
+    // The session still reaches the route. The server closes it without calling the handler.
+    ws.send_text("again");
+    ws_test_client::frame f;
+    TEST_ASSERT_TRUE(ws.recv_frame(f) == ws_test_client::recv_status::closed);
+    vTaskDelay(pdMS_TO_TICKS(100));
+    TEST_ASSERT_EQUAL_INT32(1, calls->load());
+}
+
+TEST_CASE("http server keeps a WebSocket handler that unregisters its own route valid until it returns", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({.stack_size = 6144, .server_port = port, .ctrl_port = alloc_ctrl_port()});
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    auto token = std::make_shared<int>(42);
+    std::weak_ptr<int> weak = token;
+    auto expired_inside = std::make_shared<std::atomic<int>>(-1);
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    server* s = &*srv;
+    // Unregisters its own route on the first frame, then uses its captures
+    auto r = srv->try_on_ws("/ws", [s, token = std::move(token), weak, expired_inside, calls](request& req) -> result<void> {
+        calls->fetch_add(1);
+        std::array<uint8_t, 64> buf;
+        auto f = req.try_ws_recv(buf);
+        if (!f) return idfxx::error(f.error());
+        auto u = s->try_unregister_handler(method::get, "/ws");
+        expired_inside->store(weak.expired() ? 1 : 0);
+        return req.try_ws_send_text((u ? "value=" : "failed=") + std::to_string(*token));
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+
+    ws_test_client ws{port};
+    ws.send_text("hi");
+    TEST_ASSERT_EQUAL_STRING("value=42", ws.recv_text().c_str());
+    TEST_ASSERT_EQUAL_INT32(0, expired_inside->load());
+
+    // The server destroys the handler once the call returns
+    vTaskDelay(pdMS_TO_TICKS(100));
+    TEST_ASSERT_TRUE(weak.expired());
+
+    // The next frame closes the session without calling the handler
+    ws.send_text("again");
+    ws_test_client::frame f;
+    TEST_ASSERT_TRUE(ws.recv_frame(f) == ws_test_client::recv_status::closed);
+    vTaskDelay(pdMS_TO_TICKS(100));
+    TEST_ASSERT_EQUAL_INT32(1, calls->load());
+}
+
+TEST_CASE("http server registers a WebSocket route again after unregistering it without open sessions", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = make_ws_server(port, [](request& req) -> result<void> { return req.try_ws_send_text("old"); });
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    auto r = srv->try_unregister_handler(method::get, "/ws");
+    TEST_ASSERT_TRUE(r.has_value());
+    // Replies with "new:" and the payload
+    r = srv->try_on_ws("/ws", [](request& req) -> result<void> {
+        std::array<uint8_t, 64> buf;
+        auto f = req.try_ws_recv(buf);
+        if (!f) return idfxx::error(f.error());
+        return req.try_ws_send_text("new:" + as_text(f->data));
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+
+    ws_test_client ws{port};
+    ws.send_text("hi");
+    TEST_ASSERT_EQUAL_STRING("new:hi", ws.recv_text().c_str());
+    ws.send_text("again");
+    TEST_ASSERT_EQUAL_STRING("new:again", ws.recv_text().c_str());
 }
 
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)

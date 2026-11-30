@@ -182,8 +182,10 @@ request/response API.
   would be unsafe
 - **Request lifetime**: The `request` object is only valid during the handler invocation. Do not
   store references to it
-- **Thread safety**: Handler registration is not thread-safe. Register all handlers before the
-  server begins accepting connections
+- **Thread safety**: Registering and unregistering URI handlers and error handlers is safe from
+  any task. From a task other than the server task, the call waits until the server task has made
+  the change. The server task does this between requests. As a result, the caller must not hold a
+  lock or other resource that a running handler waits for. Otherwise the two tasks deadlock
 - **Default differences from HTTP**: Stack size is 10KB (vs 4KB). Max sockets is 4 (vs 7). LRU purge
   is enabled by default. The default port is 443
 

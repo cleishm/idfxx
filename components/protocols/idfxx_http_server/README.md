@@ -286,8 +286,10 @@ idfxx::http::server srv({.server_port = 80, .bind_to_device = "st1"});
   would be unsafe
 - **Request lifetime**: The `request` object is only valid during the handler invocation. Do not
   store references to it
-- **Thread safety**: Handler registration is not thread-safe. Register all handlers before the
-  server begins accepting connections
+- **Thread safety**: Registering and unregistering URI handlers and error handlers is safe from
+  any task. From a task other than the server task, the call waits until the server task has made
+  the change. The server task does this between requests. As a result, the caller must not hold a
+  lock or other resource that a running handler waits for. Otherwise the two tasks deadlock
 - **Response strings**: `set_status()`, `set_content_type()` and `set_header()` copy their strings
   and keep them until the response is sent. They reject text that would corrupt the response
   (`invalid_arg`): a carriage return, line feed or null character, or a header name that isn't an

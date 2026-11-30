@@ -17,8 +17,16 @@ component changes.
   `send_error` and `try_send_error` with a code that has no default error response and an empty
   message no longer crash. They fail with `invalid_arg` for a code outside 100 to 999, and for a
   1xx code, 204 or 304, whose response must not have a body. `set_status` requires a code in 100 to
-  999.
-- `idfxx_https_server` `4.0.1` — the `wildcard_uri_match` docs match those of `server::config`.
+  999. Handler registration and unregistration can be called from any task. After
+  `unregister_handler` returns, the server does not call the handler of the route. A frame on an
+  open session of a WebSocket route closes that session. Before, the session used the freed
+  handler. A handler that unregisters its own route stays valid until it returns. An error handler
+  that unregisters or replaces the handler for its own status stays valid until it returns.
+  Before, it was destroyed while it ran. A server can be moved while it handles requests. Before,
+  a move raced with the server task. The session callbacks also run for a session that opens while
+  the server starts. `idfxx_http_server` requires `idfxx_core` `^1.4.0`.
+- `idfxx_https_server` `4.0.1` — requires `idfxx_http_server` `3.1.0`, so an `ssl_server` gets the
+  `idfxx_http_server` `3.1.0` fixes. The `wildcard_uri_match` docs match those of `server::config`.
 - `idfxx_core` `1.4.0` — `<idfxx/hex>` parses hexadecimal text with `parse_hex` and
   `try_parse_hex`. The bytes go into the caller's buffer or into a `std::array`. The text can
   have a separator between bytes.
@@ -37,7 +45,7 @@ component changes.
   X axis in portrait. The Touch Orientation section of the README gives touch settings that match
   the `idfxx_lcd_ili9341` orientation table.
 - `idfxx_wifi` `4.0.1`, `idfxx_net` `3.0.1`, `idfxx_netif` `2.2.0`, `idfxx_http_client` `3.0.1`,
-  `idfxx_http_server` `3.0.1`, `idfxx_https_server` `4.0.1`, `idfxx_crypto` `1.0.1` — the Wi-Fi
+  `idfxx_http_server` `3.1.0`, `idfxx_https_server` `4.0.1`, `idfxx_crypto` `1.0.1` — the Wi-Fi
   examples initialize NVS before `wifi::init()`. Without NVS, `wifi::init()` failed. The examples
   with listeners on the system event loop set `CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE` to 4096.
   Their listeners format log messages and overflowed the default stack. The `idfxx_wifi` docs say
