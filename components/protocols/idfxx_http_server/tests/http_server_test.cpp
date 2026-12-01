@@ -255,6 +255,24 @@ TEST_CASE("http server handles GET request", "[idfxx][http]") {
     TEST_ASSERT_EQUAL_STRING("Hello, World!", body.c_str());
 }
 
+TEST_CASE("request try_send_error sends a code without a default response and an empty message", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({.server_port = port, .ctrl_port = alloc_ctrl_port()});
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    auto r = srv->try_on_get("/conflict", [](request& req) -> result<void> { return req.try_send_error(409); });
+    TEST_ASSERT_TRUE(r.has_value());
+
+    auto url = "http://127.0.0.1:" + std::to_string(port) + "/conflict";
+    auto c = client::make({.url = url});
+    TEST_ASSERT_TRUE(c.has_value());
+    auto body = read_response_body(*c);
+
+    TEST_ASSERT_EQUAL(409, c->status_code());
+    TEST_ASSERT_EQUAL_STRING("", body.c_str());
+}
+
 TEST_CASE("http server handles POST with body", "[idfxx][http]") {
     ensure_event_loop();
     auto port = alloc_test_port();
