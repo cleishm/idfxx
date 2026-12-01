@@ -2,7 +2,7 @@
 // Copyright 2026 Chris Leishman
 
 #include <idfxx/error>
-#include <idfxx/http/detail/server_config.ipp>
+#include <idfxx/http/detail/server_config.hpp>
 #include <idfxx/http/ssl_server>
 
 #include <cassert>
@@ -30,22 +30,19 @@ result<ssl_server> ssl_server::make(config cfg) {
     httpd_ssl_config_t ssl_cfg = HTTPD_SSL_CONFIG_DEFAULT();
 #pragma GCC diagnostic pop
 
+    // The session callbacks are in the context before the server starts, so that the server task
+    // can call them from the first session
     auto ctx = std::make_unique<server_ctx>();
-    bool has_session_open = static_cast<bool>(cfg.on_session_open);
-    bool has_session_close = static_cast<bool>(cfg.on_session_close);
-    auto on_session_open = std::move(cfg.on_session_open);
-    auto on_session_close = std::move(cfg.on_session_close);
+    ctx->on_session_open = std::move(cfg.on_session_open);
+    ctx->on_session_close = std::move(cfg.on_session_close);
 
     if (cfg.handshake_timeout.has_value() && cfg.handshake_timeout->count() <= 0) {
         return error(idfxx::errc::invalid_arg);
     }
-    if (auto res = _populate_httpd_config(
-            ssl_cfg.httpd, cfg, ctx.get(), has_session_open, has_session_close
-        );
-        !res) {
+    if (auto res = _populate_httpd_config(ssl_cfg.httpd, cfg, ctx.get()); !res) {
         return error(res.error());
     }
-    if (has_session_open) {
+    if (ctx->on_session_open) {
         ssl_cfg.httpd.open_fn = _ssl_session_open_trampoline;
     }
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)
@@ -90,25 +87,16 @@ result<ssl_server> ssl_server::make(config cfg) {
         ESP_LOGD(TAG, "httpd_ssl_start failed: %s", esp_err_to_name(err));
         return http_server_error(err);
     }
+    if (auto res = _capture_server_task(handle, *ctx); !res) {
+        _stop_server(handle, httpd_ssl_stop);
+        return error(res.error());
+    }
 
-    return ssl_server{
-        handle, std::move(ctx), std::move(on_session_open), std::move(on_session_close)
-    };
+    return ssl_server{handle, std::move(ctx)};
 }
 
-ssl_server::ssl_server(
-    httpd_handle_t handle,
-    std::unique_ptr<server_ctx> ctx,
-    std::move_only_function<result<void>(int) const> on_session_open,
-    std::move_only_function<void(int) const> on_session_close
-)
-    : server(
-          handle,
-          std::move(ctx),
-          std::move(on_session_open),
-          std::move(on_session_close),
-          httpd_ssl_stop
-      ) {}
+ssl_server::ssl_server(httpd_handle_t handle, std::unique_ptr<server_ctx> ctx)
+    : server(handle, std::move(ctx), httpd_ssl_stop) {}
 
 esp_err_t ssl_server::_ssl_session_open_trampoline(httpd_handle_t hd, int sockfd) {
     esp_err_t err = _session_open_trampoline(hd, sockfd);

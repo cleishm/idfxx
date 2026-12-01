@@ -162,7 +162,19 @@ public:
         std::optional<int> keep_alive_count = std::nullopt;
 
         // URI matching
-        /// Enable wildcard URI matching
+        /// @brief Enable wildcard URI matching.
+        ///
+        /// When enabled, a route can end with one of these:
+        /// - `*` matches any trailing characters. `/items/*` matches `/items/` and
+        ///   `/items/a/b`.
+        /// - `?` makes the character before it optional. `/items/?` matches `/items`
+        ///   and `/items/`.
+        /// - `?*` (or `*?`) combines both. `/items/?*` matches `/items`, `/items/` and
+        ///   `/items/a/b`.
+        ///
+        /// Routes match against request::path(), which does not include the query
+        /// string. request::wildcard() returns the part of the path that the `*`
+        /// matched. When disabled, `*` and `?` in a route are ordinary characters.
         bool wildcard_uri_match = false;
 
         // Session callbacks
@@ -235,6 +247,8 @@ public:
      * @param cfg Server configuration including TLS certificates.
      * @return The new HTTPS server, or an error.
      * @retval idfxx::errc::invalid_arg A configuration field holds an out-of-range value.
+     * @retval idfxx::errc::fail The server task cannot take a request, for example because its
+     *         control queue is full.
      */
     [[nodiscard]] static result<ssl_server> make(config cfg);
 
@@ -254,15 +268,22 @@ public:
     ssl_server(const ssl_server&) = delete;
     ssl_server& operator=(const ssl_server&) = delete;
 
-    /** @brief Move constructor. Transfers server ownership. */
-    ssl_server(ssl_server&&) noexcept = default;
+    /**
+     * @brief Move constructor. Transfers server ownership.
+     *
+     * The server keeps handling requests during the move.
+     *
+     * @param other The server to take ownership from.
+     */
+    ssl_server(ssl_server&& other) noexcept = default;
 
     /**
      * @brief Move assignment. Transfers server ownership.
      *
      * If this object holds a running server, that server is stopped first, exactly as by the
      * destructor. Running handlers and session callbacks are waited for. The program aborts if
-     * the server cannot be stopped.
+     * the server cannot be stopped. The server that other holds keeps handling requests during
+     * the move.
      *
      * @warning Must not be called on a server from within one of that server's own handlers or
      *   callbacks: the server cannot stop while that call is in progress, so it deadlocks.
@@ -274,12 +295,7 @@ public:
 
 private:
     /** @cond INTERNAL */
-    ssl_server(
-        httpd_handle_t handle,
-        std::unique_ptr<server_ctx> ctx,
-        std::move_only_function<result<void>(int) const> on_session_open,
-        std::move_only_function<void(int) const> on_session_close
-    );
+    ssl_server(httpd_handle_t handle, std::unique_ptr<server_ctx> ctx);
 
     static esp_err_t _ssl_session_open_trampoline(httpd_handle_t hd, int sockfd);
     /** @endcond */

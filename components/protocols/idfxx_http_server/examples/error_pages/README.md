@@ -13,7 +13,7 @@ with its own pages.
 - Registering custom error handlers with `on_error()` for `status_code::not_found` and
   `status_code::method_not_allowed`, which also cover errors that the server detects itself, such as
   an unknown URL or the wrong method
-- Matching `/items/*` with a wildcard route, and reading the item name from `uri()`
+- Matching `/items/*` with a wildcard route, and reading the item name with `wildcard()`
 - Sending the custom 404 page for an unknown item with `handle_error()`
 
 The example uses the exception-based API (`CONFIG_COMPILER_CXX_EXCEPTIONS=y` in

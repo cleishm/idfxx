@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Chris Leishman
 
+#include <idfxx/detail/function_ref.hpp>
 #include <idfxx/error>
-#include <idfxx/http/detail/server_config.ipp>
+#include <idfxx/http/detail/server_config.hpp>
 #include <idfxx/http/server>
 #include <idfxx/sched>
 
@@ -15,9 +16,14 @@
 #include <esp_http_server.h>
 #include <esp_idf_version.h>
 #include <esp_log.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
+#include <http_parser.h>
 #include <optional>
 #include <unistd.h>
 #include <utility>
+#include <vector>
 
 // Verify errc enum values match ESP-IDF constants
 static_assert(
@@ -87,8 +93,8 @@ const char* TAG = "idfxx::httpd";
 
 // Stopping fails only when the stop request cannot be delivered to the server task (e.g. while
 // lwIP is out of buffers). The server then keeps running, and the stop is safe to retry. The
-// server task may still call into the handler records and the server context, so teardown cannot
-// proceed until the stop succeeds.
+// server task may still use the server context, so teardown cannot proceed until the stop
+// succeeds.
 constexpr int stop_attempts = 10;
 constexpr std::chrono::milliseconds stop_retry_delay{50};
 
@@ -175,6 +181,24 @@ idfxx::http::status_code from_httpd_err_code(httpd_err_code_t code) {
     }
     // clang-format on
 }
+
+// The wildcard shape of a route template, or std::nullopt if the template does not end with a
+// wildcard or is too short for one. Follows httpd_uri_match_wildcard().
+std::optional<idfxx::http::detail::wildcard_shape> wildcard_shape_of(std::string_view tpl) {
+    if (!tpl.ends_with('*') && !tpl.ends_with("*?")) {
+        return std::nullopt;
+    }
+    // A '?' before or after the '*' makes the character before the "?*" or "*?" optional
+    bool optional_char = tpl.ends_with("?*") || tpl.ends_with('?');
+    size_t special = optional_char ? 3 : 1;
+    if (tpl.size() < special) {
+        return std::nullopt;
+    }
+    return idfxx::http::detail::wildcard_shape{
+        .prefix = tpl.size() - special,
+        .optional_char = optional_char,
+    };
+}
 } // namespace
 
 namespace idfxx::http {
@@ -224,6 +248,44 @@ std::unexpected<std::error_code> http_server_error(esp_err_t e) {
                                .value_or(idfxx::make_error_code(e)));
 }
 
+// Runs fn on the server task of the server at handle, and returns its result. Runs fn on the
+// calling task if that is server_task. Otherwise queues fn to the server task and waits until it
+// has run. Fails without running fn if the server task cannot take the request.
+static result<void> run_on_server_task(
+    httpd_handle_t handle,
+    TaskHandle_t server_task,
+    idfxx::detail::function_ref<result<void>()> fn
+) {
+    if (xTaskGetCurrentTaskHandle() == server_task) {
+        return fn();
+    }
+    // The request lives on this stack, so the wait below has no timeout
+    struct work_request {
+        idfxx::detail::function_ref<result<void>()> fn;
+        result<void> res;
+        SemaphoreHandle_t done;
+    };
+    StaticSemaphore_t done_buffer;
+    work_request req{.fn = fn, .res = {}, .done = xSemaphoreCreateBinaryStatic(&done_buffer)};
+    esp_err_t err = httpd_queue_work(
+        handle,
+        [](void* arg) {
+            auto* req = static_cast<work_request*>(arg);
+            req->res = req->fn();
+            xSemaphoreGive(req->done);
+        },
+        &req
+    );
+    if (err != ESP_OK) {
+        vSemaphoreDelete(req.done);
+        ESP_LOGD(TAG, "httpd_queue_work failed: %s", esp_err_to_name(err));
+        return http_server_error(err);
+    }
+    xSemaphoreTake(req.done, portMAX_DELAY);
+    vSemaphoreDelete(req.done);
+    return req.res;
+}
+
 const char* server::error_category::name() const noexcept {
     return "http::server::Error";
 }
@@ -257,9 +319,24 @@ std::string server::error_category::message(int ec) const {
 
 esp_err_t server::_uri_handler_trampoline(httpd_req_t* req) {
     auto* record = static_cast<handler_record*>(req->user_ctx);
+    // The call holds its own reference to the handler. A handler that unregisters its own route
+    // then stays alive until it returns.
+    auto handler = record->handler;
+    // Only the record of an unregistered WebSocket route has no handler. The sessions of the route
+    // still point to the record. Returning an error makes httpd close the session.
+    if (!handler) {
+        ESP_LOGD(
+            TAG,
+            "Frame for an unregistered WebSocket route; closing connection %d",
+            httpd_req_to_sockfd(req)
+        );
+        return ESP_FAIL;
+    }
     request r{req};
-    auto res =
-        idfxx::invoke_guarded(TAG, "Handler for", req->uri, [&] { return record->handler(r); });
+    r._wildcard_shape = record->wildcard;
+    // The handler can unregister its own route and so erase the record. The record is not used
+    // after this call.
+    auto res = idfxx::invoke_guarded(TAG, "Handler for", req->uri, [&] { return (*handler)(r); });
     if (!res) {
         auto msg = res.error().message();
         ESP_LOGD(TAG, "URI handler for %s returned error: %s", req->uri, msg.c_str());
@@ -287,9 +364,9 @@ esp_err_t server::_uri_handler_trampoline(httpd_req_t* req) {
 
 esp_err_t server::_session_open_trampoline(httpd_handle_t hd, int sockfd) {
     auto* ctx = static_cast<server_ctx*>(httpd_get_global_user_ctx(hd));
-    if (ctx && ctx->self && ctx->self->_on_session_open) {
+    if (ctx && ctx->on_session_open) {
         auto res = idfxx::invoke_guarded(TAG, "Session open handler", [&] {
-            return ctx->self->_on_session_open(sockfd);
+            return ctx->on_session_open(sockfd);
         });
         if (!res) {
             return ESP_FAIL;
@@ -300,12 +377,21 @@ esp_err_t server::_session_open_trampoline(httpd_handle_t hd, int sockfd) {
 
 void server::_session_close_trampoline(httpd_handle_t hd, int sockfd) {
     auto* ctx = static_cast<server_ctx*>(httpd_get_global_user_ctx(hd));
-    if (ctx && ctx->self && ctx->self->_on_session_close) {
+    if (ctx && ctx->on_session_close) {
         // An exception is logged and otherwise ignored
         (void)idfxx::invoke_guarded(TAG, "Session close handler", [&] {
-            ctx->self->_on_session_close(sockfd);
+            ctx->on_session_close(sockfd);
         });
     }
+#ifdef CONFIG_HTTPD_WS_SUPPORT
+    if (ctx) {
+        // Erases a retired record once the last session that may point to it has closed. A record
+        // retired without a list of sessions is kept until the server is destroyed.
+        ctx->retired_handlers.remove_if([&](handler_record& r) {
+            return std::erase(r.open_ws_fds, sockfd) > 0 && r.open_ws_fds.empty();
+        });
+    }
+#endif
     // A custom close_fn replaces the server's own close of the socket, so it must be closed here.
     ::close(sockfd);
 }
@@ -314,15 +400,9 @@ void server::_session_close_trampoline(httpd_handle_t hd, int sockfd) {
 // Server Lifecycle
 // =============================================================================
 
-result<httpd_handle_t> server::_start_server(
-    const config& cfg,
-    server_ctx* ctx,
-    bool has_session_open,
-    bool has_session_close
-) {
+result<httpd_handle_t> server::_start_server(const config& cfg, server_ctx* ctx) {
     httpd_config_t httpd_cfg = HTTPD_DEFAULT_CONFIG();
-    if (auto res = _populate_httpd_config(httpd_cfg, cfg, ctx, has_session_open, has_session_close);
-        !res) {
+    if (auto res = _populate_httpd_config(httpd_cfg, cfg, ctx); !res) {
         return error(res.error());
     }
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)
@@ -338,7 +418,19 @@ result<httpd_handle_t> server::_start_server(
         ESP_LOGD(TAG, "httpd_start failed: %s", esp_err_to_name(err));
         return http_server_error(err);
     }
+    if (auto res = _capture_server_task(handle, *ctx); !res) {
+        _stop_server(handle, httpd_stop);
+        return error(res.error());
+    }
     return handle;
+}
+
+result<void> server::_capture_server_task(httpd_handle_t handle, server_ctx& ctx) {
+    // The server task is not known yet, so the call always queues the work and waits for it
+    return run_on_server_task(handle, nullptr, [&]() -> result<void> {
+        ctx.server_task = xTaskGetCurrentTaskHandle();
+        return {};
+    });
 }
 
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)
@@ -361,50 +453,32 @@ result<void> server::_populate_bind_to_device(
 #endif
 
 result<server> server::make(config cfg) {
+    // The session callbacks are in the context before the server starts, so that the server task
+    // can call them from the first session
     auto ctx = std::make_unique<server_ctx>();
-    bool has_session_open = static_cast<bool>(cfg.on_session_open);
-    bool has_session_close = static_cast<bool>(cfg.on_session_close);
-    auto on_session_open = std::move(cfg.on_session_open);
-    auto on_session_close = std::move(cfg.on_session_close);
+    ctx->on_session_open = std::move(cfg.on_session_open);
+    ctx->on_session_close = std::move(cfg.on_session_close);
 
-    return _start_server(cfg, ctx.get(), has_session_open, has_session_close)
-        .transform([&](auto handle) {
-            return server{
-                handle,
-                std::move(ctx),
-                std::move(on_session_open),
-                std::move(on_session_close),
-                httpd_stop
-            };
-        });
+    return _start_server(cfg, ctx.get()).transform([&](auto handle) {
+        return server{handle, std::move(ctx), httpd_stop};
+    });
 }
 
-server::server(
-    httpd_handle_t handle,
-    std::unique_ptr<server_ctx> ctx,
-    std::move_only_function<result<void>(int) const> on_session_open,
-    std::move_only_function<void(int) const> on_session_close,
-    stop_fn_type stop_fn
-)
+server::server(httpd_handle_t handle, std::unique_ptr<server_ctx> ctx, stop_fn_type stop_fn)
     : _handle(handle)
     , _stop_fn(stop_fn)
-    , _ctx(std::move(ctx))
-    , _on_session_open(std::move(on_session_open))
-    , _on_session_close(std::move(on_session_close)) {
-    _ctx->self = this;
-}
+    , _ctx(std::move(ctx)) {}
 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
 server::server(config cfg)
     : _handle(nullptr)
     , _stop_fn(httpd_stop)
-    , _on_session_open(std::move(cfg.on_session_open))
-    , _on_session_close(std::move(cfg.on_session_close)) {
-    _ctx = std::make_unique<server_ctx>();
-    _ctx->self = this;
-    bool has_session_open = static_cast<bool>(_on_session_open);
-    bool has_session_close = static_cast<bool>(_on_session_close);
-    _handle = unwrap(_start_server(cfg, _ctx.get(), has_session_open, has_session_close));
+    , _ctx(std::make_unique<server_ctx>()) {
+    // The session callbacks are in the context before the server starts, so that the server task
+    // can call them from the first session
+    _ctx->on_session_open = std::move(cfg.on_session_open);
+    _ctx->on_session_close = std::move(cfg.on_session_close);
+    _handle = unwrap(_start_server(cfg, _ctx.get()));
 }
 #endif
 
@@ -412,32 +486,20 @@ server::~server() {
     _stop();
 }
 
+// The server task uses only the context, which does not move. As a result, a move does not change
+// anything that the server task reads.
 server::server(server&& other) noexcept
     : _handle(std::exchange(other._handle, nullptr))
     , _stop_fn(std::exchange(other._stop_fn, nullptr))
-    , _ctx(std::move(other._ctx))
-    , _handlers(std::move(other._handlers))
-    , _error_handlers(std::move(other._error_handlers))
-    , _on_session_open(std::move(other._on_session_open))
-    , _on_session_close(std::move(other._on_session_close)) {
-    if (_ctx) {
-        _ctx->self = this;
-    }
-}
+    , _ctx(std::move(other._ctx)) {}
 
 server& server::operator=(server&& other) noexcept {
     if (this != &other) {
+        // The server task of the replaced server uses its context until the server stops
         _stop();
         _handle = std::exchange(other._handle, nullptr);
         _stop_fn = std::exchange(other._stop_fn, nullptr);
         _ctx = std::move(other._ctx);
-        _handlers = std::move(other._handlers);
-        _error_handlers = std::move(other._error_handlers);
-        _on_session_open = std::move(other._on_session_open);
-        _on_session_close = std::move(other._on_session_close);
-        if (_ctx) {
-            _ctx->self = this;
-        }
     }
     return *this;
 }
@@ -446,10 +508,14 @@ void server::_stop() noexcept {
     if (_handle == nullptr) {
         return;
     }
+    _stop_server(_handle, _stop_fn);
+    _handle = nullptr;
+}
+
+void server::_stop_server(httpd_handle_t handle, stop_fn_type stop_fn) noexcept {
     for (int attempt = 1;; ++attempt) {
-        esp_err_t err = _stop_fn(_handle);
+        esp_err_t err = stop_fn(handle);
         if (err == ESP_OK) {
-            _handle = nullptr;
             return;
         }
         if (attempt == stop_attempts) {
@@ -476,7 +542,15 @@ void server::_stop() noexcept {
 // Handler Registration
 // =============================================================================
 
-result<void> server::_register_handler(handler_record& record) {
+result<void>
+server::_register_with_httpd(httpd_handle_t handle, server_ctx& ctx, handler_record& record) {
+    bool match_wildcard = ctx.wildcard_uri_match;
+#ifdef CONFIG_HTTPD_WS_SUPPORT
+    // A WebSocket frame has no path for a wildcard to match
+    match_wildcard = match_wildcard && !record.is_websocket;
+#endif
+    record.wildcard = match_wildcard ? wildcard_shape_of(record.uri) : std::nullopt;
+
     httpd_uri_t uri_def{};
     uri_def.uri = record.uri.c_str();
     uri_def.method = static_cast<httpd_method_t>(record.httpd_method);
@@ -490,7 +564,7 @@ result<void> server::_register_handler(handler_record& record) {
     }
 #endif
 
-    esp_err_t err = httpd_register_uri_handler(_handle, &uri_def);
+    esp_err_t err = httpd_register_uri_handler(handle, &uri_def);
     if (err != ESP_OK) {
         ESP_LOGD(
             TAG,
@@ -508,20 +582,30 @@ result<void> server::_try_register(unsigned httpd_method, std::string uri, handl
         return error(idfxx::errc::invalid_state);
     }
 
-    auto& record = _handlers.emplace_back(
+    return _add_handler(
         handler_record{
             .uri = std::move(uri),
             .httpd_method = httpd_method,
-            .handler = std::move(handler),
+            .handler = std::make_shared<handler_type>(std::move(handler)),
         }
     );
+}
 
-    auto res = _register_handler(record);
-    if (!res) {
-        _handlers.pop_back();
-        return res;
-    }
-    return {};
+result<void> server::_add_handler(handler_record record) {
+    // Only the server task changes the handler records and httpd's handler table, because it reads
+    // them while it handles requests. The work uses the handle and the context, and not this
+    // object.
+    auto handle = _handle;
+    auto& ctx = *_ctx;
+    return run_on_server_task(handle, ctx.server_task, [&]() -> result<void> {
+        auto& added = ctx.handlers.emplace_back(std::move(record));
+        auto res = _register_with_httpd(handle, ctx, added);
+        if (!res) {
+            ctx.handlers.pop_back();
+            return res;
+        }
+        return {};
+    });
 }
 
 result<void> server::try_on(enum method m, std::string uri, handler_type handler) {
@@ -539,17 +623,69 @@ result<void> server::try_unregister_handler(enum method m, std::string_view uri)
 
     std::string uri_str{uri};
     auto hm = to_httpd_method(m);
-    esp_err_t err = httpd_unregister_uri_handler(_handle, uri_str.c_str(), hm);
-    if (err != ESP_OK) {
-        ESP_LOGD(TAG, "httpd_unregister_uri_handler failed: %s", esp_err_to_name(err));
-        return http_server_error(err);
+    // Only the server task changes the handler records and httpd's handler table, because it reads
+    // them while it handles requests. The work uses the handle and the context, and not this
+    // object.
+    auto handle = _handle;
+    auto& ctx = *_ctx;
+    auto unregister = [&]() -> result<void> {
+        esp_err_t err = httpd_unregister_uri_handler(handle, uri_str.c_str(), hm);
+        if (err != ESP_OK) {
+            ESP_LOGD(TAG, "httpd_unregister_uri_handler failed: %s", esp_err_to_name(err));
+            return http_server_error(err);
+        }
+
+        auto it = std::ranges::find_if(ctx.handlers, [&](const handler_record& r) {
+            return r.uri == uri_str && r.httpd_method == hm;
+        });
+        if (it == ctx.handlers.end()) {
+            return {};
+        }
+#ifdef CONFIG_HTTPD_WS_SUPPORT
+        if (it->is_websocket && _retire_ws_handler(handle, ctx, it)) {
+            return {};
+        }
+#endif
+        ctx.handlers.erase(it);
+        return {};
+    };
+    return run_on_server_task(handle, ctx.server_task, unregister);
+}
+
+#ifdef CONFIG_HTTPD_WS_SUPPORT
+bool server::_retire_ws_handler(
+    httpd_handle_t handle,
+    server_ctx& ctx,
+    std::list<handler_record>::iterator it
+) {
+    // Each WebSocket session of the route holds a pointer to the record. httpd does not tell which
+    // route a session belongs to, so every open WebSocket session of the server is listed. The
+    // list must have room for max_open_sockets sessions, and httpd keeps max_open_sockets below
+    // CONFIG_LWIP_MAX_SOCKETS.
+    std::vector<int> fds(CONFIG_LWIP_MAX_SOCKETS);
+    size_t count = fds.size();
+    if (httpd_get_client_list(handle, &count, fds.data()) == ESP_OK) {
+        fds.resize(count);
+        std::erase_if(fds, [&](int fd) {
+            return httpd_ws_get_fd_info(handle, fd) != HTTPD_WS_CLIENT_WEBSOCKET;
+        });
+        if (fds.empty()) {
+            return false;
+        }
+    } else {
+        // Without a list of sessions, the record is kept until the server is destroyed
+        ESP_LOGD(TAG, "httpd_get_client_list failed; keeping the handler record");
+        fds.clear();
     }
 
-    _handlers.remove_if([&](const handler_record& r) {
-        return r.uri == uri && r.httpd_method == hm;
-    });
-    return {};
+    // Unless the handler is running and unregisters its own route, releasing the record's
+    // reference destroys the handler and its captured state
+    it->handler.reset();
+    it->open_ws_fds = std::move(fds);
+    ctx.retired_handlers.splice(ctx.retired_handlers.end(), ctx.handlers, it);
+    return true;
 }
+#endif
 
 // =============================================================================
 // Error Handlers
@@ -563,28 +699,36 @@ result<void> server::try_on_error(error_status status, error_handler_type handle
         return error(idfxx::errc::invalid_arg);
     }
     auto idf_code = to_httpd_err_code(status);
-    auto& slot = _error_handlers[idf_code];
-    if (slot) {
-        return http_server_error(ESP_ERR_HTTPD_HANDLER_EXISTS);
-    }
+    auto shared = std::make_shared<error_handler_type>(std::move(handler));
+    // Only the server task changes the error handlers and httpd's error handler table, because it
+    // reads them while it handles requests. The work uses the handle and the context, and not this
+    // object.
+    auto handle = _handle;
+    auto& ctx = *_ctx;
+    return run_on_server_task(handle, ctx.server_task, [&]() -> result<void> {
+        auto& slot = ctx.error_handlers[idf_code];
+        if (slot) {
+            return http_server_error(ESP_ERR_HTTPD_HANDLER_EXISTS);
+        }
 
-    // Stored first, so the handler is in place before httpd can call the trampoline
-    slot = std::move(handler);
-    auto trampoline = [](httpd_req_t* req, httpd_err_code_t code) -> esp_err_t {
-        request r{req};
-        // Only codes that map from httpd_err_code_t are produced, so this always holds a value
-        auto status = error_status::from(from_httpd_err_code(code));
-        // On failure the request is marked to close the connection
-        (void)_handle_error(r, *status);
-        return r._close_connection ? ESP_FAIL : ESP_OK;
-    };
-    esp_err_t err = httpd_register_err_handler(_handle, idf_code, trampoline);
-    if (err != ESP_OK) {
-        ESP_LOGD(TAG, "httpd_register_err_handler failed: %s", esp_err_to_name(err));
-        slot = nullptr;
-        return http_server_error(err);
-    }
-    return {};
+        // Stored first, so the handler is in place before httpd can call the trampoline
+        slot = std::move(shared);
+        auto trampoline = [](httpd_req_t* req, httpd_err_code_t code) -> esp_err_t {
+            request r{req};
+            // Only codes that map from httpd_err_code_t are produced, so this always holds a value
+            auto status = error_status::from(from_httpd_err_code(code));
+            // On failure the request is marked to close the connection
+            (void)_handle_error(r, *status);
+            return r._close_connection ? ESP_FAIL : ESP_OK;
+        };
+        esp_err_t err = httpd_register_err_handler(handle, idf_code, trampoline);
+        if (err != ESP_OK) {
+            ESP_LOGD(TAG, "httpd_register_err_handler failed: %s", esp_err_to_name(err));
+            slot = nullptr;
+            return http_server_error(err);
+        }
+        return {};
+    });
 }
 
 result<void> server::try_unregister_error_handler(error_status status) {
@@ -592,19 +736,26 @@ result<void> server::try_unregister_error_handler(error_status status) {
         return error(idfxx::errc::invalid_state);
     }
     auto idf_code = to_httpd_err_code(status);
-    auto& slot = _error_handlers[idf_code];
-    if (!slot) {
-        return http_server_error(ESP_ERR_NOT_FOUND);
-    }
+    // Only the server task changes the error handlers and httpd's error handler table, because it
+    // reads them while it handles requests. The work uses the handle and the context, and not this
+    // object.
+    auto handle = _handle;
+    auto& ctx = *_ctx;
+    return run_on_server_task(handle, ctx.server_task, [&]() -> result<void> {
+        auto& slot = ctx.error_handlers[idf_code];
+        if (!slot) {
+            return http_server_error(ESP_ERR_NOT_FOUND);
+        }
 
-    // Unset first, so httpd no longer calls the trampoline once the handler is cleared
-    esp_err_t err = httpd_register_err_handler(_handle, idf_code, nullptr);
-    if (err != ESP_OK) {
-        ESP_LOGD(TAG, "httpd_register_err_handler (unset) failed: %s", esp_err_to_name(err));
-        return http_server_error(err);
-    }
-    slot = nullptr;
-    return {};
+        // Unset first, so httpd no longer calls the trampoline once the handler is cleared
+        esp_err_t err = httpd_register_err_handler(handle, idf_code, nullptr);
+        if (err != ESP_OK) {
+            ESP_LOGD(TAG, "httpd_register_err_handler (unset) failed: %s", esp_err_to_name(err));
+            return http_server_error(err);
+        }
+        slot = nullptr;
+        return {};
+    });
 }
 
 result<void> server::_handle_error(request& req, error_status status) {
@@ -612,10 +763,12 @@ result<void> server::_handle_error(request& req, error_status status) {
 
     auto idf_code = to_httpd_err_code(status);
     auto* ctx = static_cast<server_ctx*>(httpd_get_global_user_ctx(req._req->handle));
-    if (ctx && ctx->self) {
-        if (auto& handler = ctx->self->_error_handlers[idf_code]) {
+    if (ctx) {
+        // The call holds its own reference to the handler. A handler that unregisters or replaces
+        // the handler for its own status then stays alive until it returns.
+        if (auto handler = ctx->error_handlers[idf_code]) {
             auto res = idfxx::invoke_guarded(TAG, "Error handler for", req._req->uri, [&] {
-                return handler(req, status.code());
+                return (*handler)(req, status.code());
             });
             if (!res) {
                 auto msg = res.error().message();
@@ -650,23 +803,16 @@ result<void> server::try_on_ws(std::string uri, handler_type handler, ws_config 
         return error(idfxx::errc::invalid_state);
     }
 
-    auto& record = _handlers.emplace_back(
+    return _add_handler(
         handler_record{
             .uri = std::move(uri),
             .httpd_method = to_httpd_method(method::get),
-            .handler = std::move(handler),
+            .handler = std::make_shared<handler_type>(std::move(handler)),
             .is_websocket = true,
             .handle_ws_control_frames = ws_cfg.handle_control_frames,
             .supported_subprotocol = std::move(ws_cfg.supported_subprotocol),
         }
     );
-
-    auto res = _register_handler(record);
-    if (!res) {
-        _handlers.pop_back();
-        return res;
-    }
-    return {};
 }
 #endif
 
@@ -696,6 +842,35 @@ enum method request::method() const {
 
 std::string_view request::uri() const {
     return _req->uri;
+}
+
+std::string_view request::path() const {
+    // Parsed as httpd parses it, so the path is the part that httpd matched against the routes
+    std::string_view uri = _req->uri;
+    http_parser_url url;
+    http_parser_url_init(&url);
+    if (http_parser_parse_url(uri.data(), uri.size(), _req->method == HTTP_CONNECT, &url) != 0 ||
+        !(url.field_set & (1 << UF_PATH))) {
+        return {};
+    }
+    return uri.substr(url.field_data[UF_PATH].off, url.field_data[UF_PATH].len);
+}
+
+std::optional<std::string_view> request::wildcard() const {
+    if (!_wildcard_shape) {
+        return std::nullopt;
+    }
+    // httpd has matched the path against the route, so only the wildcard's start is found here.
+    // A path shorter than the exact part does not match.
+    auto p = path();
+    if (p.size() < _wildcard_shape->prefix) {
+        return std::nullopt;
+    }
+    size_t start = _wildcard_shape->prefix;
+    if (_wildcard_shape->optional_char && p.size() > start) {
+        ++start;
+    }
+    return p.substr(start);
 }
 
 size_t request::content_length() const {
@@ -844,61 +1019,19 @@ result<void> request::try_set_status(std::string_view status) {
     return {};
 }
 
-void request::set_status(int code) {
-    // Map common status codes to reason phrases
-    const char* phrase;
-    switch (code) {
-    case 200:
-        phrase = "200 OK";
-        break;
-    case 201:
-        phrase = "201 Created";
-        break;
-    case 204:
-        phrase = "204 No Content";
-        break;
-    case 301:
-        phrase = "301 Moved Permanently";
-        break;
-    case 302:
-        phrase = "302 Found";
-        break;
-    case 304:
-        phrase = "304 Not Modified";
-        break;
-    case 400:
-        phrase = "400 Bad Request";
-        break;
-    case 401:
-        phrase = "401 Unauthorized";
-        break;
-    case 403:
-        phrase = "403 Forbidden";
-        break;
-    case 404:
-        phrase = "404 Not Found";
-        break;
-    case 405:
-        phrase = "405 Method Not Allowed";
-        break;
-    case 408:
-        phrase = "408 Request Timeout";
-        break;
-    case 500:
-        phrase = "500 Internal Server Error";
-        break;
-    case 501:
-        phrase = "501 Not Implemented";
-        break;
-    case 503:
-        phrase = "503 Service Unavailable";
-        break;
-    default:
-        _status_str = std::to_string(code);
-        httpd_resp_set_status(_req, _status_str.c_str());
-        return;
+const char* request::_status_line(status_code code) {
+    if (const char* line = detail::status_line(code)) {
+        return line;
     }
-    httpd_resp_set_status(_req, phrase);
+    // The status line needs the space after the code even without a reason phrase (RFC 9112)
+    _status_str = std::to_string(std::to_underlying(code));
+    _status_str.push_back(' ');
+    return _status_str.c_str();
+}
+
+void request::set_status(status_code code) {
+    assert(std::to_underlying(code) >= 100 && std::to_underlying(code) <= 999);
+    httpd_resp_set_status(_req, _status_line(code));
 }
 
 result<void> request::try_set_content_type(std::string_view content_type) {
@@ -970,69 +1103,27 @@ result<void> request::try_end_chunked() {
     return {};
 }
 
-result<void> request::try_send_error(int code, std::string_view message) {
-    httpd_err_code_t err_code;
-    switch (code) {
-    case 400:
-        err_code = HTTPD_400_BAD_REQUEST;
-        break;
-    case 401:
-        err_code = HTTPD_401_UNAUTHORIZED;
-        break;
-    case 403:
-        err_code = HTTPD_403_FORBIDDEN;
-        break;
-    case 404:
-        err_code = HTTPD_404_NOT_FOUND;
-        break;
-    case 405:
-        err_code = HTTPD_405_METHOD_NOT_ALLOWED;
-        break;
-    case 408:
-        err_code = HTTPD_408_REQ_TIMEOUT;
-        break;
-    case 411:
-        err_code = HTTPD_411_LENGTH_REQUIRED;
-        break;
-    case 413:
-        err_code = HTTPD_413_CONTENT_TOO_LARGE;
-        break;
-    case 414:
-        err_code = HTTPD_414_URI_TOO_LONG;
-        break;
-    case 431:
-        err_code = HTTPD_431_REQ_HDR_FIELDS_TOO_LARGE;
-        break;
-    case 500:
-        err_code = HTTPD_500_INTERNAL_SERVER_ERROR;
-        break;
-    case 501:
-        err_code = HTTPD_501_METHOD_NOT_IMPLEMENTED;
-        break;
-    case 505:
-        err_code = HTTPD_505_VERSION_NOT_SUPPORTED;
-        break;
-    default:
-        // For unmapped codes, use custom error response. httpd reads the message as a C string, so
-        // an empty message is passed as "" and never as a null pointer.
-        _status_str = std::to_string(code);
-        std::string msg_str{message};
-        esp_err_t err = httpd_resp_send_custom_err(_req, _status_str.c_str(), msg_str.c_str());
-        if (err != ESP_OK) {
-            return http_server_error(err);
-        }
-        return {};
+result<void> request::try_send_error(status_code code, std::string_view message) {
+    // A status code has three digits. A response with a 1xx, 204 or 304 code must not have a body
+    // (RFC 9110, section 6.4.1), so the codes below 200 are rejected too.
+    auto value = std::to_underlying(code);
+    if (value < 200 || value > 999 || value == 204 || value == 304) {
+        return error(idfxx::errc::invalid_arg);
     }
-
-    std::string msg_str;
-    const char* msg_ptr = nullptr;
-    if (!message.empty()) {
-        msg_str = std::string(message);
-        msg_ptr = msg_str.c_str();
+    // httpd reads the message as a C string
+    std::string msg_str{message};
+    esp_err_t err;
+    if (auto status = error_status::from(code)) {
+        // Without a message, httpd sends its default text for the code
+        err = httpd_resp_send_err(
+            _req, to_httpd_err_code(*status), message.empty() ? nullptr : msg_str.c_str()
+        );
+    } else {
+        // httpd takes the length of the message with strlen(), so it must not be null
+        err = httpd_resp_send_custom_err(_req, _status_line(code), msg_str.c_str());
     }
-    esp_err_t err = httpd_resp_send_err(_req, err_code, msg_ptr);
     if (err != ESP_OK) {
-        ESP_LOGD(TAG, "httpd_resp_send_err failed: %s", esp_err_to_name(err));
+        ESP_LOGD(TAG, "Sending error response failed: %s", esp_err_to_name(err));
         return http_server_error(err);
     }
     return {};

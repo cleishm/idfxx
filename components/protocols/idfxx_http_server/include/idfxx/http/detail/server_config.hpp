@@ -6,24 +6,24 @@
 
 #pragma once
 
+/// @cond INTERNAL
+
 #include <idfxx/http/server>
 
 #include <esp_http_server.h>
 #include <utility>
 
-namespace {
+namespace idfxx::http::detail {
 
-void _noop_free(void*) {}
+inline void noop_free(void*) {}
 
-} // namespace
+} // namespace idfxx::http::detail
 
 template<typename Config>
 idfxx::result<void> idfxx::http::server::_populate_httpd_config(
     struct httpd_config& httpd_cfg,
     const Config& cfg,
-    server_ctx* ctx,
-    bool has_session_open,
-    bool has_session_close
+    server_ctx* ctx
 ) {
     if (cfg.max_req_hdr_len == 0 || cfg.max_uri_len == 0) {
         return idfxx::error(idfxx::errc::invalid_arg);
@@ -36,8 +36,9 @@ idfxx::result<void> idfxx::http::server::_populate_httpd_config(
 
     httpd_cfg.task_priority = cfg.priority.value();
     httpd_cfg.stack_size = cfg.stack_size;
-    httpd_cfg.core_id =
-        cfg.core_affinity ? static_cast<BaseType_t>(std::to_underlying(*cfg.core_affinity)) : tskNO_AFFINITY;
+    httpd_cfg.core_id = cfg.core_affinity
+        ? static_cast<BaseType_t>(std::to_underlying(*cfg.core_affinity))
+        : tskNO_AFFINITY;
     httpd_cfg.server_port = cfg.server_port;
     httpd_cfg.ctrl_port = cfg.ctrl_port;
     httpd_cfg.backlog_conn = cfg.backlog_conn;
@@ -53,24 +54,36 @@ idfxx::result<void> idfxx::http::server::_populate_httpd_config(
     httpd_cfg.linger_timeout = static_cast<int>(cfg.linger_timeout.count());
     httpd_cfg.keep_alive_enable = cfg.keep_alive_enable;
     // For a value of zero, httpd uses its own keep-alive defaults.
-    httpd_cfg.keep_alive_idle = cfg.keep_alive_idle ? static_cast<int>(cfg.keep_alive_idle->count()) : 0;
-    httpd_cfg.keep_alive_interval = cfg.keep_alive_interval ? static_cast<int>(cfg.keep_alive_interval->count()) : 0;
+    httpd_cfg.keep_alive_idle =
+        cfg.keep_alive_idle ? static_cast<int>(cfg.keep_alive_idle->count()) : 0;
+    httpd_cfg.keep_alive_interval =
+        cfg.keep_alive_interval ? static_cast<int>(cfg.keep_alive_interval->count()) : 0;
     httpd_cfg.keep_alive_count = cfg.keep_alive_count.value_or(0);
 
     if (cfg.wildcard_uri_match) {
         httpd_cfg.uri_match_fn = httpd_uri_match_wildcard;
     }
+    // Handler registration reads this to decide which routes have a wildcard
+    ctx->wildcard_uri_match = cfg.wildcard_uri_match;
 
     // ESP-IDF calls free() on global_user_ctx if no free function is set.
     // Provide a no-op since the server destructor manages this via unique_ptr.
     httpd_cfg.global_user_ctx = ctx;
-    httpd_cfg.global_user_ctx_free_fn = _noop_free;
+    httpd_cfg.global_user_ctx_free_fn = detail::noop_free;
 
-    if (has_session_open) {
+    if (ctx->on_session_open) {
         httpd_cfg.open_fn = server::_session_open_trampoline;
     }
+    bool has_session_close = static_cast<bool>(ctx->on_session_close);
+#ifdef CONFIG_HTTPD_WS_SUPPORT
+    // The close trampoline also releases the records of unregistered WebSocket routes, so it is
+    // installed even without a session close handler
+    has_session_close = true;
+#endif
     if (has_session_close) {
         httpd_cfg.close_fn = server::_session_close_trampoline;
     }
     return {};
 }
+
+/// @endcond

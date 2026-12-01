@@ -35,7 +35,7 @@ static void register_error_handlers(idfxx::http::server& srv) {
     srv.on_error(
         idfxx::http::status_code::not_found,
         [](idfxx::http::request& req, idfxx::http::status_code) -> idfxx::result<void> {
-            req.set_status(404);
+            req.set_status(idfxx::http::status_code::not_found);
             req.set_content_type("text/html");
             req.send(
                 std::format("<h1>Not found</h1><p>Nothing lives at <code>{}</code>.</p>", req.uri())
@@ -49,7 +49,7 @@ static void register_error_handlers(idfxx::http::server& srv) {
     srv.on_error(
         idfxx::http::status_code::method_not_allowed,
         [](idfxx::http::request& req, idfxx::http::status_code) -> idfxx::result<void> {
-            req.set_status(405);
+            req.set_status(idfxx::http::status_code::method_not_allowed);
             req.set_content_type("text/plain");
             req.send("That method is not allowed here.\n");
             return {};
@@ -73,8 +73,8 @@ static void register_routes(idfxx::http::server& srv) {
 
     // GET /items/<name> — looks up an item (needs wildcard_uri_match)
     srv.on_get("/items/*", [](idfxx::http::request& req) -> idfxx::result<void> {
-        auto path = req.uri().substr(0, req.uri().find('?'));
-        auto name = path.substr(std::string_view{"/items/"}.size());
+        // The part of the path that the route's "*" matched, without any query string
+        auto name = req.wildcard().value_or("");
         auto it = items.find(name);
         if (it == items.end()) {
             // Calls the on_error(not_found) handler, so an unknown item gets the same page as an
