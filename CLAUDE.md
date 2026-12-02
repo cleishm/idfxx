@@ -103,6 +103,20 @@ default event loop) rather than rely on an earlier test having done so.
 
 CI runs a matrix of builds: with-exceptions, no-exceptions, no-ipv6, and qemu-test configurations.
 
+### Dependency Floors
+
+Every idfxx dependency in a component manifest has a floor (`version: "^1.2.0"`) and an
+`override_path`. The builds above follow `override_path` to the in-tree dependency, so they never
+catch a floor that is too low for the APIs that a component uses.
+
+Instead, floors are set when a component's version is bumped. Every idfxx floor in its manifest
+and in its examples' manifests is set to the dependency's in-tree version. As a result, a floor is
+the version that the component was built and tested against for its release.
+`just update-floors [component...]` sets the floors. A component is bumped when its version
+differs from its version at the latest `v*` tag. The format-check CI job runs
+`scripts/check-floors.py` (`just check-floors`) and fails when a bumped component has a floor that
+differs from the in-tree version. Floors on components outside idfxx are not checked.
+
 ## Architecture
 
 ### Component Structure

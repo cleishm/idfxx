@@ -10,7 +10,7 @@ dependencies:
     public: true
     override_path: ../../core/idfxx_core
   cleishm/idfxx_image:
-    version: "^1.0.0"
+    version: "^1.0.1"
     public: true
     override_path: ../../graphics/idfxx_image
   espressif/libjpeg-turbo:

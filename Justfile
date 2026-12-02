@@ -272,6 +272,14 @@ qemu-run dir timeout log="qemu_output.log":
     failures=$(echo "$summary" | awk '{print $3}')
     [ "$failures" -eq 0 ] && echo "All tests passed" || { echo "$failures test(s) failed"; exit 1; }
 
+# Check bumped components' idfxx floors against the in-tree versions (`just check-floors gpio`)
+check-floors *components:
+    {{env_setup}} python3 "{{justfile_directory()}}/scripts/check-floors.py" {{components}}
+
+# Set bumped components' idfxx floors to the in-tree versions (`just update-floors gpio`)
+update-floors *components:
+    {{env_setup}} python3 "{{justfile_directory()}}/scripts/check-floors.py" --fix {{components}}
+
 # Regenerate idfxx_font_inter's sources from its TTFs (needs freetype-py in $IDFXX_FONT_PYTHON)
 gen-font-inter:
     #!/usr/bin/env bash
