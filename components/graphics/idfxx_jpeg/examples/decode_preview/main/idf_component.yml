@@ -1,13 +1,13 @@
 dependencies:
   cleishm/idfxx_jpeg:
-    version: "^1.0.0"
+    version: "^1.0.2"
     override_path: ../../..
   cleishm/idfxx_image:
-    version: "^1.0.0"
+    version: "^1.0.1"
     override_path: ../../../../../graphics/idfxx_image
   cleishm/idfxx_core:
-    version: "^1.2.0"
+    version: "^1.4.0"
     override_path: ../../../../../core/idfxx_core
   cleishm/idfxx_log:
-    version: "^1.0.0"
+    version: "^1.1.0"
     override_path: ../../../../../core/idfxx_log

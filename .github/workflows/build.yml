@@ -105,6 +105,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
 
       - name: Install ESP-IDF tools
         run: |
@@ -118,6 +120,12 @@ jobs:
           clang-format --version
           idf.py reconfigure
           cmake --build build --target format-check
+
+      - name: Check dependency floors
+        run: |
+          . $IDF_PATH/export.sh
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          python3 scripts/check-floors.py
 
   build:
     needs: tested

@@ -10,6 +10,6 @@ dependencies:
     public: true
     override_path: ../../core/idfxx_core
   cleishm/idfxx_gpio:
-    version: "^1.0.0"
+    version: "^1.1.2"
     public: true
     override_path: ../../peripherals/idfxx_gpio

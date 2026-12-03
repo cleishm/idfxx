@@ -6,15 +6,15 @@ license: "Apache-2.0"
 dependencies:
   idf: ">=5.5"
   cleishm/idfxx_core:
-    version: "^1.2.0"
+    version: "^1.4.0"
     public: true
     override_path: ../../core/idfxx_core
   cleishm/idfxx_gpio:
-    version: "^1.0.0"
+    version: "^1.1.2"
     public: true
     override_path: ../../peripherals/idfxx_gpio
   cleishm/idfxx_hw_support:
-    version: "^1.0.0"
+    version: "^1.2.1"
     public: true
     override_path: ../../core/idfxx_hw_support
   cleishm/quanta:

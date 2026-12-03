@@ -6,11 +6,11 @@ license: "Apache-2.0"
 dependencies:
   idf: ">=5.5"
   cleishm/idfxx_core:
-    version: "^1.0.0"
+    version: "^1.4.0"
     public: true
     override_path: ../../core/idfxx_core
   cleishm/idfxx_http:
-    version: "^1.0.0"
+    version: "^1.0.3"
     public: true
     override_path: ../../protocols/idfxx_http
   cleishm/idfxx_http_server:
