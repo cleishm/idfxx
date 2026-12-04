@@ -401,6 +401,25 @@ TEST_CASE("log all-lines sink is given a line joined from several calls", "[idfx
     TEST_ASSERT_EQUAL(5, s_all.size());
 }
 
+TEST_CASE("log all-lines sink is not given a newline that follows an ended line", "[idfxx][log]") {
+    add_all_lines(s_all);
+    // A Wi-Fi library's line whose message ends in a newline, then the library's own newline.
+    esp_log_write(ESP_LOG_WARN, "sk_nl", "%c (%d) %s:", 'W', 1, "sk_nl");
+    esp_log_write(ESP_LOG_WARN, "sk_nl", "sk pm start, type: %d\n", 1);
+    esp_log_write(ESP_LOG_WARN, "sk_nl", "%s", "\n");
+    // The same with a color reset before each newline.
+    esp_log_write(ESP_LOG_WARN, "sk_nl", "\x1b[0;33mW (%lu) %s: ", 2ul, "sk_nl");
+    esp_log_write(ESP_LOG_WARN, "sk_nl", "sk pm stop\x1b[0m\n");
+    esp_log_write(ESP_LOG_WARN, "sk_nl", "\x1b[0m\n");
+    // A complete line with a prefix and an empty message is still a line.
+    esp_log_write(ESP_LOG_WARN, "sk_nl", "W (%d) %s: \n", 3, "sk_nl");
+
+    TEST_ASSERT_TRUE(s_all.has(level::warn, "sk_nl", "sk pm start, type: 1"));
+    TEST_ASSERT_TRUE(s_all.has(level::warn, "sk_nl", "sk pm stop"));
+    TEST_ASSERT_TRUE(s_all.has(level::warn, "sk_nl", ""));
+    TEST_ASSERT_EQUAL(3, s_all.size());
+}
+
 TEST_CASE("log all-lines sink is given a joined line at its first call's level", "[idfxx][log]") {
     add_all_lines(s_all);
     // The line starts at warning level. Its later calls, with the same tag, are at error level.

@@ -384,7 +384,13 @@ void deliver_joined(const line_header& head, const char* line, size_t n) noexcep
     const appended a = append_call(line, 0, fmt, args, format_ends);
     const size_t from = message_start({line, a.size}, printed_tag(tag));
     if (a.ends) {
-        deliver_line(lvl, tag_text, without_line_end({line + from, a.size - from}));
+        // A call that is only a line end, with no prefix and no text, starts no line. It follows a
+        // line that already ended, for example a Wi-Fi line whose message ends in a newline. The
+        // console shows it as an empty line. The sinks don't receive it.
+        const std::string_view message = without_line_end({line + from, a.size - from});
+        if (from != 0 || !message.empty()) {
+            deliver_line(lvl, tag_text, message);
+        }
         return;
     }
     // The line continues in later calls, whose tag pointers may differ from this one. A copy of the

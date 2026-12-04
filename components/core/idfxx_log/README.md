@@ -262,7 +262,10 @@ The logging functions do not report errors.
     `ESP_LOG_BUFFER_*`, they are logged through ESP-IDF's log, so they are handled, and shortened,
     like any other ESP-IDF log line.
   - Each `esp_log` call (as made by `ESP_LOGx`) is one line. A line logged in several
-    `esp_log_write` calls is passed with the level and tag of its first call.
+    `esp_log_write` calls is passed with the level and tag of its first call. A call to
+    `esp_log_write` that holds only a line end (a newline, or a color reset and a newline), with
+    no prefix, does not start a line, and the sink does not receive it. Some libraries make this
+    call after a message that already ends in a newline.
   - An ESP-IDF log line longer than `CONFIG_IDFXX_LOG_SINK_MAX_LINE` bytes is shortened to that
     limit. The limit includes the prefix that the line's caller formatted before the message and,
     for a line logged in several calls, the line's tag.
