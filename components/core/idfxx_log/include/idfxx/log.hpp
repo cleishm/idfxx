@@ -801,7 +801,9 @@ void add_sink(sink& s);
  * to `esp_log_write`: a prefix, then the message, then a newline. Such a line is passed to the
  * sink once, complete, when its newline arrives. It has the level and tag of its first call. A
  * line logged through idfxx::log before the newline arrives does not end or extend the unfinished
- * line.
+ * line. A call to `esp_log_write` that holds only a line end (a newline, or a color reset and a
+ * newline), with no prefix, does not start a line, and the sink does not receive it. Some libraries
+ * make this call after a message that already ends in a newline.
  *
  * A line longer than `CONFIG_IDFXX_LOG_SINK_MAX_LINE` bytes is shortened to that limit, at a UTF-8
  * character boundary. The limit includes the prefix that the line's caller formatted before the
@@ -853,7 +855,9 @@ void add_sink(all_lines_t, sink& s);
  * to `esp_log_write`: a prefix, then the message, then a newline. Such a line is passed to the
  * sink once, complete, when its newline arrives. It has the level and tag of its first call. A
  * line logged through idfxx::log before the newline arrives does not end or extend the unfinished
- * line.
+ * line. A call to `esp_log_write` that holds only a line end (a newline, or a color reset and a
+ * newline), with no prefix, does not start a line, and the sink does not receive it. Some libraries
+ * make this call after a message that already ends in a newline.
  *
  * A line longer than `CONFIG_IDFXX_LOG_SINK_MAX_LINE` bytes is shortened to that limit, at a UTF-8
  * character boundary. The limit includes the prefix that the line's caller formatted before the
