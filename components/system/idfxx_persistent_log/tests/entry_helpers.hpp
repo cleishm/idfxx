@@ -5,16 +5,52 @@
 
 #pragma once
 
+#include "sdkconfig.h"
+
 #include "idfxx/persistent_log"
 #include "unity.h"
 
+#include <idfxx/app>
+
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#ifdef CONFIG_IDFXX_STD_FORMAT
+#include <format>
+#endif
+
 namespace idfxx::persistent_log::testing {
+
+// Returns a fault's line as std::format writes it. Without std::format, it calls the code that
+// writes the line for std::format.
+inline std::string header_line(const fault& e) {
+#ifdef CONFIG_IDFXX_STD_FORMAT
+    std::string line = std::format("{}", e);
+#else
+    std::string line;
+    detail::format_fault(e, [&line](std::string_view piece) { line.append(piece); });
+#endif
+    TEST_ASSERT_LESS_OR_EQUAL_size_t(max_fault_line_size, line.size());
+    return line;
+}
+
+// The version and the ELF SHA-256 prefix that a fault of this build has.
+struct build_identity {
+    std::string_view version;
+    std::array<std::byte, detail::fault_elf_sha256_size> elf_sha256;
+};
+
+// Returns this build's version and the first bytes of its ELF SHA-256.
+inline build_identity this_build() {
+    build_identity b{idfxx::app::version(), {}};
+    const auto sha = idfxx::app::elf_sha256();
+    std::copy_n(sha.begin(), b.elf_sha256.size(), b.elf_sha256.begin());
+    return b;
+}
 
 // The stored text of each entry that `r` returns.
 inline std::vector<std::string> stored_entries(entry_reader& r) {

@@ -19,6 +19,8 @@
 #include "service.hpp"
 #include "store_range.hpp"
 
+#include <idfxx/app>
+#include <idfxx/hex>
 #include <idfxx/partition>
 #include <idfxx/task>
 
@@ -101,10 +103,11 @@ RTC_NOINIT_ATTR ring_type s_ring;
 RTC_NOINIT_ATTR internal::rtc_state s_rtc;
 
 // The identity record and the time record of the previous boot or wake, which begin_boot() moves
-// out of RTC memory. Each is zeroes when its record wasn't valid. They are zeroed before any
-// dynamic initializer runs, so the static initializer that runs begin_boot() can fill them.
-internal::identity_record s_prev_identity;
-internal::time_record s_prev_time;
+// out of RTC memory. Each is empty when its record wasn't valid. They are constant-initialized,
+// before any dynamic initializer runs, so the static initializer that runs begin_boot() can fill
+// them.
+std::optional<internal::identity_record> s_prev_identity;
+std::optional<internal::time_record> s_prev_time;
 
 // Guards the ring against concurrent access from any task. It is held only to copy bytes into or
 // out of the ring.
@@ -753,17 +756,33 @@ open_faults(size_t slot_size, size_t log_sectors, size_t fault_sectors) {
     }
 }
 
+// A firmware build, as a fault stores it: its version and the leading bytes of the SHA-256 of its
+// ELF file. A build that is not known has an empty version and zero bytes.
+struct build_id {
+    std::string_view version;
+    std::array<std::byte, fault_elf_sha256_size> elf{};
+};
+
+// This firmware build.
+build_id this_build() noexcept {
+    static_assert(sizeof(esp_app_desc_t::version) == fault_version_size);
+    build_id b{.version = idfxx::app::version()};
+    const auto sha = idfxx::app::elf_sha256();
+    std::copy_n(sha.begin(), b.elf.size(), b.elf.begin());
+    return b;
+}
+
 // Writes the identity record in RTC memory: the boot count and the wake count of this start, and
 // this firmware's version and leading ELF SHA-256 bytes, as a fault stores them. Call it with
 // s_flash held, once s_boot and s_wake are set.
 void write_identity() noexcept {
     auto& id = s_rtc.identity;
-    const esp_app_desc_t* app = esp_app_get_description();
-    static_assert(sizeof app->version == sizeof id.version);
+    const build_id b = this_build();
     id.boot = s_boot;
     id.wake = s_wake;
-    std::memcpy(id.version.data(), app->version, sizeof id.version);
-    std::memcpy(id.elf_sha256.data(), app->app_elf_sha256, sizeof id.elf_sha256);
+    id.version = {};
+    std::memcpy(id.version.data(), b.version.data(), b.version.size());
+    std::memcpy(id.elf_sha256.data(), b.elf.data(), b.elf.size());
     internal::seal(id);
 }
 
@@ -1089,9 +1108,7 @@ struct fault_stamp {
     std::optional<uint32_t> wake;
     std::optional<milliseconds> uptime;
     std::optional<system_clock::time_point> wall;
-    // NUL-padded. It is NUL-terminated only when it is shorter than the array.
-    std::array<char, fault_version_size> version{};
-    std::array<std::byte, fault_elf_sha256_size> elf{};
+    build_id build;
     bool caused_reset = false;
 };
 
@@ -1143,23 +1160,24 @@ idfxx::result<void> record_fault_locked(
         }
     }
 
-    const esp_app_desc_t* app = esp_app_get_description();
-    std::array<std::byte, fault_elf_sha256_size> elf;
-    std::memcpy(elf.data(), app->app_elf_sha256, elf.size());
+    const fault_stamp own{
+        .boot = s_boot,
+        .wake = s_wake,
+        .uptime = m.uptime,
+        .wall = m.wall,
+        .build = this_build(),
+    };
+    const fault_stamp& st = stamp != nullptr ? *stamp : own;
     const fault_input f{
         .kind = kind,
         .detail = what,
-        .version = stamp != nullptr
-            ? std::string_view(
-                  stamp->version.data(), strnlen(stamp->version.data(), stamp->version.size())
-              )
-            : std::string_view(app->version, strnlen(app->version, sizeof app->version)),
-        .boot = stamp != nullptr ? stamp->boot : s_boot,
-        .wake = stamp != nullptr ? stamp->wake : s_wake,
-        .wall = stamp != nullptr ? stamp->wall : m.wall,
-        .uptime = stamp != nullptr ? stamp->uptime : m.uptime,
-        .caused_reset = stamp != nullptr && stamp->caused_reset,
-        .elf_sha256 = stamp != nullptr ? stamp->elf : elf,
+        .version = st.build.version,
+        .boot = st.boot,
+        .wake = st.wake,
+        .wall = st.wall,
+        .uptime = st.uptime,
+        .caused_reset = st.caused_reset,
+        .elf_sha256 = st.build.elf,
         .task = place != nullptr  ? place->task
             : scheduler_running() ? std::string_view(pcTaskGetName(nullptr))
                                   : std::string_view(),
@@ -1377,39 +1395,42 @@ struct dump_fault {
     }
 };
 
-// Whether a dump came from the firmware that crashed. When the identity record of the previous
-// boot or wake is valid, that firmware is the one that the record names. Otherwise, it is taken to
-// be this build. The dump came from it when the hex SHA-256 of the ELF file is the same in both,
-// up to the length of the shorter one, in either case. It didn't when either is empty. The
-// identity record holds only the leading bytes of the SHA-256, so the comparison covers at most
-// those bytes.
-bool crashed_build(const internal::dump_summary& s) noexcept {
-    std::array<char, 65> mine{};
-    if (internal::valid(s_prev_identity)) {
-        static constexpr char hex_digits[] = "0123456789abcdef";
-        const auto* bytes = reinterpret_cast<const uint8_t*>(s_prev_identity.elf_sha256.data());
-        for (size_t i = 0; i < fault_elf_sha256_size; ++i) {
-            mine[2 * i] = hex_digits[bytes[i] >> 4];
-            mine[2 * i + 1] = hex_digits[bytes[i] & 0xF];
-        }
-    } else {
-        esp_app_get_elf_sha256(mine.data(), mine.size());
+// The firmware that crashed before a fault reset. It is the build that the identity record of the
+// previous boot or wake names, when the record is valid. Otherwise, it is taken to be this build,
+// which only a dump of this build confirms (see reset_stamp()).
+build_id crashed_build() noexcept {
+    if (!s_prev_identity) {
+        return this_build();
     }
-    const std::string_view a(mine.data(), strnlen(mine.data(), mine.size()));
-    const std::string_view b(
+    const auto& id = *s_prev_identity;
+    const auto* v = reinterpret_cast<const char*>(id.version.data());
+    build_id b{.version = std::string_view(v, strnlen(v, sizeof id.version))};
+    std::memcpy(b.elf.data(), id.elf_sha256.data(), b.elf.size());
+    return b;
+}
+
+// Whether a dump came from the build @p b. It did when the hex SHA-256 of the ELF file is the same
+// in both, up to the length of the shorter one, in either case. It didn't when the dump's is empty.
+// A build holds only the leading bytes of the SHA-256, so the comparison covers at most those
+// bytes.
+bool dump_from(const internal::dump_summary& s, const build_id& b) noexcept {
+    std::array<char, 2 * fault_elf_sha256_size> hex;
+    idfxx::detail::write_hex(idfxx::hex(idfxx::byte_view(b.elf)), hex.begin());
+    const std::string_view mine(hex.data(), hex.size());
+    const std::string_view dump(
         s.elf_sha256.data(), strnlen(s.elf_sha256.data(), s.elf_sha256.size())
     );
-    const size_t n = std::min(a.size(), b.size());
+    const size_t n = std::min(mine.size(), dump.size());
     const auto lower = [](char c) {
         return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
     };
-    return n > 0 && std::ranges::equal(a.substr(0, n), b.substr(0, n), {}, lower, lower);
+    return n > 0 && std::ranges::equal(mine.substr(0, n), dump.substr(0, n), {}, lower, lower);
 }
 
 // Returns what the core dump in flash says about the reset @p r. It returns nothing unless @p r is
 // a reset that a dump may give more detail about, and the dump is complete, is not the one already
-// taken, and is from the firmware that crashed (see crashed_build()). Two notes tell which dump was
-// taken last, and a dump that either note names is not taken again:
+// taken, and is from @p crashed, the build that crashed (see crashed_build()). Two notes tell which
+// dump was taken last, and a dump that either note names is not taken again:
 // - The fault store's entries in flash. Each entry holds the CRC of the last dump taken, so this
 //   note is kept across a power cycle, a clear of the faults and the ring wrapping.
 // - RTC memory. The caller notes the dump's CRC there once the fault is recorded or suppressed as
@@ -1418,7 +1439,8 @@ bool crashed_build(const internal::dump_summary& s) noexcept {
 //   again.
 // Call it with s_flash held and with the fault store open. It is never inlined, so that its panic
 // reason and summary are off the stack before the fault is recorded.
-[[gnu::noinline]] std::optional<dump_fault> take_dump(idfxx::reset_reason r) {
+[[gnu::noinline]] std::optional<dump_fault>
+take_dump(idfxx::reset_reason r, const build_id& crashed) {
     const auto& src = internal::reset_hooks();
     if (!dumps(r) || src.image_check() != ESP_OK) {
         return std::nullopt;
@@ -1438,7 +1460,7 @@ bool crashed_build(const internal::dump_summary& s) noexcept {
         return std::nullopt;
     }
     internal::dump_summary s;
-    if (!src.summary(s) || !crashed_build(s)) {
+    if (!src.summary(s) || !dump_from(s, crashed)) {
         return std::nullopt;
     }
     dump_fault d;
@@ -1494,10 +1516,10 @@ bool s_reset_taken = false;
 
 // The stamp of a fault reset. It is taken from the records of the previous boot or wake that
 // begin_boot() moved out of RTC memory:
-// - The identity record gives the boot count, the wake count, the version and the ELF SHA-256.
-//   Without it, these are not known: the version is empty and the ELF SHA-256 is zero. But if
-//   @p dumped is true, a dump of this build gave the fault its detail, and the version and the
-//   ELF SHA-256 are this build's.
+// - The identity record gives the boot count and the wake count, and names @p crashed, the build
+//   that crashed. Without it, these are not known, and @p crashed is this build, which is not
+//   known to be the one that crashed. But if @p dumped is true, a dump of this build gave the
+//   fault its detail, and the stamp names this build.
 // - With the identity record, the time record gives the time of the reset. The RTC timer measures
 //   the time from the record's refresh to the start of this boot's uptime, which is a little after
 //   the reset. That time is added to the record's uptime and wall-clock time. The uptime is not
@@ -1506,26 +1528,22 @@ bool s_reset_taken = false;
 //   was reset.
 // It is never inlined, so that its locals are not in the frame of the function that records the
 // fault.
-[[gnu::noinline]] fault_stamp reset_stamp(bool dumped) noexcept {
+[[gnu::noinline]] fault_stamp reset_stamp(const build_id& crashed, bool dumped) noexcept {
     fault_stamp st;
     st.caused_reset = true;
-    const auto& id = s_prev_identity;
-    if (!internal::valid(id)) {
+    if (!s_prev_identity) {
         if (dumped) {
-            const esp_app_desc_t* app = esp_app_get_description();
-            std::memcpy(st.version.data(), app->version, st.version.size());
-            std::memcpy(st.elf.data(), app->app_elf_sha256, st.elf.size());
+            st.build = crashed;
         }
         return st;
     }
-    st.boot = id.boot;
-    st.wake = id.wake;
-    std::memcpy(st.version.data(), id.version.data(), st.version.size());
-    std::memcpy(st.elf.data(), id.elf_sha256.data(), st.elf.size());
-    const auto& t = s_prev_time;
-    if (!internal::valid(t)) {
+    st.boot = s_prev_identity->boot;
+    st.wake = s_prev_identity->wake;
+    st.build = crashed;
+    if (!s_prev_time) {
         return st;
     }
+    const auto& t = *s_prev_time;
     const auto& clocks = internal::reset_hooks();
     const uint64_t rtc = clocks.rtc_us();
     const int64_t uptime = clocks.uptime_us();
@@ -1571,10 +1589,11 @@ bool s_reset_taken = false;
 void record_reset_fault(idfxx::reset_reason r) {
     recording_guard recording;
     const reset_name name = name_of(r);
-    const auto dump = take_dump(r);
+    const build_id crashed = crashed_build();
+    const auto dump = take_dump(r, crashed);
     const fault_place place = dump ? dump->place() : fault_place{};
     const std::string_view what = dump ? dump->detail_view() : std::string_view();
-    const fault_stamp stamp = reset_stamp(dump.has_value());
+    const fault_stamp stamp = reset_stamp(crashed, dump.has_value());
     auto done = record_unless_repeat_locked(name.view(), what, true, &place, &stamp);
     if (!done) {
         // The dump isn't noted as taken in flash or in RTC memory, so the next boot takes it again.
@@ -1948,19 +1967,20 @@ void internal::check_rtc(bool deep_sleep_wake) noexcept {
     }
 }
 
+namespace {
+
+// Moves @p record out of RTC memory into @p prev, if it is valid, and zeroes it.
+template<typename Record>
+void take_record(Record& record, std::optional<Record>& prev) noexcept {
+    prev = internal::valid(record) ? std::optional<Record>(record) : std::nullopt;
+    std::memset(&record, 0, sizeof record);
+}
+
+} // namespace
+
 void internal::begin_boot() noexcept {
-    if (valid(s_rtc.identity)) {
-        s_prev_identity = s_rtc.identity;
-    } else {
-        std::memset(&s_prev_identity, 0, sizeof s_prev_identity);
-    }
-    if (valid(s_rtc.time)) {
-        s_prev_time = s_rtc.time;
-    } else {
-        std::memset(&s_prev_time, 0, sizeof s_prev_time);
-    }
-    std::memset(&s_rtc.identity, 0, sizeof s_rtc.identity);
-    std::memset(&s_rtc.time, 0, sizeof s_rtc.time);
+    take_record(s_rtc.identity, s_prev_identity);
+    take_record(s_rtc.time, s_prev_time);
 }
 
 void internal::deep_sleep_hook() noexcept {

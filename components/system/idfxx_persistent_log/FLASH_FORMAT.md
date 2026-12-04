@@ -642,12 +642,11 @@ is `origin` minus `rtc_us`:
 When `origin` is less than `rtc_us`, the RTC timer was reset, and neither time is known. When the
 identity copy is not valid, nothing about the boot that crashed is known.
 
-The device uses a core dump only if it comes from the firmware that crashed:
+The device uses a core dump only if it comes from the firmware that crashed. The start of the hex
+SHA-256 in the dump must match the first 8 bytes of that firmware's SHA-256:
 
-- When the identity copy is valid, the start of the hex SHA-256 in the dump must match the copy's
-  `elf_sha256`.
-- When the identity copy is not valid, the hex SHA-256 in the dump must match the running
-  firmware's.
+- When the identity copy is valid, these are the copy's `elf_sha256`.
+- When the identity copy is not valid, these are the running firmware's.
 
 The suppressed fault kinds hold the other suppressed kinds. They are
 `CONFIG_IDFXX_PERSISTENT_LOG_SUPPRESSED_FAULTS` pairs of `kind` and `order`, then `next_order`.

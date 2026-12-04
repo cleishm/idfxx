@@ -4,9 +4,11 @@
 // Unit tests for idfxx_persistent_log's fault store, on a RAM sector store that follows the rules
 // of NOR flash. Small sectors and slots make the ring wrap after a few entries.
 
+#include "../src/bytes.hpp"
 #include "../src/fault_store.hpp"
 #include "../src/sector_store.hpp"
 #include "counting_store.hpp"
+#include "entry_helpers.hpp"
 #include "esp_rom_crc.h"
 #include "unity.h"
 
@@ -138,19 +140,6 @@ size_t count(const fault_store& faults) {
     return *n;
 }
 
-// Returns a fault's line as std::format writes it. Without std::format, it calls the code that
-// writes the line for std::format.
-std::string header_line(const fault& e) {
-#ifdef CONFIG_IDFXX_STD_FORMAT
-    std::string line = std::format("{}", e);
-#else
-    std::string line;
-    detail::format_fault(e, [&line](std::string_view piece) { line.append(piece); });
-#endif
-    TEST_ASSERT_LESS_OR_EQUAL_size_t(max_fault_line_size, line.size());
-    return line;
-}
-
 // The rest of the current entry's context, read in pieces of `chunk` bytes.
 std::string read_context(fault_store::reader& r, size_t chunk = 256) {
     std::string context;
@@ -180,7 +169,7 @@ std::optional<listed> next_listed(fault_store::reader& r) {
     if (!*more) {
         return std::nullopt;
     }
-    l.line = header_line(l.entry);
+    l.line = testing::header_line(l.entry);
     l.context = read_context(r);
     TEST_ASSERT_EQUAL_size_t(l.entry.context_size(), l.context.size());
     return l;
@@ -377,8 +366,7 @@ TEST_CASE("fault_store keeps the uptime within its field", "[persistent_log]") {
 uint32_t header_word(const sector_store& store, size_t slot, size_t at) {
     std::array<std::byte, 4> b;
     TEST_ASSERT_TRUE(store.try_read(slot * small_slot + at, b).has_value());
-    return std::to_integer<uint32_t>(b[0]) | (std::to_integer<uint32_t>(b[1]) << 8) |
-        (std::to_integer<uint32_t>(b[2]) << 16) | (std::to_integer<uint32_t>(b[3]) << 24);
+    return detail::get_u32(b.data());
 }
 
 TEST_CASE(
@@ -1622,7 +1610,7 @@ fault longest_fault() {
 TEST_CASE("fault formats the longest line within max_fault_line_size", "[persistent_log]") {
     const fault e = longest_fault();
     TEST_ASSERT_EQUAL_size_t(max_fault_frames, e.frames().size());
-    std::string line = header_line(e);
+    std::string line = testing::header_line(e);
     TEST_ASSERT_EQUAL_size_t(1297, line.size());
     TEST_ASSERT_TRUE(line.find("utc=2200-12-31T23:59:59Z") != std::string::npos);
     TEST_ASSERT_TRUE(line.ends_with(",0xffffffff context=4294967295 reset=1 damaged=1"));
@@ -1632,7 +1620,7 @@ TEST_CASE("fault formats an empty fault", "[persistent_log]") {
     assert_same(
         "fault seq=0 kind= boot=0 wake=0 utc=none uptime=0 version=\"\" detail=\"\" "
         "elf=0000000000000000 task=\"\" pc=0x00000000 context=0",
-        header_line(fault())
+        testing::header_line(fault())
     );
 }
 
@@ -1641,7 +1629,7 @@ static_assert(std::formattable<fault, char>);
 
 TEST_CASE("fault formats into a buffer of max_fault_line_size", "[persistent_log]") {
     const fault e = longest_fault();
-    const std::string line = header_line(e);
+    const std::string line = testing::header_line(e);
     TEST_ASSERT_EQUAL_size_t(line.size(), std::formatted_size("{}", e));
     std::array<char, max_fault_line_size> buf;
     auto r = std::format_to_n(buf.data(), buf.size(), "{}", e);

@@ -11,6 +11,7 @@
 #include "../src/rtc.hpp"
 #include "../src/sector_store.hpp"
 #include "counting_store.hpp"
+#include "entry_helpers.hpp"
 #include "idfxx/persistent_log"
 #include "test_cleanup.hpp"
 #include "unity.h"
@@ -20,7 +21,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <esp_app_desc.h>
 #include <esp_rom_crc.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -248,11 +248,10 @@ TEST_CASE("persistent_log record_fault keeps what it was, when and where", "[per
     TEST_ASSERT_EQUAL_UINT32(internal::rtc().wake.wake, *f.wake());
     TEST_ASSERT_TRUE(f.wall_time() == fixed_clock());
     TEST_ASSERT_TRUE(f.task() == pcTaskGetName(nullptr));
-    const esp_app_desc_t* app = esp_app_get_description();
-    const std::string_view version(app->version, strnlen(app->version, sizeof app->version));
-    TEST_ASSERT_TRUE(f.version() == version);
+    const auto build = pl::testing::this_build();
+    TEST_ASSERT_TRUE(f.version() == build.version);
     TEST_ASSERT_EQUAL_size_t(8, f.elf_sha256().size());
-    TEST_ASSERT_EQUAL_MEMORY(app->app_elf_sha256, f.elf_sha256().data(), 8);
+    TEST_ASSERT_EQUAL_MEMORY(build.elf_sha256.data(), f.elf_sha256().data(), 8);
     TEST_ASSERT_EQUAL_HEX32(0, f.exception_pc());
     TEST_ASSERT_EQUAL_size_t(0, f.frames().size());
     TEST_ASSERT_FALSE(f.damaged());

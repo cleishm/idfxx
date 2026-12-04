@@ -10,6 +10,7 @@
 #include "../src/reset.hpp"
 #include "../src/rtc.hpp"
 #include "../src/sector_store.hpp"
+#include "entry_helpers.hpp"
 #include "idfxx/persistent_log"
 #include "test_cleanup.hpp"
 #include "unity.h"
@@ -211,6 +212,10 @@ pl::config clock_config(uint32_t boot) {
     return c;
 }
 
+// The version and the first bytes of the ELF SHA-256 of the firmware that "crashed".
+constexpr std::string_view crashed_version = "pl-crashed-1.0";
+constexpr std::array<uint8_t, 8> crashed_elf = {0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0};
+
 // A wall-clock time to start from.
 const std::chrono::system_clock::time_point t0 =
     std::chrono::sys_days{std::chrono::January / 1 / 2026} + std::chrono::hours(10);
@@ -224,13 +229,6 @@ void start_crashing_boot() {
     s_fake.wall = t0;
     start_after(reset_reason::power_on, clock_config(5));
     TEST_ASSERT_TRUE(pl::try_stop().has_value());
-}
-
-// Returns a fault's line as std::format writes it.
-std::string fault_line(const pl::fault& f) {
-    std::string line;
-    pl::detail::format_fault(f, [&line](std::string_view piece) { line.append(piece); });
-    return line;
 }
 
 // Starts once with a reset that adds nothing, then empties the log and the faults. That includes
@@ -1291,7 +1289,7 @@ TEST_CASE(
     TEST_ASSERT_TRUE(g.wake() == 0u);
     TEST_ASSERT_TRUE(g.uptime().has_value());
     TEST_ASSERT_TRUE(g.wall_time() == t0);
-    TEST_ASSERT_FALSE(fault_line(g).contains("reset="));
+    TEST_ASSERT_FALSE(pl::testing::header_line(g).contains("reset="));
 }
 
 TEST_CASE(
@@ -1358,7 +1356,7 @@ TEST_CASE(
     TEST_ASSERT_TRUE(f.wake() == 0u);
     TEST_ASSERT_FALSE(f.uptime().has_value());
     TEST_ASSERT_FALSE(f.wall_time().has_value());
-    const std::string line = fault_line(f);
+    const std::string line = pl::testing::header_line(f);
     TEST_ASSERT_TRUE(line.contains(" boot=5 wake=0 utc=none uptime=none "));
 }
 
@@ -1383,7 +1381,7 @@ TEST_CASE(
     TEST_ASSERT_TRUE(std::ranges::all_of(f.elf_sha256(), [](std::byte b) {
         return b == std::byte{0};
     }));
-    const std::string line = fault_line(f);
+    const std::string line = pl::testing::header_line(f);
     TEST_ASSERT_TRUE(line.contains(" boot=none wake=none utc=none uptime=none version=\"\" "));
     TEST_ASSERT_TRUE(line.contains(" elf=0000000000000000 "));
     TEST_ASSERT_TRUE(line.ends_with(" reset=1"));
@@ -1397,10 +1395,9 @@ TEST_CASE(
     const pl::fault d = only_fault("panic");
     TEST_ASSERT_TRUE(d.task() == "pl_task");
     TEST_ASSERT_FALSE(d.boot().has_value());
-    const esp_app_desc_t* app = esp_app_get_description();
-    const std::string_view version(app->version, strnlen(app->version, sizeof app->version));
-    TEST_ASSERT_TRUE(d.version() == version);
-    TEST_ASSERT_EQUAL_MEMORY(app->app_elf_sha256, d.elf_sha256().data(), 8);
+    const auto build = pl::testing::this_build();
+    TEST_ASSERT_TRUE(d.version() == build.version);
+    TEST_ASSERT_EQUAL_MEMORY(build.elf_sha256.data(), d.elf_sha256().data(), 8);
 }
 
 TEST_CASE(
@@ -1441,9 +1438,8 @@ void crashed_firmware() {
     auto& id = internal::rtc().identity;
     TEST_ASSERT_TRUE(internal::valid(id));
     std::memset(id.version.data(), 0, sizeof id.version);
-    std::memcpy(id.version.data(), "pl-crashed-1.0", 14);
-    const std::array<uint8_t, 8> elf = {0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0};
-    std::memcpy(id.elf_sha256.data(), elf.data(), elf.size());
+    std::memcpy(id.version.data(), crashed_version.data(), crashed_version.size());
+    std::memcpy(id.elf_sha256.data(), crashed_elf.data(), crashed_elf.size());
     internal::seal(id);
 }
 
@@ -1462,11 +1458,10 @@ TEST_CASE(
     std::memcpy(s_fake.summary.elf_sha256.data(), "123456789ABCDEF0", 16);
     start_after(reset_reason::panic, clock_config(6));
     const pl::fault f = only_fault("panic");
-    TEST_ASSERT_TRUE(f.version() == "pl-crashed-1.0");
-    const std::array<uint8_t, 8> elf = {0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0};
-    TEST_ASSERT_EQUAL_MEMORY(elf.data(), f.elf_sha256().data(), 8);
+    TEST_ASSERT_TRUE(f.version() == crashed_version);
+    TEST_ASSERT_EQUAL_MEMORY(crashed_elf.data(), f.elf_sha256().data(), 8);
     TEST_ASSERT_TRUE(f.task() == "pl_task");
-    TEST_ASSERT_TRUE(fault_line(f).contains(" version=\"pl-crashed-1.0\" "));
+    TEST_ASSERT_TRUE(pl::testing::header_line(f).contains(" version=\"pl-crashed-1.0\" "));
 
     // A dump of this build is not taken when another firmware crashed.
     start_clean();
@@ -1476,6 +1471,6 @@ TEST_CASE(
     start_after(reset_reason::panic, clock_config(6));
     const pl::fault g = only_fault("panic");
     assert_no_dump(g);
-    TEST_ASSERT_TRUE(g.version() == "pl-crashed-1.0");
+    TEST_ASSERT_TRUE(g.version() == crashed_version);
     TEST_ASSERT_EQUAL_INT(1, s_fake.crc_reads);
 }
