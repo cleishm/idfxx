@@ -33,6 +33,8 @@
 #include <esp_attr.h>
 #include <esp_log.h>
 #include <esp_rom_crc.h>
+#include <esp_rtc_time.h>
+#include <esp_sleep.h>
 #include <esp_system.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
@@ -97,6 +99,12 @@ static_assert(fault_config{}.slot_size == default_fault_slot_size);
 
 RTC_NOINIT_ATTR ring_type s_ring;
 RTC_NOINIT_ATTR internal::rtc_state s_rtc;
+
+// The identity record and the time record of the previous boot or wake, which begin_boot() moves
+// out of RTC memory. Each is zeroes when its record wasn't valid. They are zeroed before any
+// dynamic initializer runs, so the static initializer that runs begin_boot() can fill them.
+internal::identity_record s_prev_identity;
+internal::time_record s_prev_time;
 
 // Guards the ring against concurrent access from any task. It is held only to copy bytes into or
 // out of the ring.
@@ -360,11 +368,8 @@ size_t copy_pending(const pending_bytes& p) noexcept {
     return size;
 }
 
-// Moves what the ring holds to flash. Call it with s_flash held.
-idfxx::result<void> flush_locked() {
-    if (!s_log) {
-        return idfxx::error(idfxx::errc::invalid_state);
-    }
+// Moves what the ring holds to flash. Call it with s_flash held and the log open.
+idfxx::result<void> move_ring_locked() {
     portENTER_CRITICAL_SAFE(&s_ring_lock);
     if (!s_ring.valid()) {
         // The ring is valid from start on, unless something else changes its memory. In that case
@@ -407,6 +412,36 @@ idfxx::result<void> flush_locked() {
         }
     }
     save_hint();
+    return written;
+}
+
+std::optional<system_clock::time_point> wall_now();
+
+// Refreshes the time record in RTC memory with the uptime, the RTC timer and the wall-clock time
+// now. Call it with s_flash held.
+void refresh_time() {
+    const auto wall = wall_now();
+    const auto& clocks = internal::reset_hooks();
+    auto& t = s_rtc.time;
+    t.uptime_us.set(static_cast<uint64_t>(clocks.uptime_us()));
+    t.rtc_us.set(clocks.rtc_us());
+    t.has_wall = wall ? 1 : 0;
+    t.wall_us.set(
+        wall ? static_cast<uint64_t>(duration_cast<microseconds>(wall->time_since_epoch()).count())
+             : 0
+    );
+    t.sleeping = 0;
+    internal::seal(t);
+}
+
+// Moves what the ring holds to flash, then refreshes the time record. The time record is refreshed
+// whether or not the ring held anything. Call it with s_flash held.
+idfxx::result<void> flush_locked() {
+    if (!s_log) {
+        return idfxx::error(idfxx::errc::invalid_state);
+    }
+    auto written = move_ring_locked();
+    refresh_time();
     return written;
 }
 
@@ -718,6 +753,36 @@ open_faults(size_t slot_size, size_t log_sectors, size_t fault_sectors) {
     }
 }
 
+// Writes the identity record in RTC memory: the boot count and the wake count of this start, and
+// this firmware's version and leading ELF SHA-256 bytes, as a fault stores them. Call it with
+// s_flash held, once s_boot and s_wake are set.
+void write_identity() noexcept {
+    auto& id = s_rtc.identity;
+    const esp_app_desc_t* app = esp_app_get_description();
+    static_assert(sizeof app->version == sizeof id.version);
+    id.boot = s_boot;
+    id.wake = s_wake;
+    std::memcpy(id.version.data(), app->version, sizeof id.version);
+    std::memcpy(id.elf_sha256.data(), app->app_elf_sha256, sizeof id.elf_sha256);
+    internal::seal(id);
+}
+
+// Protected by s_lifecycle. Set once start has tried to register the deep-sleep hook in this boot.
+bool s_sleep_hook_registered = false;
+
+// Registers the deep-sleep hook, the first time that start runs in a boot. A registration is never
+// removed, and a failed registration is not tried again, because ESP-IDF has room for only a few
+// hooks. Call it with s_lifecycle held.
+void register_sleep_hook() {
+    if (s_sleep_hook_registered) {
+        return;
+    }
+    s_sleep_hook_registered = true;
+    if (const esp_err_t e = esp_deep_sleep_register_hook(internal::deep_sleep_hook); e != ESP_OK) {
+        ESP_LOGW(TAG, "registering the deep-sleep hook failed: %s", esp_err_to_name(e));
+    }
+}
+
 // Opens the stores, the log and the fault store, and takes the store from @p cfg. Call it with
 // s_lifecycle held and start_undo armed. If this function fails, start_undo closes what it left
 // open.
@@ -792,6 +857,10 @@ open_faults(size_t slot_size, size_t log_sectors, size_t fault_sectors) {
     s_boot = cfg.boot_count;
     s_wake = s_rtc.wake.wake;
     s_wall_clock = cfg.wall_clock;
+    // The identity is written before the time, so that a reset between the two leaves the boot
+    // and the firmware known.
+    write_identity();
+    refresh_time();
     s_log.emplace(std::move(*opened));
     s_rtc.hint.sector_size = static_cast<uint32_t>(sector_size);
     s_rtc.hint.size = static_cast<uint32_t>(log_bytes);
@@ -1017,16 +1086,32 @@ struct fault_place {
     std::optional<uint32_t> dump_crc = std::nullopt;
 };
 
+// When and in which firmware a fault occurred, when that isn't the calling boot and firmware at the
+// time of the fault's entry. It is either what start knows about a fault reset, or nothing.
+struct fault_stamp {
+    std::optional<uint32_t> boot;
+    std::optional<uint32_t> wake;
+    std::optional<milliseconds> uptime;
+    std::optional<system_clock::time_point> wall;
+    // NUL-padded. It is NUL-terminated only when it is shorter than the array.
+    std::array<char, fault_version_size> version{};
+    std::array<std::byte, fault_elf_sha256_size> elf{};
+    bool caused_reset = false;
+};
+
 // Records a fault of a kind that recordable_kind() accepts, with @p what as its kept detail. The
-// fault is recorded as occurring in the calling task, unless @p place gives where it occurred. Call
-// it with s_flash held and with the log and the fault store open.
+// fault is recorded as occurring in the calling task, unless @p place gives where it occurred. It
+// is stamped with this boot and firmware at the time of its entry, unless @p stamp gives the stamp.
+// The entry itself always has this boot's stamp. Call it with s_flash held and with the log and
+// the fault store open.
 idfxx::result<void> record_fault_locked(
     std::string_view kind,
     std::string_view what,
-    const fault_place* place = nullptr
+    const fault_place* place = nullptr,
+    const fault_stamp* stamp = nullptr
 ) {
-    // The entry is added first, so that the context ends with it. The fault uses the time of the
-    // entry's stamp.
+    // The entry is added first, so that the context ends with it. Unless @p stamp is given, the
+    // fault uses the time of the entry's stamp.
     const moment m = now();
     keep_fault_line(m, fault_head, kind, what);
 
@@ -1068,12 +1153,17 @@ idfxx::result<void> record_fault_locked(
     const fault_input f{
         .kind = kind,
         .detail = what,
-        .version = std::string_view(app->version, strnlen(app->version, sizeof app->version)),
-        .boot = s_boot,
-        .wake = s_wake,
-        .wall = m.wall,
-        .uptime = m.uptime,
-        .elf_sha256 = elf,
+        .version = stamp != nullptr
+            ? std::string_view(
+                  stamp->version.data(), strnlen(stamp->version.data(), stamp->version.size())
+              )
+            : std::string_view(app->version, strnlen(app->version, sizeof app->version)),
+        .boot = stamp != nullptr ? stamp->boot : s_boot,
+        .wake = stamp != nullptr ? stamp->wake : s_wake,
+        .wall = stamp != nullptr ? stamp->wall : m.wall,
+        .uptime = stamp != nullptr ? stamp->uptime : m.uptime,
+        .caused_reset = stamp != nullptr && stamp->caused_reset,
+        .elf_sha256 = stamp != nullptr ? stamp->elf : elf,
         .task = place != nullptr  ? place->task
             : scheduler_running() ? std::string_view(pcTaskGetName(nullptr))
                                   : std::string_view(),
@@ -1172,18 +1262,20 @@ private:
 // Records a fault of a kind that recordable_kind() accepts, with @p what as its kept detail, unless
 // its kind is suppressed. Once the fault is recorded, this suppresses its kind if
 // @p suppress_repeats is true. If storing the fault fails, this adds an entry that says that the
-// fault is not recorded. Call it with s_flash held and with the fault store open.
+// fault is not recorded. @p place and @p stamp are as for record_fault_locked(). Call it with
+// s_flash held and with the fault store open.
 idfxx::result<bool> record_unless_repeat_locked(
     std::string_view kind,
     std::string_view what,
     bool suppress_repeats,
-    const fault_place* place = nullptr
+    const fault_place* place = nullptr,
+    const fault_stamp* stamp = nullptr
 ) {
     if (is_suppressed(kind)) {
         keep_fault_line(now(), repeat_head, kind, what);
         return false;
     }
-    if (auto recorded = record_fault_locked(kind, what, place); !recorded) {
+    if (auto recorded = record_fault_locked(kind, what, place, stamp); !recorded) {
         // The fault's entry is already in the ring. This entry follows it, so that the log does
         // not read as if the fault was recorded.
         keep_fault_line(now(), not_recorded_head, kind, {});
@@ -1289,23 +1381,39 @@ struct dump_fault {
     }
 };
 
-// Whether a dump came from this build. It did when the hex SHA-256 of the ELF file is the same in
-// both, up to the length of the shorter one. It didn't when either is empty.
-bool same_build(const internal::dump_summary& s) noexcept {
+// Whether a dump came from the firmware that crashed. When the identity record of the previous
+// boot or wake is valid, that firmware is the one that the record names. Otherwise, it is taken to
+// be this build. The dump came from it when the hex SHA-256 of the ELF file is the same in both,
+// up to the length of the shorter one, in either case. It didn't when either is empty. The
+// identity record holds only the leading bytes of the SHA-256, so the comparison covers at most
+// those bytes.
+bool crashed_build(const internal::dump_summary& s) noexcept {
     std::array<char, 65> mine{};
-    esp_app_get_elf_sha256(mine.data(), mine.size());
+    if (internal::valid(s_prev_identity)) {
+        static constexpr char hex_digits[] = "0123456789abcdef";
+        const auto* bytes = reinterpret_cast<const uint8_t*>(s_prev_identity.elf_sha256.data());
+        for (size_t i = 0; i < fault_elf_sha256_size; ++i) {
+            mine[2 * i] = hex_digits[bytes[i] >> 4];
+            mine[2 * i + 1] = hex_digits[bytes[i] & 0xF];
+        }
+    } else {
+        esp_app_get_elf_sha256(mine.data(), mine.size());
+    }
     const std::string_view a(mine.data(), strnlen(mine.data(), mine.size()));
     const std::string_view b(
         s.elf_sha256.data(), strnlen(s.elf_sha256.data(), s.elf_sha256.size())
     );
     const size_t n = std::min(a.size(), b.size());
-    return n > 0 && a.substr(0, n) == b.substr(0, n);
+    const auto lower = [](char c) {
+        return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+    };
+    return n > 0 && std::ranges::equal(a.substr(0, n), b.substr(0, n), {}, lower, lower);
 }
 
 // Returns what the core dump in flash says about the reset @p r. It returns nothing unless @p r is
 // a reset that a dump may give more detail about, and the dump is complete, is not the one already
-// taken, and is from this build. Two notes tell which dump was taken last, and a dump that either
-// note names is not taken again:
+// taken, and is from the firmware that crashed (see crashed_build()). Two notes tell which dump was
+// taken last, and a dump that either note names is not taken again:
 // - The fault store's entries in flash. Each entry holds the CRC of the last dump taken, so this
 //   note is kept across a power cycle, a clear of the faults and the ring wrapping.
 // - RTC memory. The caller notes the dump's CRC there once the fault is recorded or suppressed as
@@ -1334,7 +1442,7 @@ bool same_build(const internal::dump_summary& s) noexcept {
         return std::nullopt;
     }
     internal::dump_summary s;
-    if (!src.summary(s) || !same_build(s)) {
+    if (!src.summary(s) || !crashed_build(s)) {
         return std::nullopt;
     }
     dump_fault d;
@@ -1388,9 +1496,80 @@ bool same_build(const internal::dump_summary& s) noexcept {
 // Protected by s_lifecycle. The reset is taken once per boot.
 bool s_reset_taken = false;
 
+// The stamp of a fault reset. It is taken from the records of the previous boot or wake that
+// begin_boot() moved out of RTC memory:
+// - The identity record gives the boot count, the wake count, the version and the ELF SHA-256.
+//   Without it, these are not known: the version is empty and the ELF SHA-256 is zero. But if
+//   @p dumped is true, a dump of this build gave the fault its detail, and the version and the
+//   ELF SHA-256 are this build's.
+// - With the identity record, the time record gives the time of the reset. The RTC timer measures
+//   the time from the record's refresh to the start of this boot's uptime, which is a little after
+//   the reset. That time is added to the record's uptime and wall-clock time. The uptime is not
+//   known when the device went into deep sleep after the refresh, because the time then includes
+//   the sleep. Neither time is known when the RTC timer is behind the record's, as after the timer
+//   was reset.
+// It is never inlined, so that its locals are not in the frame of the function that records the
+// fault.
+[[gnu::noinline]] fault_stamp reset_stamp(bool dumped) noexcept {
+    fault_stamp st;
+    st.caused_reset = true;
+    const auto& id = s_prev_identity;
+    if (!internal::valid(id)) {
+        if (dumped) {
+            const esp_app_desc_t* app = esp_app_get_description();
+            std::memcpy(st.version.data(), app->version, st.version.size());
+            std::memcpy(st.elf.data(), app->app_elf_sha256, st.elf.size());
+        }
+        return st;
+    }
+    st.boot = id.boot;
+    st.wake = id.wake;
+    std::memcpy(st.version.data(), id.version.data(), st.version.size());
+    std::memcpy(st.elf.data(), id.elf_sha256.data(), st.elf.size());
+    const auto& t = s_prev_time;
+    if (!internal::valid(t)) {
+        return st;
+    }
+    const auto& clocks = internal::reset_hooks();
+    const uint64_t rtc = clocks.rtc_us();
+    const int64_t uptime = clocks.uptime_us();
+    // The RTC timer's value at the start of this boot's uptime.
+    if (uptime < 0 || static_cast<uint64_t>(uptime) > rtc) {
+        return st;
+    }
+    const uint64_t origin = rtc - static_cast<uint64_t>(uptime);
+    if (origin < t.rtc_us.value()) {
+        return st;
+    }
+    const uint64_t delta = origin - t.rtc_us.value();
+    if (t.sleeping == 0) {
+        // The sum of two values of at most INT64_MAX doesn't overflow.
+        constexpr uint64_t most = std::numeric_limits<int64_t>::max();
+        const uint64_t us = std::min(t.uptime_us.value(), most) + std::min(delta, most);
+        st.uptime =
+            duration_cast<milliseconds>(microseconds(static_cast<int64_t>(std::min(us, most))));
+    }
+    if (t.has_wall == 1) {
+        // A time that the wall clock can't hold is left unknown.
+        const auto wall = static_cast<int64_t>(t.wall_us.value());
+        constexpr int64_t highest =
+            duration_cast<microseconds>(system_clock::time_point::max().time_since_epoch()).count();
+        if (delta <= static_cast<uint64_t>(highest) &&
+            wall <= highest - static_cast<int64_t>(delta)) {
+            st.wall = system_clock::time_point(
+                duration_cast<system_clock::duration>(
+                    microseconds(wall + static_cast<int64_t>(delta))
+                )
+            );
+        }
+    }
+    return st;
+}
+
 // Records the fault reset @p r as a fault of its kind, with its repeats suppressed and with the
-// detail from a core dump. A recorded fault notes the dump as taken in the fault store. Once the
-// fault is recorded or suppressed as a repeat, this also notes the dump as taken in RTC memory.
+// detail from a core dump. The fault is stamped with the boot that crashed (see reset_stamp()),
+// and its entry with this boot. A recorded fault notes the dump as taken in the fault store. Once
+// the fault is recorded or suppressed as a repeat, this also notes the dump as taken in RTC memory.
 // While it reads the dump and records the fault, RTC memory notes that a fault is being recorded.
 // Call it with s_flash held and with the fault store open.
 void record_reset_fault(idfxx::reset_reason r) {
@@ -1399,7 +1578,8 @@ void record_reset_fault(idfxx::reset_reason r) {
     const auto dump = take_dump(r);
     const fault_place place = dump ? dump->place() : fault_place{};
     const std::string_view what = dump ? dump->detail_view() : std::string_view();
-    auto done = record_unless_repeat_locked(name.view(), what, true, &place);
+    const fault_stamp stamp = reset_stamp(dump.has_value());
+    auto done = record_unless_repeat_locked(name.view(), what, true, &place, &stamp);
     if (!done) {
         // The dump isn't noted as taken in flash or in RTC memory, so the next boot takes it again.
         ESP_LOGW(
@@ -1517,9 +1697,17 @@ bool take_interrupted_record(idfxx::reset_reason r) {
     }
 }
 
-// The functions that read ESP-IDF's reset reason and core dump.
+// The functions that read ESP-IDF's reset reason, clocks and core dump.
 idfxx::reset_reason esp_reason() {
     return static_cast<idfxx::reset_reason>(esp_reset_reason());
+}
+
+uint64_t esp_rtc_us() {
+    return esp_rtc_get_time_us();
+}
+
+int64_t esp_uptime_us() {
+    return esp_timer_get_time();
 }
 
 #if PL_CORE_DUMP
@@ -1672,6 +1860,7 @@ size_t esp_panic_reason(std::span<char>) {
     if (auto opened = open_flash(cfg); !opened) {
         return opened;
     }
+    register_sleep_hook();
 
     if (cfg.writer) {
         if (auto writer = start_writer(*cfg.writer); !writer) {
@@ -1714,6 +1903,8 @@ internal::reset_source internal::esp_reset_source() noexcept {
         .image_crc = esp_image_crc,
         .summary = esp_summary,
         .panic_reason = esp_panic_reason,
+        .rtc_us = esp_rtc_us,
+        .uptime_us = esp_uptime_us,
     };
 }
 
@@ -1726,6 +1917,7 @@ void internal::rearm_reset() noexcept {
     std::lock_guard<std::mutex> lifecycle(s_lifecycle);
     s_wake_counted = false;
     s_reset_taken = false;
+    begin_boot();
 }
 
 internal::ring_type& internal::rtc_ring() noexcept {
@@ -1750,6 +1942,41 @@ void internal::check_rtc(bool deep_sleep_wake) noexcept {
         internal::seal(s_rtc.counters);
     }
 }
+
+void internal::begin_boot() noexcept {
+    if (valid(s_rtc.identity)) {
+        s_prev_identity = s_rtc.identity;
+    } else {
+        std::memset(&s_prev_identity, 0, sizeof s_prev_identity);
+    }
+    if (valid(s_rtc.time)) {
+        s_prev_time = s_rtc.time;
+    } else {
+        std::memset(&s_prev_time, 0, sizeof s_prev_time);
+    }
+    std::memset(&s_rtc.identity, 0, sizeof s_rtc.identity);
+    std::memset(&s_rtc.time, 0, sizeof s_rtc.time);
+}
+
+void internal::deep_sleep_hook() noexcept {
+    auto& t = s_rtc.time;
+    if (!valid(t)) {
+        return;
+    }
+    t.sleeping = 1;
+    seal(t);
+}
+
+namespace {
+
+// Runs begin_boot() at every boot, including a wake from deep sleep, before app_main.
+struct boot_start {
+    boot_start() noexcept { internal::begin_boot(); }
+};
+
+boot_start s_boot_start;
+
+} // namespace
 
 // =============================================================================
 // Public API

@@ -3,9 +3,10 @@
 
 #pragma once
 
-// How start finds out about the reset before it and about the core dump in flash. Start calls
-// through a table of functions. The table holds ESP-IDF's functions unless the tests replace them,
-// which lets the tests supply any reset and any dump.
+// How start finds out about the reset before it and about the core dump in flash, and how the log
+// reads the clocks that time a fault reset. The log calls through a table of functions. The table
+// holds ESP-IDF's functions unless the tests replace them, which lets the tests supply any reset,
+// any dump and any time.
 
 #include <idfxx/error>
 #include <idfxx/system>
@@ -46,7 +47,7 @@ struct dump_summary {
     std::array<char, 65> elf_sha256{};
 };
 
-/// The functions that start uses to read the reset and the core dump.
+/// The functions that the log uses to read the reset, the core dump and the clocks.
 struct reset_source {
     /// The reason for the last reset.
     idfxx::reset_reason (*reason)();
@@ -60,19 +61,24 @@ struct reset_source {
     /// NUL-terminated and shortened to fit. Returns the reason's length, or 0 when there is no
     /// panic reason.
     size_t (*panic_reason)(std::span<char> out);
+    /// The RTC timer, in microseconds. It keeps counting through deep sleep and through every
+    /// reset other than a power-on.
+    uint64_t (*rtc_us)();
+    /// The time since the boot or the deep-sleep wake, in microseconds.
+    int64_t (*uptime_us)();
 };
 
-/// The source that uses ESP-IDF. It reads the reset reason, and the core dump when the app stores
-/// one in flash in ELF form (CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH). When the app doesn't,
+/// The source that uses ESP-IDF. It reads the reset reason, the clocks, and the core dump when the
+/// app stores one in flash in ELF form (CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH). When the app doesn't,
 /// image_check returns ESP_ERR_NOT_SUPPORTED.
 reset_source esp_reset_source() noexcept;
 
-/// The source that start uses. It is esp_reset_source() until a test changes it.
+/// The source that the log uses. It is esp_reset_source() until a test changes it.
 reset_source& reset_hooks() noexcept;
 
 /// Start takes the reset into account once per boot: it counts the wake, and it handles the reset.
-/// This function makes the next start do both again, as it would after a reset. The tests call it
-/// between starts.
+/// This function makes the next start do both again, as it would after a reset. It also runs
+/// begin_boot(), as a boot does. The tests call it between starts.
 void rearm_reset() noexcept;
 
 } // namespace idfxx::persistent_log::internal

@@ -361,11 +361,11 @@ the padding are not part of the entry. They can hold an older entry's context.
 | 4 | 2 | u16 | Layout version, 1 |
 | 6 | 2 | — | Padding, 0 |
 | 8 | 4 | u32 | Sequence number |
-| 12 | 4 | u32 | Boot count |
-| 16 | 4 | u32 | Wake count within the boot |
-| 20 | 4 | — | Padding, 0 |
-| 24 | 8 | i64 | Wall-clock time, in seconds since 1970-01-01T00:00:00Z. `INT64_MIN` (`0x8000000000000000`) when the clock wasn't set. |
-| 32 | 4 | u32 | Milliseconds since the boot or the deep-sleep wake. Values above `0xFFFFFFFF` are stored as `0xFFFFFFFF`. |
+| 12 | 4 | u32 | Boot count. 0 when flag bit 1 is set. |
+| 16 | 4 | u32 | Wake count within the boot. 0 when flag bit 1 is set. |
+| 20 | 4 | u32 | Flags (see [Flags](#flags)) |
+| 24 | 8 | i64 | Wall-clock time, in seconds since 1970-01-01T00:00:00Z. `INT64_MIN` (`0x8000000000000000`) when the time is not known. |
+| 32 | 4 | u32 | Milliseconds since the boot or the deep-sleep wake. Values above `0xFFFFFFFF` are stored as `0xFFFFFFFF`. 0 when flag bit 2 is set. |
 | 36 | 4 | u32 | Context size in bytes |
 | 40 | 4 | u32 | Context CRC |
 | 44 | 24 | string | Kind |
@@ -382,6 +382,26 @@ the padding are not part of the entry. They can hold an older entry's context.
 | 508 | 4 | u32 | Slot header CRC, over bytes 0–507 |
 
 The device writes padding and reserved bytes as 0. A decoder ignores them.
+
+### Flags
+
+The flags field holds these bits:
+
+| Bit | Meaning when set |
+| --- | ---------------- |
+| 0 | The fault caused a reset. The device recorded it at the start after the reset. |
+| 1 | The boot count and the wake count are not known. Both fields are 0. |
+| 2 | The uptime is not known. The field is 0. |
+
+The device writes the other bits as 0. A decoder ignores them. Flags of 0 are those of a fault
+that did not cause a reset, with every value known.
+
+For a fault that caused a reset, the boot count, the wake count, the firmware version and the ELF
+SHA-256 are those of the boot that crashed. The uptime and the wall-clock time are those of the
+reset, as [RTC memory](#rtc-memory) describes. When the device doesn't know the boot that crashed,
+it sets bits 1 and 2, writes `INT64_MIN` as the wall-clock time, and writes an empty version and an
+ELF SHA-256 of 0. The exception is a fault that takes its detail from a core dump of the running
+firmware. Its version and ELF SHA-256 are then the running firmware's.
 
 ### String fields
 
@@ -477,7 +497,7 @@ fault region, the first entry goes in slot 0 with sequence number 0. When every 
 entry, the next entry overwrites the oldest entry.
 
 A clear writes a cleared entry. The cleared entry has kind `cleared` and no context. Its boot
-count, wake count, uptime, exception program counter and frame count are 0. Its wall time is
+count, wake count, flags, uptime, exception program counter and frame count are 0. Its wall time is
 `INT64_MIN`. Its version, detail and task name are empty, and its ELF SHA-256 field is 0. Its core
 dump fields are copied from the entry before it. A clear hides every entry with a sequence number
 at or below its own. This is still true after the cleared entry is overwritten. The cleared
@@ -538,11 +558,12 @@ The indices count modulo the largest multiple of `N` that is at most 2^32. The r
 when its magic is wrong, when an index is not below that modulus, when `head` is more than `N`
 bytes past `begin`, or when `flushed` is not between `begin` and `head`.
 
-The other state is in four RTC records. An RTC record is not a record of the log. Each RTC
+The other state is in six RTC records. An RTC record is not a record of the log. Each RTC
 record ends with a CRC-32 (as in [Byte order and CRC](#byte-order-and-crc)) of the words before it.
 An RTC record with a wrong magic, a wrong CRC, a flag greater than 1, or a bit set in
-`reset_kinds` above bit 6 is not valid. The device sets such an RTC record to zeros, and then
-writes its magic and its CRC.
+`reset_kinds` above bit 6 is not valid. At start, the device sets each of the first four RTC
+records that isn't valid to zeros, and then writes its magic and its CRC. The identity and time
+records are handled at each boot instead, as described below.
 
 | RTC record | Magic | Fields, in order |
 | ------ | ----- | ---------------- |
@@ -550,6 +571,8 @@ writes its magic and its CRC.
 | Wake | `0x31574C50` (`PLW1`) | `magic`, `wake` (the wake count), `crc` |
 | Fault | `0x31464C50` (`PLF1`) | `magic`, `has_core_dump_crc` (0 or 1), `core_dump_crc`, `recording` (0 or 1), `reset_kinds`, the suppressed fault kinds, `crc` |
 | Counter | `0x31434C50` (`PLC1`) | `magic`, `bytes_written_low`, `bytes_written_high`, `dropped_low`, `dropped_high`, `write_failures`, `crc` |
+| Identity | `0x31494C50` (`PLI1`) | `magic`, `boot`, `wake`, `version` (8 words), `elf_sha256` (2 words), `crc` |
+| Time | `0x31544C50` (`PLT1`) | `magic`, `uptime_us_low`, `uptime_us_high`, `rtc_us_low`, `rtc_us_high`, `has_wall` (0 or 1), `wall_us_low`, `wall_us_high`, `sleeping` (0 or 1), `crc` |
 
 The hint holds the position of the log's writer: the head sector, the offset of the next record
 in that sector (the sector size when the next record goes in a new sector), and the head's sequence
@@ -578,6 +601,48 @@ the device sets the wake count to 0, it also sets the counts to 0. The counts co
 the last reset that isn't a wake from deep sleep. Such a reset keeps the ring. The counts after the
 reset include the ring's text and its loss from before the reset, when a flush writes or reports
 them.
+
+The identity record and the time record let the device find when, and in which firmware, a fault
+reset occurred. The identity record names the boot that wrote the time record. `boot` and `wake`
+are the boot count and the wake count of the start that wrote it. `version` holds the 32 bytes of
+the firmware version, padded with NUL bytes. `elf_sha256` holds the first 8 bytes of the SHA-256 of
+the firmware's ELF file, in the order of the slot header's field. The time record holds the time of
+its last refresh. Each 64-bit value is held as two `u32` words, the low word first:
+
+- `uptime_us` is the time since the boot or the deep-sleep wake, in microseconds.
+- `rtc_us` is the RTC timer, in microseconds. The RTC timer keeps counting through deep sleep and
+  through every reset other than a power-on.
+- `has_wall` is 1 when `wall_us` holds the wall-clock time. `wall_us` is the wall-clock time in
+  microseconds since 1970-01-01T00:00:00Z, as an `i64`. It is 0 when `has_wall` is 0.
+- `sleeping` is 1 when the device went into deep sleep after the last refresh.
+
+The device writes the records at these times:
+
+- At every boot, before the app runs, the device copies both records into RAM, as the records of
+  the previous boot or wake. It keeps a copy only if its record is valid. Then it sets both records
+  to zeros. A boot that resets before it starts the log therefore leaves no records.
+- At every start, the device writes the identity record and then refreshes the time record, with
+  `sleeping` 0.
+- At the end of every flush, whether or not the flush wrote anything, the device refreshes the time
+  record, with `sleeping` 0.
+- Before deep sleep, if the time record is valid, the device sets `sleeping` to 1. It changes no
+  other field.
+
+At the start after a fault reset, the device stamps the fault from the copies. It takes `origin`,
+the RTC timer's value at the start of this boot's uptime, as the RTC timer now minus the uptime
+now. When the identity copy is valid, the fault takes its boot count, wake count, version and ELF
+SHA-256 from it. When the time copy is valid too and `origin` is not less than its `rtc_us`, `delta`
+is `origin` minus `rtc_us`:
+
+- The fault's uptime is `uptime_us` plus `delta`, unless `sleeping` is 1. Then the uptime is not
+  known, because `delta` includes the sleep.
+- The fault's wall-clock time is `wall_us` plus `delta` when `has_wall` is 1. Otherwise it is not
+  known.
+
+When `origin` is less than `rtc_us`, the RTC timer was reset, and neither time is known. When the
+identity copy is not valid, nothing about the boot that crashed is known. A core dump is then used
+only if it comes from the running firmware. Otherwise, a dump is used only if the start of the
+hex SHA-256 in the dump matches `elf_sha256`, in either case.
 
 The suppressed fault kinds hold the other suppressed kinds. They are
 `CONFIG_IDFXX_PERSISTENT_LOG_SUPPRESSED_FAULTS` pairs of `kind` and `order`, then `next_order`.

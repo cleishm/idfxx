@@ -2077,7 +2077,8 @@ void check_faults(run& r) {
         );
         expect(
             r,
-            f.uptime().count() >= want.ms_lo && f.uptime().count() <= want.ms_hi,
+            f.uptime() && f.uptime()->count() >= want.ms_lo &&
+                f.uptime()->count() <= want.ms_hi,
             "a fault listed with an uptime outside its window"
         );
         expect(r, !f.wall_time().has_value(), "a fault listed with a wall-clock time");

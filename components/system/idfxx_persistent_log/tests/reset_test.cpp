@@ -16,7 +16,9 @@
 
 #include <idfxx/partition>
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -54,6 +56,11 @@ struct fake_dump {
     // What RTC memory said about a fault being recorded when the image's CRC was last asked for:
     // 1 or 0, or -1 when the record in RTC memory wasn't valid.
     int recording_at_crc = -1;
+    // The RTC timer and the uptime, in microseconds.
+    uint64_t rtc_us = 0;
+    int64_t uptime_us = 0;
+    // The wall-clock time that clock_config()'s clock returns.
+    std::optional<std::chrono::system_clock::time_point> wall;
 };
 
 // What RTC memory says about a fault being recorded: 1 or 0, or -1 when the record in RTC memory
@@ -97,6 +104,14 @@ size_t fake_panic_reason(std::span<char> out) {
     return n;
 }
 
+uint64_t fake_rtc_us() {
+    return s_fake.rtc_us;
+}
+
+int64_t fake_uptime_us() {
+    return s_fake.uptime_us;
+}
+
 // Restores ESP-IDF's reset source. The reset stays marked as taken for the rest of the boot, so
 // that later starts add nothing for it.
 void restore_source() {
@@ -113,6 +128,8 @@ void use_fake() {
         .image_crc = fake_crc,
         .summary = fake_summary,
         .panic_reason = fake_panic_reason,
+        .rtc_us = fake_rtc_us,
+        .uptime_us = fake_uptime_us,
     };
 }
 
@@ -183,6 +200,39 @@ pl::config reset_config() {
     return c;
 }
 
+void start_after(reset_reason reason, pl::config c = reset_config());
+
+// The config of reset_config(), with the boot count `boot`, and a wall clock that returns
+// s_fake.wall.
+pl::config clock_config(uint32_t boot) {
+    pl::config c = reset_config();
+    c.boot_count = boot;
+    c.wall_clock = [] { return s_fake.wall; };
+    return c;
+}
+
+// A wall-clock time to start from.
+const std::chrono::system_clock::time_point t0 =
+    std::chrono::sys_days{std::chrono::January / 1 / 2026} + std::chrono::hours(10);
+
+// Starts the boot that crashes, with boot count 5, after a power-on. At the start, the uptime is
+// 5 s, the RTC timer is 100 s and the wall clock is t0. Then it stops the log. The stop flushes,
+// which refreshes the time record with the same times.
+void start_crashing_boot() {
+    s_fake.uptime_us = 5'000'000;
+    s_fake.rtc_us = 100'000'000;
+    s_fake.wall = t0;
+    start_after(reset_reason::power_on, clock_config(5));
+    TEST_ASSERT_TRUE(pl::try_stop().has_value());
+}
+
+// Returns a fault's line as std::format writes it.
+std::string fault_line(const pl::fault& f) {
+    std::string line;
+    pl::detail::format_fault(f, [&line](std::string_view piece) { line.append(piece); });
+    return line;
+}
+
 // Starts once with a reset that adds nothing, then empties the log and the faults. That includes
 // the suppressed faults and both notes of which dump was taken: the one in RTC memory, and the one
 // in the fault slots, which a clear of the faults keeps. The partition is erased.
@@ -204,7 +254,7 @@ void start_clean() {
 }
 
 // Starts as if after a reset of `reason`, with the dump that s_fake holds.
-void start_after(reset_reason reason, pl::config c = reset_config()) {
+void start_after(reset_reason reason, pl::config c) {
     (void)pl::try_stop();
     s_fake.reason = reason;
     internal::rearm_reset();
@@ -270,6 +320,8 @@ pl::fault only_fault(std::string_view kind) {
 
 TEST_CASE("persistent_log start records a fault reset as a fault of its kind", "[persistent_log]") {
     start_clean();
+    // start_clean's start is the boot that crashes.
+    const uint32_t wake = internal::rtc().wake.wake;
     start_after(reset_reason::task_watchdog);
     const pl::fault f = only_fault("task_watchdog");
     // Without a dump, nothing more is known. The task is left empty too, because the task that
@@ -278,10 +330,11 @@ TEST_CASE("persistent_log start records a fault reset as a fault of its kind", "
     TEST_ASSERT_TRUE(f.task().empty());
     TEST_ASSERT_EQUAL_HEX32(0, f.exception_pc());
     TEST_ASSERT_EQUAL_size_t(0, f.frames().size());
-    // Start fills in what it knows now: this boot and wake, and the time since boot when start
-    // found the reset.
-    TEST_ASSERT_EQUAL_UINT32(3, f.boot());
-    TEST_ASSERT_EQUAL_UINT32(internal::rtc().wake.wake, f.wake());
+    // The fault has the boot and the wake of the boot that crashed. That boot's wall clock wasn't
+    // set.
+    TEST_ASSERT_TRUE(f.caused_reset());
+    TEST_ASSERT_TRUE(f.boot() == 3u);
+    TEST_ASSERT_TRUE(f.wake() == wake);
     TEST_ASSERT_FALSE(f.wall_time().has_value());
     const std::string all = read_all();
     TEST_ASSERT_EQUAL_size_t(1, occurrences(all, " E persistent_log: fault kind=task_watchdog\n"));
@@ -1206,4 +1259,223 @@ TEST_CASE(
     TEST_ASSERT_EQUAL_HEX32(0x40, internal::rtc().faults.reset_kinds);
     TEST_ASSERT_TRUE(pl::try_clear_faults().has_value());
     TEST_ASSERT_EQUAL_HEX32(0, internal::rtc().faults.reset_kinds);
+}
+
+// =============================================================================
+// When and where a reset fault occurred
+// =============================================================================
+
+TEST_CASE(
+    "persistent_log a reset fault has the boot and wake of the boot that crashed",
+    "[persistent_log]"
+) {
+    start_clean();
+    start_after(reset_reason::power_on, clock_config(5));
+    start_after(reset_reason::deep_sleep, clock_config(5));
+    TEST_ASSERT_EQUAL_UINT32(1, internal::rtc().wake.wake);
+    start_after(reset_reason::panic, clock_config(6));
+    const pl::fault f = only_fault("panic");
+    TEST_ASSERT_TRUE(f.caused_reset());
+    TEST_ASSERT_TRUE(f.boot() == 5u);
+    TEST_ASSERT_TRUE(f.wake() == 1u);
+    // The fault's entry in the log has the stamp of the boot that recorded the fault.
+    TEST_ASSERT_TRUE(read_all().contains("6.0 +"));
+
+    // A fault that record_fault records didn't cause a reset, and every value is known.
+    s_fake.wall = t0;
+    TEST_ASSERT_TRUE(pl::try_record_fault("pl_after").value_or(false));
+    const pl::fault g = faults().back();
+    TEST_ASSERT_TRUE(g.kind() == "pl_after");
+    TEST_ASSERT_FALSE(g.caused_reset());
+    TEST_ASSERT_TRUE(g.boot() == 6u);
+    TEST_ASSERT_TRUE(g.wake() == 0u);
+    TEST_ASSERT_TRUE(g.uptime().has_value());
+    TEST_ASSERT_TRUE(g.wall_time() == t0);
+    TEST_ASSERT_FALSE(fault_line(g).contains("reset="));
+}
+
+TEST_CASE(
+    "persistent_log a reset fault has the time of the reset that the RTC timer measures",
+    "[persistent_log]"
+) {
+    start_clean();
+    start_crashing_boot();
+    // This boot's uptime began 3 s after the last refresh, and it is 1 s now. The recording
+    // boot's wall clock doesn't stamp the fault.
+    s_fake.uptime_us = 1'000'000;
+    s_fake.rtc_us = 100'000'000 + 3'000'000 + 1'000'000;
+    s_fake.wall = t0 + std::chrono::hours(1);
+    start_after(reset_reason::panic, clock_config(6));
+    const pl::fault f = only_fault("panic");
+    TEST_ASSERT_TRUE(f.boot() == 5u);
+    TEST_ASSERT_TRUE(f.uptime() == std::chrono::milliseconds(8000));
+    TEST_ASSERT_TRUE(f.wall_time() == t0 + std::chrono::seconds(3));
+    // The fault's entry in the log has the recording boot's wall clock.
+    TEST_ASSERT_EQUAL_size_t(
+        1,
+        occurrences(read_all(), " 2026-01-01T11:00:00Z E persistent_log: fault kind=panic\n")
+    );
+}
+
+TEST_CASE("persistent_log a flush refreshes the time of the reset fault", "[persistent_log]") {
+    start_clean();
+    s_fake.uptime_us = 5'000'000;
+    s_fake.rtc_us = 100'000'000;
+    s_fake.wall = t0;
+    start_after(reset_reason::power_on, clock_config(5));
+    // A flush with nothing to write still refreshes the time record.
+    s_fake.uptime_us = 9'000'000;
+    s_fake.rtc_us = 104'000'000;
+    s_fake.wall = t0 + std::chrono::seconds(4);
+    TEST_ASSERT_TRUE(pl::try_flush().has_value());
+    const auto& t = internal::rtc().time;
+    TEST_ASSERT_TRUE(internal::valid(t));
+    TEST_ASSERT_EQUAL_UINT32(9'000'000, static_cast<uint32_t>(t.uptime_us.value()));
+    TEST_ASSERT_EQUAL_UINT32(104'000'000, static_cast<uint32_t>(t.rtc_us.value()));
+    TEST_ASSERT_EQUAL_UINT32(1, t.has_wall);
+    TEST_ASSERT_EQUAL_UINT32(0, t.sleeping);
+    TEST_ASSERT_TRUE(pl::try_stop().has_value());
+    // The reset is 2 s after the flush.
+    s_fake.uptime_us = 500'000;
+    s_fake.rtc_us = 104'000'000 + 2'000'000 + 500'000;
+    start_after(reset_reason::task_watchdog, clock_config(6));
+    const pl::fault f = only_fault("task_watchdog");
+    TEST_ASSERT_TRUE(f.uptime() == std::chrono::milliseconds(11000));
+    TEST_ASSERT_TRUE(f.wall_time() == t0 + std::chrono::seconds(6));
+}
+
+TEST_CASE(
+    "persistent_log a reset fault has no time when the RTC timer went back",
+    "[persistent_log]"
+) {
+    start_clean();
+    start_crashing_boot();
+    s_fake.uptime_us = 1'000'000;
+    s_fake.rtc_us = 50'000'000;
+    start_after(reset_reason::watchdog, clock_config(6));
+    const pl::fault f = only_fault("watchdog");
+    TEST_ASSERT_TRUE(f.boot() == 5u);
+    TEST_ASSERT_TRUE(f.wake() == 0u);
+    TEST_ASSERT_FALSE(f.uptime().has_value());
+    TEST_ASSERT_FALSE(f.wall_time().has_value());
+    const std::string line = fault_line(f);
+    TEST_ASSERT_TRUE(line.contains(" boot=5 wake=0 utc=none uptime=none "));
+}
+
+TEST_CASE(
+    "persistent_log a reset fault after a boot without the log has no boot, time or firmware",
+    "[persistent_log]"
+) {
+    start_clean();
+    start_crashing_boot();
+    // A boot that resets before it starts the log.
+    internal::begin_boot();
+    s_fake.uptime_us = 1'000'000;
+    s_fake.rtc_us = 110'000'000;
+    start_after(reset_reason::panic, clock_config(6));
+    const pl::fault f = only_fault("panic");
+    TEST_ASSERT_TRUE(f.caused_reset());
+    TEST_ASSERT_FALSE(f.boot().has_value());
+    TEST_ASSERT_FALSE(f.wake().has_value());
+    TEST_ASSERT_FALSE(f.uptime().has_value());
+    TEST_ASSERT_FALSE(f.wall_time().has_value());
+    TEST_ASSERT_TRUE(f.version().empty());
+    TEST_ASSERT_TRUE(std::ranges::all_of(f.elf_sha256(), [](std::byte b) {
+        return b == std::byte{0};
+    }));
+    const std::string line = fault_line(f);
+    TEST_ASSERT_TRUE(line.contains(" boot=none wake=none utc=none uptime=none version=\"\" "));
+    TEST_ASSERT_TRUE(line.contains(" elf=0000000000000000 "));
+    TEST_ASSERT_TRUE(line.ends_with(" reset=1"));
+
+    // With a dump of this build, the version and the ELF SHA-256 are this build's.
+    start_clean();
+    start_crashing_boot();
+    internal::begin_boot();
+    xtensa_dump(200);
+    start_after(reset_reason::panic, clock_config(6));
+    const pl::fault d = only_fault("panic");
+    TEST_ASSERT_TRUE(d.task() == "pl_task");
+    TEST_ASSERT_FALSE(d.boot().has_value());
+    const esp_app_desc_t* app = esp_app_get_description();
+    const std::string_view version(app->version, strnlen(app->version, sizeof app->version));
+    TEST_ASSERT_TRUE(d.version() == version);
+    TEST_ASSERT_EQUAL_MEMORY(app->app_elf_sha256, d.elf_sha256().data(), 8);
+}
+
+TEST_CASE(
+    "persistent_log a reset fault during deep sleep has no uptime",
+    "[persistent_log]"
+) {
+    start_clean();
+    start_crashing_boot();
+    // Deep sleep begins 1 s after the last refresh. The hook notes the sleep, and reads no clock.
+    s_fake.uptime_us = 6'000'000;
+    s_fake.rtc_us = 101'000'000;
+    internal::deep_sleep_hook();
+    const auto& t = internal::rtc().time;
+    TEST_ASSERT_TRUE(internal::valid(t));
+    TEST_ASSERT_EQUAL_UINT32(1, t.sleeping);
+    TEST_ASSERT_EQUAL_UINT32(5'000'000, static_cast<uint32_t>(t.uptime_us.value()));
+    TEST_ASSERT_EQUAL_UINT32(100'000'000, static_cast<uint32_t>(t.rtc_us.value()));
+    // A brownout 10 s into the sleep. The boot after it is 0.5 s into its uptime.
+    s_fake.uptime_us = 500'000;
+    s_fake.rtc_us = 101'000'000 + 10'000'000 + 500'000;
+    start_after(reset_reason::brownout, clock_config(6));
+    const pl::fault f = only_fault("brownout");
+    TEST_ASSERT_TRUE(f.boot() == 5u);
+    TEST_ASSERT_FALSE(f.uptime().has_value());
+    TEST_ASSERT_TRUE(f.wall_time() == t0 + std::chrono::seconds(11));
+
+    // The hook does nothing when the time record isn't valid.
+    internal::begin_boot();
+    internal::deep_sleep_hook();
+    TEST_ASSERT_FALSE(internal::valid(internal::rtc().time));
+}
+
+namespace {
+
+// Gives the identity record the version "pl-crashed-1.0" and an ELF SHA-256 that starts with
+// 123456789abcdef0, as if another firmware wrote it.
+void crashed_firmware() {
+    auto& id = internal::rtc().identity;
+    TEST_ASSERT_TRUE(internal::valid(id));
+    std::memset(id.version.data(), 0, sizeof id.version);
+    std::memcpy(id.version.data(), "pl-crashed-1.0", 14);
+    const std::array<uint8_t, 8> elf = {0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0};
+    std::memcpy(id.elf_sha256.data(), elf.data(), elf.size());
+    internal::seal(id);
+}
+
+} // namespace
+
+TEST_CASE(
+    "persistent_log a reset fault has the firmware that crashed",
+    "[persistent_log]"
+) {
+    start_clean();
+    start_crashing_boot();
+    crashed_firmware();
+    // A dump of the firmware that crashed is taken, whatever the case of its hex digits.
+    xtensa_dump(201);
+    s_fake.summary.elf_sha256 = {};
+    std::memcpy(s_fake.summary.elf_sha256.data(), "123456789ABCDEF0", 16);
+    start_after(reset_reason::panic, clock_config(6));
+    const pl::fault f = only_fault("panic");
+    TEST_ASSERT_TRUE(f.version() == "pl-crashed-1.0");
+    const std::array<uint8_t, 8> elf = {0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0};
+    TEST_ASSERT_EQUAL_MEMORY(elf.data(), f.elf_sha256().data(), 8);
+    TEST_ASSERT_TRUE(f.task() == "pl_task");
+    TEST_ASSERT_TRUE(fault_line(f).contains(" version=\"pl-crashed-1.0\" "));
+
+    // A dump of this build is not taken when another firmware crashed.
+    start_clean();
+    start_crashing_boot();
+    crashed_firmware();
+    xtensa_dump(202);
+    start_after(reset_reason::panic, clock_config(6));
+    const pl::fault g = only_fault("panic");
+    assert_no_dump(g);
+    TEST_ASSERT_TRUE(g.version() == "pl-crashed-1.0");
+    TEST_ASSERT_EQUAL_INT(1, s_fake.crc_reads);
 }

@@ -34,6 +34,7 @@ constexpr size_t at_layout = 4;
 constexpr size_t at_seq = 8;
 constexpr size_t at_boot = 12;
 constexpr size_t at_wake = 16;
+constexpr size_t at_flags = 20;
 constexpr size_t at_wall = 24;
 constexpr size_t at_uptime = 32;
 constexpr size_t at_context_size = 36;
@@ -60,6 +61,15 @@ static_assert(at_reserved == 364 && at_header_crc == 508);
 static_assert(at_exception_pc % 4 == 0 && at_frames % 4 == 0 && at_wall % 8 == 0);
 static_assert(at_has_dump_crc % 4 == 0 && at_dump_crc % 4 == 0);
 static_assert(fault_header_size % block_size == 0);
+
+// The bits of the flags field. Flags of 0 are those of a fault that did not cause a reset, with
+// every value known. The device writes the other bits as 0, and a decoder ignores them.
+// The fault caused a reset.
+constexpr uint32_t flag_caused_reset = 1u << 0;
+// The boot count and the wake count are not known. Their fields are 0.
+constexpr uint32_t flag_no_boot = 1u << 1;
+// The uptime is not known. Its field is 0.
+constexpr uint32_t flag_no_uptime = 1u << 2;
 
 // The size of the buffer that the context is copied through when it is written to or read from
 // flash.
@@ -143,8 +153,15 @@ idfxx::result<decoded> read_header(const sector_store& store, size_t offset, siz
     d.valid = true;
     auto& e = fault_access::fields(d.entry);
     e.seq = get_u32(&h[at_seq]);
-    e.boot = get_u32(&h[at_boot]);
-    e.wake = get_u32(&h[at_wake]);
+    const uint32_t flags = get_u32(&h[at_flags]);
+    e.caused_reset = (flags & flag_caused_reset) != 0;
+    if ((flags & flag_no_boot) != 0) {
+        e.boot.reset();
+        e.wake.reset();
+    } else {
+        e.boot = get_u32(&h[at_boot]);
+        e.wake = get_u32(&h[at_wake]);
+    }
     auto wall = static_cast<int64_t>(get_u64(&h[at_wall]));
     // A clock that counts in nanoseconds spans only the years 1678 to 2262. A time that the clock
     // can't hold reads as no wall-clock time, rather than overflowing. This store never writes
@@ -155,7 +172,11 @@ idfxx::result<decoded> read_header(const sector_store& store, size_t offset, siz
     if (wall != no_wall && wall >= lowest.count() && wall <= highest.count()) {
         e.wall = std::chrono::sys_seconds(std::chrono::seconds(wall));
     }
-    e.uptime = std::chrono::milliseconds(get_u32(&h[at_uptime]));
+    if ((flags & flag_no_uptime) != 0) {
+        e.uptime.reset();
+    } else {
+        e.uptime = std::chrono::milliseconds(get_u32(&h[at_uptime]));
+    }
     uint32_t size = get_u32(&h[at_context_size]);
     // The size is larger than the slot's room only when the store was opened with a different
     // slot size from the one that the entry was written with. Return only what the slot holds,
@@ -647,6 +668,9 @@ fault_store::_put_entry(std::string_view kind, const fault_input& f, fault_conte
     }
     const auto frames = f.frames.first(std::min(f.frames.size(), max_fault_frames));
     const std::optional<uint32_t> dump_crc = f.dump_crc ? f.dump_crc : _last_dump_crc;
+    const bool has_boot = f.boot && f.wake;
+    const uint32_t flags = (f.caused_reset ? flag_caused_reset : 0) |
+        (has_boot ? 0 : flag_no_boot) | (f.uptime ? 0 : flag_no_uptime);
     const auto fill = [&](std::span<std::byte> block, size_t at) {
         std::ranges::fill(block, std::byte{0});
         const auto u16 = [&](size_t field, uint16_t v) {
@@ -668,12 +692,13 @@ fault_store::_put_entry(std::string_view kind, const fault_input& f, fault_conte
         give(magic, at_magic, block, at);
         u16(at_layout, fault_version);
         u32(at_seq, seq);
-        u32(at_boot, f.boot);
-        u32(at_wake, f.wake);
+        u32(at_boot, has_boot ? *f.boot : 0);
+        u32(at_wake, has_boot ? *f.wake : 0);
+        u32(at_flags, flags);
         std::array<std::byte, 8> w;
         put_u64(w.data(), static_cast<uint64_t>(wall));
         give(w, at_wall, block, at);
-        u32(at_uptime, clamp_ms(f.uptime));
+        u32(at_uptime, f.uptime ? clamp_ms(*f.uptime) : 0);
         u32(at_context_size, static_cast<uint32_t>(length));
         u32(at_context_crc, crc);
         text(at_kind, fault_kind_size, kind);
@@ -833,24 +858,36 @@ void detail::format_fault(
     // The line is at most 10 + 10 ("fault seq=" and the number), 6 + 92 (the kind, every byte
     // escaped), 6 + 10, 6 + 10, 5 + 20, 8 + 10, 10 + 124 + 1 (the version), 9 + 636 + 1 (the
     // detail), 5 + 16 (the ELF SHA-256), 7 + 60 + 1 (the task), 6 + 8 (the PC), 8 + 16 * 10 + 15
-    // (the frames), 9 + 10 and 10 characters. That is 1289 characters, which is within
-    // max_fault_line_size.
+    // (the frames), 9 + 10, 8 (" reset=1") and 10 (" damaged=1") characters. That is 1297
+    // characters, which is within max_fault_line_size. "none" in place of a number is shorter than
+    // the number's 10 digits.
     line_writer w(emit);
     w.put("fault seq=");
     w.number(f.sequence());
     w.put(" kind=");
     w.escaped(f.kind());
-    w.put(" boot=");
-    w.number(f.boot());
-    w.put(" wake=");
-    w.number(f.wake());
+    // Boot and wake are known or unknown together.
+    const auto boot = f.boot();
+    const auto wake = f.wake();
+    if (boot && wake) {
+        w.put(" boot=");
+        w.number(*boot);
+        w.put(" wake=");
+        w.number(*wake);
+    } else {
+        w.put(" boot=none wake=none");
+    }
     w.put(" utc=");
     const auto wall = f.wall_time();
     if (!wall || !put_utc(w, *wall)) {
         w.put("none");
     }
     w.put(" uptime=");
-    w.number(f.uptime().count());
+    if (const auto uptime = f.uptime()) {
+        w.number(uptime->count());
+    } else {
+        w.put("none");
+    }
     w.put(" version=\"");
     w.escaped(f.version());
     w.put("\" detail=\"");
@@ -870,6 +907,9 @@ void detail::format_fault(
     }
     w.put(" context=");
     w.number(f.context_size());
+    if (f.caused_reset()) {
+        w.put(" reset=1");
+    }
     if (f.damaged()) {
         w.put(" damaged=1");
     }
