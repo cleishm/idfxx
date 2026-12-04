@@ -41,8 +41,9 @@ don't fill the slots.
   occurrence of a fault that keeps happening. Later faults of the same kind are logged but not
   recorded, until `lift_suppression()` lifts the suppression
 - **Reset faults at start:** at the next start, a reset caused by a fault (such as a panic, a
-  watchdog or a brownout) is recorded as a fault. When a core dump is in flash, the fault also
-  includes the task, program counter and backtrace
+  watchdog or a brownout) is recorded as a fault, with the boot count, time and firmware of the
+  boot that crashed. When a core dump is in flash, the fault also includes the task, program
+  counter and backtrace
 - **Entry reads:** the app reads the log, its newest entries, or a fault's context, one entry at a
   time, with a range-based `for` loop or with `next()`. Each entry gives its boot count, wake
   count, uptime, wall-clock time and text. `entries(text)` and `next_entry()` split text that the
@@ -144,7 +145,7 @@ extern "C" void app_main() {
 A fault formatted with `std::format`:
 
 ```text
-fault seq=12 kind=panic boot=4 wake=0 utc=2026-11-20T10:31:02Z uptime=1234 version="1.2.0" detail="abort() was called at PC 0x42001234 on core 0" elf=3a5f09c2e1b04d77 task="main" pc=0x42001234 frames=0x42001234,0x42005678 context=5120
+fault seq=12 kind=panic boot=4 wake=0 utc=2026-11-20T10:31:02Z uptime=1234 version="1.2.0" detail="abort() was called at PC 0x42001234 on core 0" elf=3a5f09c2e1b04d77 task="main" pc=0x42001234 frames=0x42001234,0x42005678 context=5120 reset=1
 ```
 
 Entries in the log, as `std::format` writes them:
@@ -232,7 +233,7 @@ idfxx::result<void> send_this_boot(uint32_t boot_count) {
 | `read_faults()` → `fault_reader` | Steps through the stored faults, oldest first: each fault's header, then its context, either one entry at a time or as text. `for (const auto& f : faults)` or `next(f)` reads the faults. `for (const auto& e : faults.context())` or `next_context(e)` reads a context's entries, and `next_context_text(out)` reads it as text. |
 | `clear_faults()`, `fault_count()` | `clear_faults()` forgets the stored faults and the suppressed kinds. `fault_count()` returns the number of stored faults, which the log keeps in memory. |
 | `status()` → `log_status` | Returns the boot and wake counts, the sizes of the log, the fault slots and the RTC ring, the bytes waiting in RTC memory, the number of stored faults, and the counts of bytes written to flash, bytes lost and failed writes. |
-| `fault` | A fault read from storage: `sequence()`, `kind()`, `detail()`, `boot()`, `wake()`, `wall_time()`, `uptime()`, `version()`, `elf_sha256()`, `task()`, `exception_pc()`, `frames()`, `damaged()`, `context_size()`. |
+| `fault` | A fault read from storage: `sequence()`, `kind()`, `caused_reset()`, `detail()`, `boot()`, `wake()`, `wall_time()`, `uptime()`, `version()`, `elf_sha256()`, `task()`, `exception_pc()`, `frames()`, `damaged()`, `context_size()`. `boot()`, `wake()` and `uptime()` return `std::optional`, which is empty only for a reset fault whose value isn't known. |
 | `std::format("{}", f)` | A `fault` as one line, at most `max_fault_line_size` characters. |
 | `config` | Storage, boot count, wall clock, writer, capture and fault slots. |
 | `writer_config` | The writer task's interval, wake threshold, stack and priority. |
@@ -373,14 +374,38 @@ as it was written is listed with `damaged()` set.
   `record_fault()` suppressed it. They never replace other kinds, and other kinds never replace
   them. Deep sleep and resets keep the suppressed kinds. A power cut, a start that finds them
   invalid, and `clear_faults()` forget them.
-- **Reset faults are stamped when `start()` finds them.** The first `start()` of a boot records a
+- **Reset faults are recorded when `start()` finds them.** The first `start()` of a boot records a
   reset caused by a fault (`panic`, `interrupt_watchdog`, `task_watchdog`, `watchdog`, `brownout`,
-  `power_glitch`, `cpu_lockup`) as a fault of that kind, with its repeats suppressed. The fault has
-  the boot, wake and time of that start. The lines in its context keep their own stamps. A reset
-  of the same kind again is a repeat, whatever its detail (for example, a second panic, at the
-  same place or another). A repeat only logs `W persistent_log: fault repeat kind=<kind> <detail>`,
-  until a reset that isn't caused by a fault. A deep-sleep wake adds nothing. Any other reset logs
+  `power_glitch`, `cpu_lockup`) as a fault of that kind, with its repeats suppressed. The fault's
+  `caused_reset()` is true. A reset of the same kind again is a repeat, whatever its detail (for
+  example, a second panic, at the same place or another). A repeat only logs
+  `W persistent_log: fault repeat kind=<kind> <detail>`, until a reset that isn't caused by a
+  fault. A deep-sleep wake adds nothing. Any other reset logs
   `I persistent_log: reset reason=<name>` and lifts the suppression of the reset faults' kinds.
+- **A reset fault has the boot that crashed.** Its boot count, wake count, version and ELF SHA-256
+  are those of the boot that crashed. Its uptime and wall-clock time are the time of the reset,
+  measured with the RTC timer. That time is a little after the fault itself. The difference is the
+  time that the panic handler takes, for example to write a core dump, and the time that the
+  bootloader takes to start the app. A larger app or secure boot makes it longer. In one
+  measurement on an ESP32-S3 with a 0.7 MB app, the difference was about 0.33 s without a core
+  dump, and about 0.43 s with a core dump to flash. The fault's entry in the log has the stamp of
+  the start that recorded it, and the lines in its context keep their own stamps.
+- **The log notes the time at each start and flush.** It keeps the uptime and the wall-clock time
+  in RTC memory at the end of each start that succeeds and at each flush. The writer task flushes
+  at least once per interval (5 s by default). Without a writer task, only the app's flushes note
+  the time. A reset fault's wall-clock time is the time noted last, moved forward by the RTC timer.
+  As a result, a change to the wall clock after the last note does not reach the fault. If the
+  clock was not set at the last note, for example before the first SNTP sync, the fault's
+  wall-clock time is unknown.
+- **Some values of a reset fault can be unknown.** `boot()`, `wake()`, `uptime()` and
+  `wall_time()` then return `std::nullopt`, and `std::format` writes `none`:
+  - Every value is unknown when RTC memory was lost, or when the boot that crashed didn't start
+    the log. The version is then empty and the ELF SHA-256 is zero, unless the fault took
+    information from a core dump of the running build.
+  - The uptime and the wall-clock time are unknown when the RTC timer was reset.
+  - The uptime is unknown when the fault reset the device during deep sleep. It is also unknown
+    when ESP-IDF rejected a deep sleep (`esp_deep_sleep_try_to_start`) and the fault reset the
+    device before the next flush.
 - **A reset during a fault record is not recorded.** While `record_fault()` or `start()` records
   a fault, RTC memory notes that a fault is being recorded. A reset during the record, such as a
   panic or a watchdog reset that the record causes, leaves the note set. The next `start()` finds
@@ -394,17 +419,19 @@ as it was written is listed with `damaged()` set.
   backtrace from the core dump. On ESP-IDF 5.5, the core dump must use the ELF format
   (`CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF`, the default). From ESP-IDF 6.0, ELF is the only format.
   On RISC-V, the backtrace holds only the PC and return address. The dump is used only if it is
-  complete, comes from the running build, and has not been used before. The log remembers the last
-  dump it used in the fault store in flash, so this holds across a power cycle and a clear of the
-  faults. The fault's detail is the panic reason (an abort's or the task watchdog's). Without a
-  panic reason, the detail is the exception's cause and address, and for a panic also its PC
-  (`exccause=28 excvaddr=0x00000000 pc=0x42001234`, or on RISC-V `mcause=… mtval=… pc=…`). The
-  dump is never erased. Both the fault store in flash and RTC memory record that the dump has been
-  used. A dump whose fault was suppressed as a repeat is recorded only in RTC memory. After RTC
-  memory is lost (a power cycle), a later panic or watchdog reset that wrote no new dump can take
-  its details from that dump. The same can happen after RTC memory is lost if the fault store holds
-  no entry. That is the case when the fault store was never written, when it was erased, or when it
-  has a single slot and power was cut while that slot was rewritten.
+  complete, comes from the firmware that crashed, and has not been used before. When the log
+  doesn't know the firmware that crashed, the dump must come from the running build. The log
+  remembers the last dump it used in the fault store in flash, so this holds across a power cycle
+  and a clear of the faults. The fault's detail is the panic reason (an abort's or the task
+  watchdog's). Without a panic reason, the detail is the exception's cause and address, and for a
+  panic also its PC (`exccause=28 excvaddr=0x00000000 pc=0x42001234`, or on RISC-V
+  `mcause=… mtval=… pc=…`). The dump is never erased. Both the fault store in flash and RTC
+  memory record that the dump has been used. A dump whose fault was suppressed as a repeat is
+  recorded only in RTC memory. After RTC memory is lost (a power cycle), a later panic or watchdog
+  reset that wrote no new dump can take its details from that dump. The same can happen after RTC
+  memory is lost if the fault store holds no entry. That is the case when the fault store was never
+  written, when it was erased, or when it has a single slot and power was cut while that slot was
+  rewritten.
 - **Put the `coredump` partition in flash that can be mapped.** The log reads the dump's summary
   and panic reason through a memory mapping of the `coredump` partition. ESP-IDF's
   `esp_core_dump_get_summary()` and `esp_core_dump_get_panic_reason()` map the partition with

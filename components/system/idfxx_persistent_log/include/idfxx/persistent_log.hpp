@@ -1328,20 +1328,23 @@ private:
  *   `brownout`, `power_glitch` or `cpu_lockup`, as `idfxx::reset_reason` names them) is recorded
  *   as a fault of that kind, with its repeats suppressed (see @ref suppress_repeats). Another reset
  *   of the same kind, whatever its detail, is then only a repeat, until a reset that isn't a fault.
- *   The fault's boot count, wake count and times are those of the start that found the reset. The
- *   lines in its context keep their own stamps.
+ *   The fault's boot count, wake count, times, version and ELF SHA-256 are those of the boot that
+ *   crashed (see @ref fault::caused_reset). The log keeps them in RTC memory at each start and
+ *   flush. The fault's entry in the log has the stamp of this start. The lines in the fault's
+ *   context keep their own stamps.
  *   After a panic or a watchdog reset, the fault can also take information from a core dump, if
  *   the app stores core dumps in flash (`CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH`). On ESP-IDF 5.5,
  *   the core dump must use the ELF format (`CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF`, the default).
- *   From ESP-IDF 6.0, ELF is the only format. The dump must be complete, from this build, and not
- *   used before. The log remembers the last dump it used in the fault store in flash, so this
- *   holds across a power cycle and a clear of the faults. The fault then takes its task, program
- *   counter and backtrace from the dump (on RISC-V, the program counter and return address). The
- *   dump also provides the fault's detail, which is the panic reason if there is one (an abort's
- *   or the task watchdog's). Otherwise, the detail is the exception's cause and address, and for a
- *   panic also its program counter (`exccause=<n> excvaddr=0x<hex> pc=0x<hex>`, or on RISC-V
- *   `mcause=0x<hex> mtval=0x<hex> pc=0x<hex>`). The dump is left in flash, and both the fault
- *   store in flash and RTC memory record that it has been used.
+ *   From ESP-IDF 6.0, ELF is the only format. The dump must be complete, from the firmware that
+ *   crashed, and not used before. When the log doesn't know the firmware that crashed, the dump
+ *   must be from this build. The log remembers the last dump it used in the fault store in flash,
+ *   so this holds across a power cycle and a clear of the faults. The fault then takes its task,
+ *   program counter and backtrace from the dump (on RISC-V, the program counter and return
+ *   address). The dump also provides the fault's detail, which is the panic reason if there is one
+ *   (an abort's or the task watchdog's). Otherwise, the detail is the exception's cause and
+ *   address, and for a panic also its program counter (`exccause=<n> excvaddr=0x<hex> pc=0x<hex>`,
+ *   or on RISC-V `mcause=0x<hex> mtval=0x<hex> pc=0x<hex>`). The dump is left in flash, and both
+ *   the fault store in flash and RTC memory record that it has been used.
  *   A dump whose fault was suppressed as a repeat is recorded only in RTC memory. After RTC memory
  *   is lost (a power cycle), a later panic or watchdog reset that wrote no new dump can take its
  *   details from that dump. The same can happen after RTC memory is lost if the fault store holds
@@ -1423,20 +1426,23 @@ void start(config cfg = {});
  *   `brownout`, `power_glitch` or `cpu_lockup`, as `idfxx::reset_reason` names them) is recorded
  *   as a fault of that kind, with its repeats suppressed (see @ref suppress_repeats). Another reset
  *   of the same kind, whatever its detail, is then only a repeat, until a reset that isn't a fault.
- *   The fault's boot count, wake count and times are those of the start that found the reset. The
- *   lines in its context keep their own stamps.
+ *   The fault's boot count, wake count, times, version and ELF SHA-256 are those of the boot that
+ *   crashed (see @ref fault::caused_reset). The log keeps them in RTC memory at each start and
+ *   flush. The fault's entry in the log has the stamp of this start. The lines in the fault's
+ *   context keep their own stamps.
  *   After a panic or a watchdog reset, the fault can also take information from a core dump, if
  *   the app stores core dumps in flash (`CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH`). On ESP-IDF 5.5,
  *   the core dump must use the ELF format (`CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF`, the default).
- *   From ESP-IDF 6.0, ELF is the only format. The dump must be complete, from this build, and not
- *   used before. The log remembers the last dump it used in the fault store in flash, so this
- *   holds across a power cycle and a clear of the faults. The fault then takes its task, program
- *   counter and backtrace from the dump (on RISC-V, the program counter and return address). The
- *   dump also provides the fault's detail, which is the panic reason if there is one (an abort's
- *   or the task watchdog's). Otherwise, the detail is the exception's cause and address, and for a
- *   panic also its program counter (`exccause=<n> excvaddr=0x<hex> pc=0x<hex>`, or on RISC-V
- *   `mcause=0x<hex> mtval=0x<hex> pc=0x<hex>`). The dump is left in flash, and both the fault
- *   store in flash and RTC memory record that it has been used.
+ *   From ESP-IDF 6.0, ELF is the only format. The dump must be complete, from the firmware that
+ *   crashed, and not used before. When the log doesn't know the firmware that crashed, the dump
+ *   must be from this build. The log remembers the last dump it used in the fault store in flash,
+ *   so this holds across a power cycle and a clear of the faults. The fault then takes its task,
+ *   program counter and backtrace from the dump (on RISC-V, the program counter and return
+ *   address). The dump also provides the fault's detail, which is the panic reason if there is one
+ *   (an abort's or the task watchdog's). Otherwise, the detail is the exception's cause and
+ *   address, and for a panic also its program counter (`exccause=<n> excvaddr=0x<hex> pc=0x<hex>`,
+ *   or on RISC-V `mcause=0x<hex> mtval=0x<hex> pc=0x<hex>`). The dump is left in flash, and both
+ *   the fault store in flash and RTC memory record that it has been used.
  *   A dump whose fault was suppressed as a repeat is recorded only in RTC memory. After RTC memory
  *   is lost (a power cycle), a later panic or watchdog reset that wrote no new dump can take its
  *   details from that dump. The same can happen after RTC memory is lost if the fault store holds
@@ -1919,11 +1925,14 @@ inline constexpr size_t max_fault_frames = 16;
 // What a fault holds.
 struct fault_fields {
     uint32_t seq = 0;
-    uint32_t boot = 0;
-    uint32_t wake = 0;
+    // Empty only for a fault that a reset caused, when the value is not known. Boot and wake are
+    // known or unknown together.
+    std::optional<uint32_t> boot{0};
+    std::optional<uint32_t> wake{0};
     std::optional<std::chrono::sys_seconds> wall;
-    std::chrono::milliseconds uptime{0};
+    std::optional<std::chrono::milliseconds> uptime{std::chrono::milliseconds{0}};
     uint32_t context_size = 0;
+    bool caused_reset = false;
     bool damaged = false;
     // NUL-terminated.
     std::array<char, fault_kind_size> kind{};
@@ -1959,13 +1968,16 @@ void format_fault(const fault& f, idfxx::detail::function_ref<void(std::string_v
  * @code{.unparsed}
  * fault seq=12 kind=panic boot=4 wake=17 utc=2026-11-20T10:31:02Z uptime=1234 version="1.2.0"
  * detail="LoadProhibited" elf=3a5f09c2e1b04d77 task="main" pc=0x42001234
- * frames=0x42001234,0x42005678 context=5120
+ * frames=0x42001234,0x42005678 context=5120 reset=1
  * @endcode
  * In this line:
+ * - `boot=none wake=none` is written when the boot and wake counts are not known.
  * - `utc=none` is written when the fault has no wall-clock time, or one outside the years 0 to
  *   9999.
+ * - `uptime=none` is written when the uptime is not known.
  * - `elf` is the stored bytes of the ELF file's SHA-256, in hex.
  * - `frames` is left out when there are no frames.
+ * - ` reset=1` is added when the fault caused a reset (see @ref fault::caused_reset).
  * - ` damaged=1` is added at the end when the fault's context is damaged.
  * - The version, detail and task name are quoted. `"` and `\` are escaped by a backslash, and
  *   newlines, tabs and other control characters are written as `\n`, `\r`, `\t` or `\xHH`, so
@@ -1987,15 +1999,46 @@ public:
     /** @brief Returns the fault's sequence number: one more than that of the previous fault. */
     [[nodiscard]] uint32_t sequence() const noexcept { return _f.seq; }
 
-    /** @brief Returns the boot count when the fault occurred. */
-    [[nodiscard]] uint32_t boot() const noexcept { return _f.boot; }
-
-    /** @brief Returns the wake count within the boot when the fault occurred. */
-    [[nodiscard]] uint32_t wake() const noexcept { return _f.wake; }
+    /**
+     * @brief Returns the boot count when the fault occurred.
+     *
+     * For a fault that caused a reset (see @ref caused_reset), it is the boot count of the boot
+     * that crashed. It is not known when RTC memory was lost, or when the boot that crashed did
+     * not start the log.
+     *
+     * @return The boot count, or `std::nullopt` when it is not known. It is known for every fault
+     *         that did not cause a reset.
+     */
+    [[nodiscard]] std::optional<uint32_t> boot() const noexcept { return _f.boot; }
 
     /**
-     * @brief Returns the wall-clock time when the fault occurred, to the second, or `std::nullopt`
-     *        if the clock wasn't set.
+     * @brief Returns the wake count within the boot when the fault occurred.
+     *
+     * For a fault that caused a reset (see @ref caused_reset), it is the wake count of the boot
+     * that crashed. It is known exactly when @ref boot is known.
+     *
+     * @return The wake count, or `std::nullopt` when it is not known.
+     */
+    [[nodiscard]] std::optional<uint32_t> wake() const noexcept { return _f.wake; }
+
+    /**
+     * @brief Returns the wall-clock time when the fault occurred, to the second.
+     *
+     * For a fault that caused a reset (see @ref caused_reset), it is the time of the reset,
+     * measured with the RTC timer. That time is a little after the fault itself. The difference is
+     * the time that the panic handler takes, for example to write a core dump, and the time that
+     * the bootloader takes to start the app. A larger app or secure boot makes it longer. In one
+     * measurement on an ESP32-S3 with a 0.7 MB app, the difference was about 0.33 s without a core
+     * dump, and about 0.43 s with a core dump to flash. The time is not known when RTC memory was
+     * lost, when the boot that crashed did not start the log, or when the RTC timer was reset.
+     *
+     * The log notes the wall-clock time at the end of each start that succeeds and at each flush.
+     * The fault's time is the time noted last, moved forward by the RTC timer. As a result, a
+     * change to the wall clock after the last note does not reach the fault. If the clock was not
+     * set at the last note, the time is not known.
+     *
+     * @return The wall-clock time, or `std::nullopt` if the clock wasn't set or the time is not
+     *         known.
      */
     [[nodiscard]] std::optional<std::chrono::sys_seconds> wall_time() const noexcept {
         return _f.wall;
@@ -2004,24 +2047,61 @@ public:
     /**
      * @brief Returns the time since the boot or the deep-sleep wake when the fault occurred, up to
      *        about 49 days.
+     *
+     * For a fault that caused a reset (see @ref caused_reset), it is the time of the reset,
+     * measured with the RTC timer. That time is a little after the fault itself, as for
+     * @ref wall_time. It is not known when RTC memory was lost, when the boot that crashed did not
+     * start the log, when the RTC timer was reset, or when the fault reset the device during deep
+     * sleep. It is also not known when ESP-IDF rejected a deep sleep
+     * (`esp_deep_sleep_try_to_start`) and the fault reset the device before the next flush.
+     *
+     * @return The uptime, or `std::nullopt` when it is not known. It is known for every fault that
+     *         did not cause a reset.
      */
-    [[nodiscard]] std::chrono::milliseconds uptime() const noexcept { return _f.uptime; }
+    [[nodiscard]] std::optional<std::chrono::milliseconds> uptime() const noexcept {
+        return _f.uptime;
+    }
 
     /** @brief Returns what kind of fault it was, such as `panic`. */
     [[nodiscard]] std::string_view kind() const noexcept { return _f.kind.data(); }
 
+    /**
+     * @brief Returns true for a fault that @ref start recorded from the reset that caused the boot.
+     *
+     * The reset is one that a fault causes, such as a panic, a watchdog reset or a brownout. The
+     * fault's boot count, wake count, times, version and ELF SHA-256 are those of the boot that
+     * crashed. A fault that @ref record_fault recorded returns false.
+     *
+     * @return True if the fault caused a reset.
+     */
+    [[nodiscard]] bool caused_reset() const noexcept { return _f.caused_reset; }
+
     /** @brief Returns the short description recorded with the fault; it may be empty. */
     [[nodiscard]] std::string_view detail() const noexcept { return _f.detail.data(); }
 
-    /** @brief Returns the firmware version that recorded the fault; empty when not known. */
+    /**
+     * @brief Returns the version of the firmware in which the fault occurred; empty when not
+     *        known.
+     *
+     * For a fault that caused a reset (see @ref caused_reset), it is the version of the firmware
+     * that crashed. After a rollback, that firmware is not the firmware that recorded the fault.
+     * When the firmware that crashed is not known, the version is empty, unless the fault took
+     * information from a core dump. The dump is then from the firmware that recorded the fault,
+     * and the version is that firmware's.
+     */
     [[nodiscard]] std::string_view version() const noexcept { return _f.version.data(); }
 
     /** @brief Returns the name of the task in which the fault occurred; empty when not known. */
     [[nodiscard]] std::string_view task() const noexcept { return _f.task.data(); }
 
     /**
-     * @brief Returns the leading bytes of the SHA-256 of the ELF file of the firmware that
-     *        recorded the fault, to match the fault to its build; zero when not known.
+     * @brief Returns the leading bytes of the SHA-256 of the ELF file of the firmware in which the
+     *        fault occurred, to match the fault to its build; zero when not known.
+     *
+     * For a fault that caused a reset (see @ref caused_reset), it is the ELF file of the firmware
+     * that crashed. When that firmware is not known, the bytes are zero, unless the fault took
+     * information from a core dump. The dump is then from the firmware that recorded the fault,
+     * and the bytes are that firmware's.
      */
     [[nodiscard]] idfxx::byte_view elf_sha256() const noexcept { return _f.elf_sha256; }
 

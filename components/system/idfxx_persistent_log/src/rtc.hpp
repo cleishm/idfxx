@@ -7,9 +7,11 @@
 // as a reset or a power-on would.
 
 #include "fault_memory.hpp"
+#include "idfxx/persistent_log.hpp"
 #include "line_ring.hpp"
 #include "sdkconfig.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -61,18 +63,19 @@ struct wake_record {
     uint32_t crc;
 };
 
-/// A 64-bit count, held as two words so that a record holds only words.
+/// A 64-bit count or time, held as two words so that a record holds only words.
 struct count_words {
     uint32_t low;
     uint32_t high;
 
     [[nodiscard]] uint64_t value() const noexcept { return (uint64_t{high} << 32) | low; }
 
-    void add(uint64_t n) noexcept {
-        const uint64_t v = value() + n;
+    void set(uint64_t v) noexcept {
         low = static_cast<uint32_t>(v);
         high = static_cast<uint32_t>(v >> 32);
     }
+
+    void add(uint64_t n) noexcept { set(value() + n); }
 };
 
 /// The counts that status() reports, since the wake count was last cleared. check_rtc clears them
@@ -125,12 +128,55 @@ struct fault_record {
     uint32_t crc;
 };
 
+/// The boot and the firmware that wrote the time record. Each start that succeeds writes it, at its
+/// end. The time record is held apart from it, because the time record changes at every flush. A
+/// reset in the middle of a change to the time record then leaves this record valid. check_rtc
+/// doesn't handle it or the time record (see begin_boot()).
+struct identity_record {
+    static constexpr uint32_t record_magic = 0x31494c50; // "PLI1"
+
+    uint32_t magic;
+    // The boot count and the wake count of the start.
+    uint32_t boot;
+    uint32_t wake;
+    // The firmware version, NUL-padded. It is NUL-terminated only when it is shorter than the
+    // field.
+    std::array<uint32_t, detail::fault_version_size / 4> version;
+    // The leading bytes of the SHA-256 of the firmware's ELF file, as a fault stores them.
+    std::array<uint32_t, detail::fault_elf_sha256_size / 4> elf_sha256;
+    // The CRC of the words before it.
+    uint32_t crc;
+};
+
+/// The time of the last refresh, at each start and at the end of each flush, and whether the device
+/// went into deep sleep after it. A start after a fault reset measures the time from the refresh to
+/// the reset with the RTC timer.
+struct time_record {
+    static constexpr uint32_t record_magic = 0x31544c50; // "PLT1"
+
+    uint32_t magic;
+    // The time since the boot or the deep-sleep wake, in microseconds.
+    count_words uptime_us;
+    // The RTC timer, in microseconds.
+    count_words rtc_us;
+    // Whether wall_us holds the wall-clock time.
+    uint32_t has_wall;
+    // The wall-clock time, in microseconds since 1970-01-01T00:00:00Z, as a signed value.
+    count_words wall_us;
+    // 1 when the device went into deep sleep after the refresh.
+    uint32_t sleeping;
+    // The CRC of the words before it.
+    uint32_t crc;
+};
+
 /// The records, in RTC memory.
 struct rtc_state {
     hint_record hint;
     wake_record wake;
     fault_record faults;
     counter_record counters;
+    identity_record identity;
+    time_record time;
 };
 
 // A dynamic initializer would wipe them on every boot.
@@ -139,6 +185,9 @@ static_assert(std::has_unique_object_representations_v<hint_record>);
 static_assert(std::has_unique_object_representations_v<wake_record>);
 static_assert(std::has_unique_object_representations_v<fault_record>);
 static_assert(std::has_unique_object_representations_v<counter_record>);
+static_assert(std::has_unique_object_representations_v<identity_record>);
+static_assert(std::has_unique_object_representations_v<time_record>);
+static_assert(detail::fault_version_size % 4 == 0 && detail::fault_elf_sha256_size % 4 == 0);
 static_assert(check_fault_memory<CONFIG_IDFXX_PERSISTENT_LOG_SUPPRESSED_FAULTS>());
 
 /// The CRC of a record's words before its `crc`.
@@ -174,6 +223,14 @@ inline bool valid(const counter_record& r) noexcept {
     return sealed(r);
 }
 
+inline bool valid(const identity_record& r) noexcept {
+    return sealed(r);
+}
+
+inline bool valid(const time_record& r) noexcept {
+    return sealed(r) && r.has_wall <= 1 && r.sleeping <= 1;
+}
+
 inline bool valid(const fault_record& r) noexcept {
     return sealed(r) && r.has_core_dump_crc <= 1 && r.recording <= 1 &&
         r.reset_kinds < (uint32_t{1} << fault_reset_count);
@@ -182,12 +239,28 @@ inline bool valid(const fault_record& r) noexcept {
 /// The service's records in RTC memory. The tests change them while the log is stopped.
 rtc_state& rtc() noexcept;
 
-/// Checks each record separately, and zeroes and seals any record that isn't valid. Then it counts
-/// the wake. After a wake from deep sleep, the count is one more than before. Otherwise, it is 0,
-/// and the counts in the counter record are cleared too. Start runs it once per boot, and the
-/// tests run it as a boot would.
+/// Checks each record other than the identity record and the time record separately, and zeroes
+/// and seals any of them that isn't valid. Then it counts the wake. After a wake from deep sleep,
+/// the count is one more than before. Otherwise, it is 0, and the counts in the counter record are
+/// cleared too. Start runs it once per boot, and the tests run it as a boot would.
 ///
 /// @param deep_sleep_wake Whether the boot is a wake from deep sleep.
 void check_rtc(bool deep_sleep_wake) noexcept;
+
+/// Moves the identity record and the time record out of RTC memory, at the start of a boot. It
+/// copies each record into RAM, as the record of the previous boot or wake, if the record is valid.
+/// Otherwise, the copy is zeroes. Then it zeroes both records in RTC memory. As a result, a boot
+/// that resets before it starts the log leaves no records, and the next boot does not take a
+/// fault reset as that of an earlier boot. A static initializer runs it once per boot, before
+/// app_main. rearm_reset() runs it too, as a boot would.
+void begin_boot() noexcept;
+
+/// The hook that runs before deep sleep. If the time record is valid, it notes in the record that
+/// the device is going to sleep. It reads no clock. The hook runs with interrupts off and the
+/// other core stalled, and on ESP-IDF 5.5 the stalled core can hold the RTC timer's lock. The wall
+/// clock may block. The record keeps the time of its last refresh, which gives the same wall-clock
+/// time for a later fault reset as a refresh here would. Start registers it once per boot. The
+/// tests call it as deep sleep would.
+void deep_sleep_hook() noexcept;
 
 } // namespace idfxx::persistent_log::internal

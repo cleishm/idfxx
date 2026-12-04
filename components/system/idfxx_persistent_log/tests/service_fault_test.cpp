@@ -11,6 +11,7 @@
 #include "../src/rtc.hpp"
 #include "../src/sector_store.hpp"
 #include "counting_store.hpp"
+#include "entry_helpers.hpp"
 #include "idfxx/persistent_log"
 #include "test_cleanup.hpp"
 #include "unity.h"
@@ -20,7 +21,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <esp_app_desc.h>
 #include <esp_rom_crc.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -241,15 +241,17 @@ TEST_CASE("persistent_log record_fault keeps what it was, when and where", "[per
     const auto& f = got[0].fault;
     TEST_ASSERT_TRUE(f.kind() == "pl_fields");
     TEST_ASSERT_TRUE(f.detail() == std::string(159, 'd'));
-    TEST_ASSERT_EQUAL_UINT32(7, f.boot());
-    TEST_ASSERT_EQUAL_UINT32(internal::rtc().wake.wake, f.wake());
+    // A fault that record_fault records didn't cause a reset, and every value is known.
+    TEST_ASSERT_FALSE(f.caused_reset());
+    TEST_ASSERT_TRUE(f.boot().has_value() && f.wake().has_value() && f.uptime().has_value());
+    TEST_ASSERT_EQUAL_UINT32(7, *f.boot());
+    TEST_ASSERT_EQUAL_UINT32(internal::rtc().wake.wake, *f.wake());
     TEST_ASSERT_TRUE(f.wall_time() == fixed_clock());
     TEST_ASSERT_TRUE(f.task() == pcTaskGetName(nullptr));
-    const esp_app_desc_t* app = esp_app_get_description();
-    const std::string_view version(app->version, strnlen(app->version, sizeof app->version));
-    TEST_ASSERT_TRUE(f.version() == version);
+    const auto build = pl::testing::this_build();
+    TEST_ASSERT_TRUE(f.version() == build.version);
     TEST_ASSERT_EQUAL_size_t(8, f.elf_sha256().size());
-    TEST_ASSERT_EQUAL_MEMORY(app->app_elf_sha256, f.elf_sha256().data(), 8);
+    TEST_ASSERT_EQUAL_MEMORY(build.elf_sha256.data(), f.elf_sha256().data(), 8);
     TEST_ASSERT_EQUAL_HEX32(0, f.exception_pc());
     TEST_ASSERT_EQUAL_size_t(0, f.frames().size());
     TEST_ASSERT_FALSE(f.damaged());
@@ -257,7 +259,7 @@ TEST_CASE("persistent_log record_fault keeps what it was, when and where", "[per
     // The entry that record_fault logged is the last in the fault's context, and has the fault's
     // stamp.
     std::array<char, pl::max_prefix_size> st;
-    const size_t sn = pl::format_prefix(st, f.boot(), f.wake(), f.uptime(), f.wall_time());
+    const size_t sn = pl::format_prefix(st, *f.boot(), *f.wake(), *f.uptime(), f.wall_time());
     const std::string entry = std::string(st.data(), sn) +
         "E persistent_log: fault kind=pl_fields " + std::string(159, 'd');
     TEST_ASSERT_TRUE(last_line(got[0].context) == entry);
@@ -652,9 +654,9 @@ TEST_CASE("persistent_log fault context reads back the same as entries", "[persi
     pl::entry last;
     TEST_ASSERT_TRUE(pl::next_entry(rest, last));
     TEST_ASSERT_TRUE(last.text() == "E persistent_log: fault kind=pl_ctx_a detail");
-    TEST_ASSERT_EQUAL_UINT32(f.boot(), last.boot());
-    TEST_ASSERT_EQUAL_UINT32(f.wake(), last.wake());
-    TEST_ASSERT_TRUE(last.uptime() == f.uptime());
+    TEST_ASSERT_TRUE(f.boot() == last.boot());
+    TEST_ASSERT_TRUE(f.wake() == last.wake());
+    TEST_ASSERT_TRUE(f.uptime() == last.uptime());
     TEST_ASSERT_TRUE(last.wall_time() == f.wall_time());
 }
 

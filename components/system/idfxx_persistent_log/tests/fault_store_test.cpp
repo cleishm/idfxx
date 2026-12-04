@@ -4,9 +4,11 @@
 // Unit tests for idfxx_persistent_log's fault store, on a RAM sector store that follows the rules
 // of NOR flash. Small sectors and slots make the ring wrap after a few entries.
 
+#include "../src/bytes.hpp"
 #include "../src/fault_store.hpp"
 #include "../src/sector_store.hpp"
 #include "counting_store.hpp"
+#include "entry_helpers.hpp"
 #include "esp_rom_crc.h"
 #include "unity.h"
 
@@ -138,19 +140,6 @@ size_t count(const fault_store& faults) {
     return *n;
 }
 
-// Returns a fault's line as std::format writes it. Without std::format, it calls the code that
-// writes the line for std::format.
-std::string header_line(const fault& e) {
-#ifdef CONFIG_IDFXX_STD_FORMAT
-    std::string line = std::format("{}", e);
-#else
-    std::string line;
-    detail::format_fault(e, [&line](std::string_view piece) { line.append(piece); });
-#endif
-    TEST_ASSERT_LESS_OR_EQUAL_size_t(max_fault_line_size, line.size());
-    return line;
-}
-
 // The rest of the current entry's context, read in pieces of `chunk` bytes.
 std::string read_context(fault_store::reader& r, size_t chunk = 256) {
     std::string context;
@@ -180,7 +169,7 @@ std::optional<listed> next_listed(fault_store::reader& r) {
     if (!*more) {
         return std::nullopt;
     }
-    l.line = header_line(l.entry);
+    l.line = testing::header_line(l.entry);
     l.context = read_context(r);
     TEST_ASSERT_EQUAL_size_t(l.entry.context_size(), l.context.size());
     return l;
@@ -303,8 +292,9 @@ TEST_CASE("fault_store reads back every field, with 4 KiB sectors", "[persistent
         TEST_ASSERT_TRUE(e.kind() == "panic");
         TEST_ASSERT_TRUE(e.detail() == "LoadProhibited pc=0x42001234");
         TEST_ASSERT_TRUE(e.version() == "1.2.3");
-        TEST_ASSERT_EQUAL_UINT32(4, e.boot());
-        TEST_ASSERT_EQUAL_UINT32(17, e.wake());
+        TEST_ASSERT_TRUE(e.boot() == 4u);
+        TEST_ASSERT_TRUE(e.wake() == 17u);
+        TEST_ASSERT_FALSE(e.caused_reset());
         TEST_ASSERT_TRUE(e.wall_time().has_value());
         TEST_ASSERT_TRUE(
             *e.wall_time() ==
@@ -370,6 +360,98 @@ TEST_CASE("fault_store keeps the uptime within its field", "[persistent_log]") {
     auto got = list_all(faults);
     TEST_ASSERT_TRUE(got[0].entry.uptime() == 0ms);
     TEST_ASSERT_TRUE(got[1].entry.uptime() == std::chrono::milliseconds(0xFFFFFFFF));
+}
+
+// Returns the word at `at` in the slot header of slot `slot`, as stored.
+uint32_t header_word(const sector_store& store, size_t slot, size_t at) {
+    std::array<std::byte, 4> b;
+    TEST_ASSERT_TRUE(store.try_read(slot * small_slot + at, b).has_value());
+    return detail::get_u32(b.data());
+}
+
+TEST_CASE(
+    "fault_store keeps whether a fault caused a reset and its unknown values",
+    "[persistent_log]"
+) {
+    ram_sector_store store(small_sectors, small_sector);
+    auto faults = open_store(store);
+    // The boot is not known. The entry then keeps neither the boot nor the wake.
+    fault_input f = make_fault("panic");
+    f.caused_reset = true;
+    f.boot = std::nullopt;
+    record(faults, f);
+    // The uptime is not known.
+    f = make_fault("brownout");
+    f.caused_reset = true;
+    f.uptime = std::nullopt;
+    record(faults, f);
+    // Every value is known, and the fault caused a reset.
+    f = make_fault("watchdog");
+    f.caused_reset = true;
+    record(faults, f);
+    // Every value is known, and the fault didn't cause a reset.
+    record(faults, make_fault("pl_known"));
+
+    // The flags are at offset 20 of the slot header, and an unknown value's field is 0.
+    TEST_ASSERT_EQUAL_HEX32(0x3, header_word(store, 0, 20));
+    TEST_ASSERT_EQUAL_HEX32(0, header_word(store, 0, 12));
+    TEST_ASSERT_EQUAL_HEX32(0, header_word(store, 0, 16));
+    TEST_ASSERT_EQUAL_HEX32(0x5, header_word(store, 1, 20));
+    TEST_ASSERT_EQUAL_HEX32(0, header_word(store, 1, 32));
+    TEST_ASSERT_EQUAL_HEX32(0x1, header_word(store, 2, 20));
+    TEST_ASSERT_EQUAL_HEX32(0, header_word(store, 3, 20));
+
+    auto got = list_all(open_store(store));
+    TEST_ASSERT_EQUAL_size_t(4, got.size());
+    TEST_ASSERT_TRUE(got[0].entry.caused_reset());
+    TEST_ASSERT_FALSE(got[0].entry.boot().has_value());
+    TEST_ASSERT_FALSE(got[0].entry.wake().has_value());
+    TEST_ASSERT_TRUE(got[0].entry.uptime() == 1234ms);
+    assert_same(
+        "fault seq=0 kind=panic boot=none wake=none utc=2026-11-20T10:31:02Z uptime=1234 "
+        "version=\"1.2.3\" detail=\"detail\" elf=0000000000000000 task=\"\" pc=0x00000000 "
+        "context=0 reset=1",
+        got[0].line
+    );
+    TEST_ASSERT_TRUE(got[1].entry.caused_reset());
+    TEST_ASSERT_TRUE(got[1].entry.boot() == 4u);
+    TEST_ASSERT_TRUE(got[1].entry.wake() == 17u);
+    TEST_ASSERT_FALSE(got[1].entry.uptime().has_value());
+    assert_same(
+        "fault seq=1 kind=brownout boot=4 wake=17 utc=2026-11-20T10:31:02Z uptime=none "
+        "version=\"1.2.3\" detail=\"detail\" elf=0000000000000000 task=\"\" pc=0x00000000 "
+        "context=0 reset=1",
+        got[1].line
+    );
+    TEST_ASSERT_TRUE(got[2].entry.caused_reset());
+    TEST_ASSERT_TRUE(got[2].entry.boot() == 4u);
+    TEST_ASSERT_TRUE(got[2].entry.uptime() == 1234ms);
+    TEST_ASSERT_FALSE(got[3].entry.caused_reset());
+    TEST_ASSERT_TRUE(got[3].entry.boot() == 4u);
+    TEST_ASSERT_TRUE(got[3].entry.wake() == 17u);
+    TEST_ASSERT_TRUE(got[3].entry.uptime() == 1234ms);
+    TEST_ASSERT_FALSE(got[3].line.contains("reset="));
+
+    // A cleared entry's flags are 0. It goes in slot 0, after the four entries.
+    clear(faults);
+    TEST_ASSERT_EQUAL_HEX32(0, header_word(store, 0, 20));
+}
+
+TEST_CASE("fault_store ignores the flags that it doesn't know", "[persistent_log]") {
+    ram_sector_store store(small_sectors, small_sector);
+    auto h = slot_header("PFLT", 1, 0);
+    put_u32(h, 12, 4);
+    put_u32(h, 16, 17);
+    put_u32(h, 20, 0xFFFFFFF8);
+    put_u32(h, 32, 1234);
+    put_u32(h, 508, esp_rom_crc32_le(0, reinterpret_cast<const uint8_t*>(h.data()), 508));
+    put_slot_header(store, 0, h);
+    auto got = list_all(open_store(store));
+    TEST_ASSERT_EQUAL_size_t(1, got.size());
+    TEST_ASSERT_FALSE(got[0].entry.caused_reset());
+    TEST_ASSERT_TRUE(got[0].entry.boot() == 4u);
+    TEST_ASSERT_TRUE(got[0].entry.wake() == 17u);
+    TEST_ASSERT_TRUE(got[0].entry.uptime() == 1234ms);
 }
 
 TEST_CASE("fault_store cuts the version and detail to fit their fields", "[persistent_log]") {
@@ -1506,6 +1588,7 @@ fault longest_fault() {
     f.wake = 0xFFFFFFFF;
     f.uptime = std::chrono::milliseconds(0xFFFFFFFF);
     f.context_size = 0xFFFFFFFF;
+    f.caused_reset = true;
     f.damaged = true;
     f.wall = std::chrono::sys_days{std::chrono::December / 31 / 2200} + 23h + 59min + 59s;
     f.kind.fill('\x01');
@@ -1527,17 +1610,17 @@ fault longest_fault() {
 TEST_CASE("fault formats the longest line within max_fault_line_size", "[persistent_log]") {
     const fault e = longest_fault();
     TEST_ASSERT_EQUAL_size_t(max_fault_frames, e.frames().size());
-    std::string line = header_line(e);
-    TEST_ASSERT_EQUAL_size_t(1289, line.size());
+    std::string line = testing::header_line(e);
+    TEST_ASSERT_EQUAL_size_t(1297, line.size());
     TEST_ASSERT_TRUE(line.find("utc=2200-12-31T23:59:59Z") != std::string::npos);
-    TEST_ASSERT_TRUE(line.ends_with(",0xffffffff context=4294967295 damaged=1"));
+    TEST_ASSERT_TRUE(line.ends_with(",0xffffffff context=4294967295 reset=1 damaged=1"));
 }
 
 TEST_CASE("fault formats an empty fault", "[persistent_log]") {
     assert_same(
         "fault seq=0 kind= boot=0 wake=0 utc=none uptime=0 version=\"\" detail=\"\" "
         "elf=0000000000000000 task=\"\" pc=0x00000000 context=0",
-        header_line(fault())
+        testing::header_line(fault())
     );
 }
 
@@ -1546,7 +1629,7 @@ static_assert(std::formattable<fault, char>);
 
 TEST_CASE("fault formats into a buffer of max_fault_line_size", "[persistent_log]") {
     const fault e = longest_fault();
-    const std::string line = header_line(e);
+    const std::string line = testing::header_line(e);
     TEST_ASSERT_EQUAL_size_t(line.size(), std::formatted_size("{}", e));
     std::array<char, max_fault_line_size> buf;
     auto r = std::format_to_n(buf.data(), buf.size(), "{}", e);

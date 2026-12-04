@@ -114,16 +114,19 @@ struct fault_input {
     std::string_view detail;
     /// The firmware version. It is cut to 31 bytes.
     std::string_view version;
-    /// The boot count.
-    uint32_t boot = 0;
-    /// The wake count within the boot.
-    uint32_t wake = 0;
+    /// The boot count, or `std::nullopt` when it is not known. When the boot count or the wake
+    /// count is `std::nullopt`, the entry keeps neither.
+    std::optional<uint32_t> boot = 0;
+    /// The wake count within the boot, or `std::nullopt` when it is not known.
+    std::optional<uint32_t> wake = 0;
     /// The wall-clock time, or `std::nullopt` when the clock isn't set. The entry keeps it to the
     /// second.
     std::optional<std::chrono::system_clock::time_point> wall;
-    /// The time since the boot or the deep-sleep wake. The entry keeps it in milliseconds, up to
-    /// about 49 days.
-    std::chrono::milliseconds uptime{0};
+    /// The time since the boot or the deep-sleep wake, or `std::nullopt` when it is not known. The
+    /// entry keeps it in milliseconds, up to about 49 days.
+    std::optional<std::chrono::milliseconds> uptime = std::chrono::milliseconds{0};
+    /// Whether the fault caused a reset (see @ref fault::caused_reset).
+    bool caused_reset = false;
     /// The first bytes of the SHA-256 of the running app's ELF file, which match the entry to its
     /// firmware build. It is zero when not known.
     std::array<std::byte, fault_elf_sha256_size> elf_sha256{};
