@@ -14,7 +14,9 @@ then logs a few temperature readings.
   the console
 
 The example uses the exception-based API (`CONFIG_COMPILER_CXX_EXCEPTIONS=y` in
-`sdkconfig.defaults`).
+`sdkconfig.defaults`). It gives the main task a 4 KiB stack (`CONFIG_ESP_MAIN_TASK_STACK_SIZE`).
+In a debug build, reading and printing the log leaves about 500 bytes of the default 3584 bytes
+free, which is too little for code that you add to the example.
 
 On the first boot after the flash is erased, the stored log holds only the line with the reason for
 that boot's reset. On each later boot, the stored log also holds the lines that the earlier boots
