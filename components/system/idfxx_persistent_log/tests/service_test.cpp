@@ -2082,8 +2082,11 @@ TEST_CASE(
 ) {
     idfxx::test::run_after_each_test(stop_log);
     TEST_ASSERT_EQUAL(CONFIG_IDFXX_LOG_MAX_SINKS, fill_sinks());
-    // With every sink slot taken, start fails after it has started the writer task.
+    // With every sink slot taken, start fails after it has started the writer task. A boot whose
+    // start failed leaves no identity record, so a fault reset in it isn't stamped with this boot.
+    internal::begin_boot();
     TEST_ASSERT_TRUE(fails_with(pl::try_start(writer_config_of({})), idfxx::errc::invalid_state));
+    TEST_ASSERT_FALSE(internal::valid(internal::rtc().identity));
     TEST_ASSERT_TRUE(fails_with(pl::try_read_text(), idfxx::errc::invalid_state));
     TEST_ASSERT_TRUE(fails_with(pl::try_stop(), idfxx::errc::invalid_state));
     // Without capture, the log adds no sink.

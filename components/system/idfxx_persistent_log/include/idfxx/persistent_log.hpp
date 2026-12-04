@@ -2032,6 +2032,11 @@ public:
      * dump, and about 0.43 s with a core dump to flash. The time is not known when RTC memory was
      * lost, when the boot that crashed did not start the log, or when the RTC timer was reset.
      *
+     * The log notes the wall-clock time at the end of each start that succeeds and at each flush.
+     * The fault's time is the time noted last, moved forward by the RTC timer. As a result, a
+     * change to the wall clock after the last note does not reach the fault. If the clock was not
+     * set at the last note, the time is not known.
+     *
      * @return The wall-clock time, or `std::nullopt` if the clock wasn't set or the time is not
      *         known.
      */
@@ -2047,7 +2052,8 @@ public:
      * measured with the RTC timer. That time is a little after the fault itself, as for
      * @ref wall_time. It is not known when RTC memory was lost, when the boot that crashed did not
      * start the log, when the RTC timer was reset, or when the fault reset the device during deep
-     * sleep.
+     * sleep. It is also not known when ESP-IDF rejected a deep sleep
+     * (`esp_deep_sleep_try_to_start`) and the fault reset the device before the next flush.
      *
      * @return The uptime, or `std::nullopt` when it is not known. It is known for every fault that
      *         did not cause a reset.

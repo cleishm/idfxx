@@ -857,10 +857,6 @@ void register_sleep_hook() {
     s_boot = cfg.boot_count;
     s_wake = s_rtc.wake.wake;
     s_wall_clock = cfg.wall_clock;
-    // The identity is written before the time, so that a reset between the two leaves the boot
-    // and the firmware known.
-    write_identity();
-    refresh_time();
     s_log.emplace(std::move(*opened));
     s_rtc.hint.sector_size = static_cast<uint32_t>(sector_size);
     s_rtc.hint.size = static_cast<uint32_t>(log_bytes);
@@ -1889,6 +1885,15 @@ size_t esp_panic_reason(std::span<char>) {
     if (!s_reset_taken) {
         take_reset();
         s_reset_taken = true;
+    }
+    // The identity record is written only once start has succeeded. A failed start then leaves no
+    // identity, and a later fault reset in this boot is not stamped with it. The identity is
+    // written before the time, so that a reset between the two leaves the boot and the firmware
+    // known.
+    {
+        flash_lock lock;
+        write_identity();
+        refresh_time();
     }
     undo.disarm();
     return {};

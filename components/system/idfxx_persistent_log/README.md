@@ -388,16 +388,24 @@ as it was written is listed with `damaged()` set.
   time that the panic handler takes, for example to write a core dump, and the time that the
   bootloader takes to start the app. A larger app or secure boot makes it longer. In one
   measurement on an ESP32-S3 with a 0.7 MB app, the difference was about 0.33 s without a core
-  dump, and about 0.43 s with a core dump to flash. The log keeps these values in RTC memory at
-  each start and flush. The fault's entry in the log has the stamp of the start that recorded it,
-  and the lines in its context keep their own stamps.
+  dump, and about 0.43 s with a core dump to flash. The fault's entry in the log has the stamp of
+  the start that recorded it, and the lines in its context keep their own stamps.
+- **The log notes the time at each start and flush.** It keeps the uptime and the wall-clock time
+  in RTC memory at the end of each start that succeeds and at each flush. The writer task flushes
+  at least once per interval (5 s by default). Without a writer task, only the app's flushes note
+  the time. A reset fault's wall-clock time is the time noted last, moved forward by the RTC timer.
+  As a result, a change to the wall clock after the last note does not reach the fault. If the
+  clock was not set at the last note, for example before the first SNTP sync, the fault's
+  wall-clock time is unknown.
 - **Some values of a reset fault can be unknown.** `boot()`, `wake()`, `uptime()` and
   `wall_time()` then return `std::nullopt`, and `std::format` writes `none`:
   - Every value is unknown when RTC memory was lost, or when the boot that crashed didn't start
     the log. The version is then empty and the ELF SHA-256 is zero, unless the fault took
     information from a core dump of the running build.
   - The uptime and the wall-clock time are unknown when the RTC timer was reset.
-  - The uptime is unknown when the fault reset the device during deep sleep.
+  - The uptime is unknown when the fault reset the device during deep sleep. It is also unknown
+    when ESP-IDF rejected a deep sleep (`esp_deep_sleep_try_to_start`) and the fault reset the
+    device before the next flush.
 - **A reset during a fault record is not recorded.** While `record_fault()` or `start()` records
   a fault, RTC memory notes that a fault is being recorded. A reset during the record, such as a
   panic or a watchdog reset that the record causes, leaves the note set. The next `start()` finds
@@ -418,11 +426,12 @@ as it was written is listed with `damaged()` set.
   watchdog's). Without a panic reason, the detail is the exception's cause and address, and for a
   panic also its PC (`exccause=28 excvaddr=0x00000000 pc=0x42001234`, or on RISC-V
   `mcause=… mtval=… pc=…`). The dump is never erased. Both the fault store in flash and RTC
-  memory record that the dump has been used. A dump whose fault was suppressed as a repeat is recorded only in RTC memory. After RTC
-  memory is lost (a power cycle), a later panic or watchdog reset that wrote no new dump can take
-  its details from that dump. The same can happen after RTC memory is lost if the fault store holds
-  no entry. That is the case when the fault store was never written, when it was erased, or when it
-  has a single slot and power was cut while that slot was rewritten.
+  memory record that the dump has been used. A dump whose fault was suppressed as a repeat is
+  recorded only in RTC memory. After RTC memory is lost (a power cycle), a later panic or watchdog
+  reset that wrote no new dump can take its details from that dump. The same can happen after RTC
+  memory is lost if the fault store holds no entry. That is the case when the fault store was never
+  written, when it was erased, or when it has a single slot and power was cut while that slot was
+  rewritten.
 - **Put the `coredump` partition in flash that can be mapped.** The log reads the dump's summary
   and panic reason through a memory mapping of the `coredump` partition. ESP-IDF's
   `esp_core_dump_get_summary()` and `esp_core_dump_get_panic_reason()` map the partition with

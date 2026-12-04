@@ -621,8 +621,8 @@ The device writes the records at these times:
 - At every boot, before the app runs, the device copies both records into RAM, as the records of
   the previous boot or wake. It keeps a copy only if its record is valid. Then it sets both records
   to zeros. A boot that resets before it starts the log therefore leaves no records.
-- At every start, the device writes the identity record and then refreshes the time record, with
-  `sleeping` 0.
+- At the end of every start that succeeds, the device writes the identity record and then
+  refreshes the time record, with `sleeping` 0. A start that fails writes no identity record.
 - At the end of every flush, whether or not the flush wrote anything, the device refreshes the time
   record, with `sleeping` 0.
 - Before deep sleep, if the time record is valid, the device sets `sleeping` to 1. It changes no
@@ -640,9 +640,14 @@ is `origin` minus `rtc_us`:
   known.
 
 When `origin` is less than `rtc_us`, the RTC timer was reset, and neither time is known. When the
-identity copy is not valid, nothing about the boot that crashed is known. A core dump is then used
-only if it comes from the running firmware. Otherwise, a dump is used only if the start of the
-hex SHA-256 in the dump matches `elf_sha256`, in either case.
+identity copy is not valid, nothing about the boot that crashed is known.
+
+The device uses a core dump only if it comes from the firmware that crashed:
+
+- When the identity copy is valid, the start of the hex SHA-256 in the dump must match the copy's
+  `elf_sha256`.
+- When the identity copy is not valid, the hex SHA-256 in the dump must match the running
+  firmware's.
 
 The suppressed fault kinds hold the other suppressed kinds. They are
 `CONFIG_IDFXX_PERSISTENT_LOG_SUPPRESSED_FAULTS` pairs of `kind` and `order`, then `next_order`.

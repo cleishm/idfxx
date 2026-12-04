@@ -128,10 +128,10 @@ struct fault_record {
     uint32_t crc;
 };
 
-/// The boot and the firmware that wrote the time record. Each start writes it. The time record is
-/// held apart from it, because the time record changes at every flush. A reset in the middle of a
-/// change to the time record then leaves this record valid. check_rtc doesn't handle it or the
-/// time record (see begin_boot()).
+/// The boot and the firmware that wrote the time record. Each start that succeeds writes it, at its
+/// end. The time record is held apart from it, because the time record changes at every flush. A
+/// reset in the middle of a change to the time record then leaves this record valid. check_rtc
+/// doesn't handle it or the time record (see begin_boot()).
 struct identity_record {
     static constexpr uint32_t record_magic = 0x31494c50; // "PLI1"
 
