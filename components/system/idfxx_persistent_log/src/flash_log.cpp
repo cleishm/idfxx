@@ -178,15 +178,16 @@ struct sector_scan {
     bool clean = false;
 };
 
-// Reads the records of a sector through @p scratch.
+// Reads the records of a sector through @p scratch, from the record at offset @p from on.
 idfxx::result<sector_scan> scan_sector(
     const sector_store& store,
     size_t sector,
     bool check_clean,
-    std::span<std::byte> scratch
+    std::span<std::byte> scratch,
+    size_t from = sector_header_size
 ) {
     size_t sector_size = store.sector_size();
-    sector_scan s;
+    sector_scan s{.end = from};
     while (s.end < sector_size) {
         auto rec = check_record(store, sector, s.end, scratch);
         if (!rec) {
@@ -312,9 +313,13 @@ idfxx::result<flash_log> flash_log::try_open(sector_store& store, std::optional<
     return flash;
 }
 
+bool flash_log::_fits(const position& p) const noexcept {
+    return p.sector < _sectors && p.offset >= sector_header_size && p.offset <= _sector_size &&
+        p.offset % block_size == 0;
+}
+
 idfxx::result<bool> flash_log::_try_hint(const position& hint) {
-    if (hint.sector >= _sectors || hint.offset < sector_header_size || hint.offset > _sector_size ||
-        hint.offset % block_size != 0) {
+    if (!_fits(hint)) {
         return false;
     }
     auto here = read_header(*_store, hint.sector);
@@ -452,6 +457,8 @@ idfxx::result<void> flash_log::_write_record(size_t at, std::string_view text) {
             return r;
         }
     }
+    // The record is the last in the log, so its last byte is the log's last byte.
+    _ends_in_line = text.back() != '\n';
     return {};
 }
 
@@ -523,6 +530,7 @@ idfxx::result<void> flash_log::try_end_line(append_counts& counts) {
             return idfxx::error(found.error());
         }
         open = *found;
+        _ends_in_line = open;
     }
     // The log's end is now known, so a failed append no longer leaves it in doubt. The newline is
     // written without the check that try_append() makes, which would end the line a second time.
@@ -548,6 +556,42 @@ std::optional<position> flash_log::head() const {
         return std::nullopt;
     }
     return position{.sector = _head, .offset = _offset, .seq = _seq};
+}
+
+idfxx::result<std::optional<size_t>> flash_log::try_count_text(const position& from) const {
+    if (!_fits(from)) {
+        return std::optional<size_t>();
+    }
+    // The text is in the sector of @p from, after its offset, and in each sector after it that the
+    // writer started next. Each sector that the writer starts carries the next sequence number, and
+    // a sequence number is never used twice, so these sectors hold only that text.
+    uint32_t sector = from.sector;
+    uint32_t seq = from.seq;
+    size_t offset = from.offset;
+    size_t text = 0;
+    for (size_t i = 0; i < _sectors; ++i) {
+        auto h = read_header(*_store, sector);
+        if (!h) {
+            return idfxx::error(h.error());
+        }
+        if (!h->valid || h->seq != seq) {
+            // When the first sector no longer carries its sequence number, it was erased after the
+            // position was taken, and the text in it is not known.
+            if (i == 0) {
+                return std::optional<size_t>();
+            }
+            break;
+        }
+        auto s = scan_sector(*_store, sector, false, _scan_buffer(), offset);
+        if (!s) {
+            return idfxx::error(s.error());
+        }
+        text += s->text;
+        sector = static_cast<uint32_t>((sector + 1) % _sectors);
+        ++seq;
+        offset = sector_header_size;
+    }
+    return std::optional<size_t>(text);
 }
 
 idfxx::result<flash_log::reader> flash_log::try_read() const {

@@ -558,27 +558,55 @@ The indices count modulo the largest multiple of `N` that is at most 2^32. The r
 when its magic is wrong, when an index is not below that modulus, when `head` is more than `N`
 bytes past `begin`, or when `flushed` is not between `begin` and `head`.
 
-The other state is in six RTC records. An RTC record is not a record of the log. Each RTC
+The other state is in seven RTC records. An RTC record is not a record of the log. Each RTC
 record ends with a CRC-32 (as in [Byte order and CRC](#byte-order-and-crc)) of the words before it.
 An RTC record with a wrong magic, a wrong CRC, a flag greater than 1, or a bit set in
-`reset_kinds` above bit 6 is not valid. At start, the device sets each of the first four RTC
-records that isn't valid to zeros, and then writes its magic and its CRC. The identity and time
-records are handled at each boot instead, as described below.
+`reset_kinds` above bit 6 is not valid. At start, the device sets each of the hint, wake, fault,
+counter and flush records that isn't valid to zeros, and then writes its magic and its CRC. The
+identity and time records are handled at each boot instead, as described below.
 
 | RTC record | Magic | Fields, in order |
 | ------ | ----- | ---------------- |
-| Hint | `0x31484C50` (`PLH1`) | `magic`, `has_hint` (0 or 1), `sector_size`, `size` (the log region's size in bytes), `sector`, `offset`, `seq`, `crc` |
+| Hint | `0x31484C50` (`PLH1`) | `magic`, `has_head` (0 or 1), `sector_size`, `size` (the log region's size in bytes), `sector`, `offset`, `seq`, `crc` |
 | Wake | `0x31574C50` (`PLW1`) | `magic`, `wake` (the wake count), `crc` |
 | Fault | `0x31464C50` (`PLF1`) | `magic`, `has_core_dump_crc` (0 or 1), `core_dump_crc`, `recording` (0 or 1), `reset_kinds`, the suppressed fault kinds, `crc` |
 | Counter | `0x31434C50` (`PLC1`) | `magic`, `bytes_written_low`, `bytes_written_high`, `dropped_low`, `dropped_high`, `write_failures`, `crc` |
 | Identity | `0x31494C50` (`PLI1`) | `magic`, `boot`, `wake`, `version` (8 words), `elf_sha256` (2 words), `crc` |
 | Time | `0x31544C50` (`PLT1`) | `magic`, `uptime_us_low`, `uptime_us_high`, `rtc_us_low`, `rtc_us_high`, `has_wall` (0 or 1), `wall_us_low`, `wall_us_high`, `sleeping` (0 or 1), `crc` |
+| Flush | `0x31504C50` (`PLP1`) | `magic`, `armed` (0 or 1), `has_head` (0 or 1), `sector_size`, `size` (the log region's size in bytes), `sector`, `offset`, `seq`, `begin`, `end`, `crc` |
 
 The hint holds the position of the log's writer: the head sector, the offset of the next record
 in that sector (the sector size when the next record goes in a new sector), and the head's sequence
 number. The
 device uses it only for a log region of the same sector size and size, and only when the flash
 still matches it.
+
+The flush record holds the ring's text that a flush is writing to the log region. `armed` is 1
+while the flush writes the text, and 0 otherwise. A flush moves `flushed` past the text before it
+writes the text, so it sets `armed` first. When the text's write ends, the flush sets the record
+to zeros with `armed` 0, whether or not the write succeeded. The other fields are:
+
+- `sector_size` and `size` are the geometry of the log region.
+- `has_head` is 1 when the log region held a head when the write began. `sector`, `offset` and
+  `seq` then hold the head, as the hint does. The text begins there. When `has_head` is 0, the log
+  region was empty, and the text begins at offset 32 of sector 0, with sequence number 0.
+- `begin` is the ring index of the text's first byte, and `end` is one past its last byte.
+
+When start finds the record armed, a reset came during the write. Right after the device opens
+the log region, before it appends anything, it counts the text in the good records from where the
+text begins to the end of the log. It follows each sector that carries the next sequence number.
+The index `begin` plus that count, but not past `end`, is the first byte that didn't reach flash.
+The device moves `flushed` back to the start of that byte's entry, which is the nearest line at or
+before it that doesn't start with a tab. The next flush then writes the entry whole and the entries
+after it. The log region holds the start of that entry twice: once cut short, and once in the whole
+entry. If the ring's own `begin` index has passed that point,
+`flushed` moves back only to the ring's `begin`, and the bytes in between are counted as lost in
+`dropped`.
+Then the device sets the record to zeros. The count is not known when the log region has another
+sector size or size, when the sector where the text begins no longer carries `seq`, or when a read
+fails. The device then moves nothing, and it counts as lost in `dropped` the bytes of the text
+before `flushed`. It also sets the record to zeros when it resets the ring, and when a clear
+empties the ring. It sets the record to zeros before it resets the ring.
 
 `recording` is 1 while the device records a fault, and 0 otherwise. `reset_kinds` holds the
 suppressed kinds of the reset faults, one bit for each kind: bit 0 is `panic`, then

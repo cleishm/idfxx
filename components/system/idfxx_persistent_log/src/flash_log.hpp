@@ -334,6 +334,54 @@ public:
      */
     [[nodiscard]] std::optional<position> head() const;
 
+#ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
+    /**
+     * @brief Counts the text in the log from a position to the log's end.
+     *
+     * It counts the text of the whole records that pass their CRC check, from @p from to the end
+     * of that sector's records. It then goes on through each next sector that carries the next
+     * sequence number. Call it after @ref open, before anything is appended. It then gives the
+     * text that the writer put in the log after it was at @p from, up to the reset or the power
+     * cut that stopped it.
+     *
+     * @code
+     * // `armed` is where the writer was when it began to write the text.
+     * auto flash = idfxx::persistent_log::flash_log::open(store, hint);
+     * if (auto reached = flash.count_text(armed)) {
+     *     // *reached bytes of the text are in the log.
+     * }
+     * @endcode
+     *
+     * @param from A position that @ref head returned.
+     *
+     * @return The number of bytes of text, or `std::nullopt` when the count is not known. It is
+     *         not known when @p from is not a position in this log's geometry, or when its sector
+     *         no longer carries its sequence number.
+     * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
+     * @throws std::system_error with the store's error if a read fails.
+     */
+    [[nodiscard]] std::optional<size_t> count_text(const position& from) const {
+        return unwrap(try_count_text(from));
+    }
+#endif
+
+    /**
+     * @brief Counts the text in the log from a position to the log's end.
+     *
+     * It counts the text of the whole records that pass their CRC check, from @p from to the end
+     * of that sector's records. It then goes on through each next sector that carries the next
+     * sequence number. Call it after @ref try_open, before anything is appended. It then gives the
+     * text that the writer put in the log after it was at @p from, up to the reset or the power
+     * cut that stopped it.
+     *
+     * @param from A position that @ref head returned.
+     *
+     * @return The number of bytes of text, or `std::nullopt` when the count is not known. It is
+     *         not known when @p from is not a position in this log's geometry, or when its sector
+     *         no longer carries its sequence number. Or the store's error.
+     */
+    [[nodiscard]] idfxx::result<std::optional<size_t>> try_count_text(const position& from) const;
+
     /** @brief Returns true when @ref open used its hint rather than scanning every sector. */
     [[nodiscard]] bool opened_by_hint() const { return _hinted; }
 
@@ -529,6 +577,9 @@ private:
 
     explicit flash_log(sector_store& store);
 
+    // Returns true when @p p is a position that the log's geometry allows: a sector of the log,
+    // and an offset past the sector's header that starts a block, or the sector's end.
+    [[nodiscard]] bool _fits(const position& p) const noexcept;
     [[nodiscard]] idfxx::result<bool> _try_hint(const position& hint);
     [[nodiscard]] idfxx::result<void> _scan();
     [[nodiscard]] idfxx::result<void> _start_sector(uint16_t flags);
@@ -551,9 +602,10 @@ private:
     // An append failed since the log was opened or cleared, so the log may end partway through
     // a line. The next append ends the line first.
     bool _maybe_open = false;
-    // Whether the log ends partway through a line, as the scan of the head sector at open showed.
-    // It is `std::nullopt` when the scan didn't show it, and after any write. try_end_line() then
-    // searches back from the head.
+    // Whether the log ends partway through a line, as the scan of the head sector at open or the
+    // last record written showed. It is `std::nullopt` when the scan didn't show it, after a
+    // sector is started, and after a failed write. try_end_line() then searches back from the
+    // head.
     std::optional<bool> _ends_in_line;
     // The buffer through which a scan of a sector reads its records. It is on the heap rather than
     // on the stack of the function that scans, because opening the log scans a sector at the

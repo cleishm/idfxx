@@ -170,17 +170,9 @@ void stop_checked() {
     TEST_ASSERT_TRUE(pl::try_stop().has_value());
 }
 
-// The ring index `by` bytes past `index`.
-uint32_t ring_index(uint32_t index, size_t by) {
-    return static_cast<uint32_t>((uint64_t{index} + by) % internal::ring_type::modulus);
-}
-
 // The bytes appended to the ring since its head was `before`.
 size_t appended_since(uint32_t before) {
-    const auto& ring = internal::rtc_ring();
-    return static_cast<size_t>(
-        (uint64_t{ring.head} + internal::ring_type::modulus - before) % internal::ring_type::modulus
-    );
+    return internal::ring_type::distance(before, internal::rtc_ring().head);
 }
 
 // The text appended to the ring since its head was `before`.
@@ -2423,7 +2415,7 @@ TEST_CASE("persistent_log start resets a ring that isn't valid", "[persistent_lo
     auto& ring = internal::rtc_ring();
     std::memset(ring.data, 'g', sizeof ring.data);
     ring.flushed = ring.begin;
-    ring.head = ring_index(ring.begin, sizeof ring.data + 1);
+    ring.head = internal::ring_type::advance(ring.begin, sizeof ring.data + 1);
     TEST_ASSERT_TRUE(pl::try_start(quiet_config()).has_value());
     TEST_ASSERT_TRUE(pl::try_flush().has_value());
     pl::append("pl after garbage");
@@ -2441,7 +2433,7 @@ TEST_CASE("persistent_log flush resets a ring that isn't valid", "[persistent_lo
     // The ring holds a byte more than it can while the log runs.
     auto& ring = internal::rtc_ring();
     ring.flushed = ring.begin;
-    ring.head = ring_index(ring.begin, sizeof ring.data + 1);
+    ring.head = internal::ring_type::advance(ring.begin, sizeof ring.data + 1);
     TEST_ASSERT_TRUE(pl::try_flush().has_value());
     TEST_ASSERT_TRUE(ring.valid());
     TEST_ASSERT_TRUE(ring_text().empty());
@@ -2484,7 +2476,7 @@ TEST_CASE("persistent_log checks each RTC record on its own", "[persistent_log]"
     auto& rtc = internal::rtc();
     const internal::hint_record hint = rtc.hint;
     TEST_ASSERT_TRUE(internal::valid(hint));
-    TEST_ASSERT_EQUAL_UINT32(1, hint.has_hint);
+    TEST_ASSERT_EQUAL_UINT32(1, hint.head.has_head);
     internal::check_rtc(false);
     internal::check_rtc(true);
     internal::check_rtc(true);
@@ -2495,10 +2487,10 @@ TEST_CASE("persistent_log checks each RTC record on its own", "[persistent_log]"
 
     // A torn hint is dropped. The wake count continues from where it was, and the fault words
     // stay.
-    rtc.hint.seq ^= 1;
+    rtc.hint.head.seq ^= 1;
     internal::check_rtc(true);
     TEST_ASSERT_TRUE(internal::valid(rtc.hint));
-    TEST_ASSERT_EQUAL_UINT32(0, rtc.hint.has_hint);
+    TEST_ASSERT_EQUAL_UINT32(0, rtc.hint.head.has_head);
     TEST_ASSERT_EQUAL_UINT32(3, rtc.wake.wake);
     TEST_ASSERT_EQUAL_UINT32(1, rtc.faults.has_core_dump_crc);
     TEST_ASSERT_EQUAL_UINT32(0x12345678, rtc.faults.core_dump_crc);
@@ -2508,7 +2500,7 @@ TEST_CASE("persistent_log checks each RTC record on its own", "[persistent_log]"
     TEST_ASSERT_TRUE(line_with(ring_text(), "pl after a torn hint").starts_with("7.3 "));
     stop_checked();
     TEST_ASSERT_TRUE(internal::valid(rtc.hint));
-    TEST_ASSERT_EQUAL_UINT32(1, rtc.hint.has_hint);
+    TEST_ASSERT_EQUAL_UINT32(1, rtc.hint.head.has_head);
 
     // A torn wake count starts again at 0, and the hint and the fault words stay.
     const internal::hint_record kept = rtc.hint;
@@ -2740,7 +2732,7 @@ TEST_CASE(
     // A ring that isn't valid holds a loss of up to its size, which counts before a flush reports
     // it.
     ring.flushed = ring.begin;
-    ring.head = ring_index(ring.begin, sizeof ring.data + 1);
+    ring.head = internal::ring_type::advance(ring.begin, sizeof ring.data + 1);
     const auto torn = status_now();
     TEST_ASSERT_EQUAL_UINT32(sizeof ring.data, grown(flushed.dropped, torn.dropped));
     TEST_ASSERT_EQUAL_size_t(0, torn.unflushed);
@@ -2841,7 +2833,7 @@ TEST_CASE("persistent_log clear counts a ring that isn't valid as dropped", "[pe
     // The ring's indices no longer agree, as when something else changes its memory. What it holds
     // is lost, and it counts as soon as status finds it.
     ring.flushed = ring.begin;
-    ring.head = ring_index(ring.begin, sizeof ring.data + 1);
+    ring.head = internal::ring_type::advance(ring.begin, sizeof ring.data + 1);
     const auto torn = status_now();
     TEST_ASSERT_EQUAL_UINT32(sizeof ring.data, grown(before.dropped, torn.dropped));
     TEST_ASSERT_EQUAL_size_t(0, torn.unflushed);

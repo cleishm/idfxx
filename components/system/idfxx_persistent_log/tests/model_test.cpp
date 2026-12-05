@@ -939,7 +939,8 @@ struct control {
     bool fail_all = false;
     // At store write number `reset_at` after arming, the ring and the hint are saved as a reset
     // would leave them, and the power is cut `reset_permille` thousandths of the way into that
-    // write.
+    // write. Only the writes of a flush's text count, which are the writes while the flush record
+    // is armed.
     bool reset_armed = false;
     size_t reset_at = 0;
     // The power is cut during the next erase, so only the second half of the sector is erased.
@@ -975,7 +976,8 @@ private:
         if (_ctl->fail_all) {
             return idfxx::error(idfxx::errc::invalid_state);
         }
-        if (_ctl->reset_armed && !_ctl->reset_taken && _ctl->writes++ == _ctl->reset_at) {
+        if (_ctl->reset_armed && !_ctl->reset_taken && internal::rtc().flush.armed == 1 &&
+            _ctl->writes++ == _ctl->reset_at) {
             _ctl->ring = internal::rtc_ring();
             _ctl->hint = internal::rtc().hint;
             _ctl->reset_taken = true;
@@ -1822,8 +1824,10 @@ void erase_fault_op(run& r) {
 }
 
 // (b) A reset comes during a flush, and RTC memory is kept. The ring and the hint are as they were
-// at one of the flush's store writes, and the power is cut partway through that write or just
-// after it.
+// at one of the store writes of the flush's text, and the power is cut partway through that write
+// or just after it. The flush record is left disarmed, as when the start can't count the text that
+// reached flash. The text that didn't reach flash is then lost. reset_test.cpp checks the start
+// that counts it.
 void reset_fault_op(run& r) {
     ensure_pending(r);
     r.ctl->reset_armed = true;
@@ -1881,10 +1885,6 @@ void power_fault_op(run& r) {
     ++s_tally.fault_power;
 }
 
-uint32_t ring_index(uint32_t index, size_t by) {
-    return static_cast<uint32_t>((uint64_t{index} + by) % internal::ring_type::modulus);
-}
-
 // (d) After a clean stop, start finds that the ring isn't valid. Nothing is lost.
 void corrupt_start_op(run& r) {
     stop_op(r);
@@ -1894,7 +1894,7 @@ void corrupt_start_op(run& r) {
         // more than the ring holds.
         std::memset(ring.data, 'g', sizeof ring.data);
         ring.flushed = ring.begin;
-        ring.head = ring_index(ring.begin, sizeof ring.data + 1);
+        ring.head = internal::ring_type::advance(ring.begin, sizeof ring.data + 1);
     } else {
         fill_random(r, &ring, sizeof ring);
         if (ring.magic == internal::ring_type::ring_magic) {
@@ -1915,7 +1915,7 @@ void corrupt_flush_op(run& r) {
     if (full) {
         // The indices span a byte more than the ring holds, so the marker counts the ring's size.
         ring.flushed = ring.begin;
-        ring.head = ring_index(ring.begin, sizeof ring.data + 1);
+        ring.head = internal::ring_type::advance(ring.begin, sizeof ring.data + 1);
         f.marker = true;
         ++s_tally.corrupt_full;
     } else {
@@ -1924,7 +1924,7 @@ void corrupt_flush_op(run& r) {
         if (r.rng.chance(50)) {
             ring.magic ^= 1;
         } else {
-            ring.begin = ring_index(ring.head, 1);
+            ring.begin = internal::ring_type::advance(ring.head, 1);
         }
         f.marker = waiting > 0;
         ++s_tally.corrupt_flush;

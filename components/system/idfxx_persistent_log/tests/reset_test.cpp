@@ -7,6 +7,7 @@
 
 #include "sdkconfig.h"
 
+#include "../src/flash_log.hpp"
 #include "../src/reset.hpp"
 #include "../src/rtc.hpp"
 #include "../src/sector_store.hpp"
@@ -25,6 +26,7 @@
 #include <cstring>
 #include <esp_app_desc.h>
 #include <freertos/FreeRTOS.h>
+#include <functional>
 #include <freertos/task.h>
 #include <memory>
 #include <optional>
@@ -62,6 +64,9 @@ struct fake_dump {
     int64_t uptime_us = 0;
     // The wall-clock time that clock_config()'s clock returns.
     std::optional<std::chrono::system_clock::time_point> wall;
+    // Called once, when start reads the reset reason to take the reset. The log is open and takes
+    // lines then, and the reset's fault is not recorded yet.
+    std::function<void()> before_take;
 };
 
 // What RTC memory says about a fault being recorded: 1 or 0, or -1 when the record in RTC memory
@@ -74,6 +79,10 @@ int recording_now() {
 fake_dump s_fake;
 
 reset_reason fake_reason() {
+    // Start also reads the reason while it opens the log, before the log takes lines.
+    if (s_fake.before_take && pl::started()) {
+        std::exchange(s_fake.before_take, nullptr)();
+    }
     return s_fake.reason;
 }
 
@@ -1473,4 +1482,700 @@ TEST_CASE(
     assert_no_dump(g);
     TEST_ASSERT_TRUE(g.version() == crashed_version);
     TEST_ASSERT_EQUAL_INT(1, s_fake.crc_reads);
+}
+
+// =============================================================================
+// A reset during a flush
+// =============================================================================
+
+namespace {
+
+// Where a reset stops a flush, and what RTC memory held at that moment. Once armed, the reset comes
+// at the first store write that `at` accepts. That write stores only `budget` of its bytes, and
+// every later access fails, as with the power off. Without `at`, RTC memory is copied after each
+// write. The last copy is then what a reset after the flush's last write leaves. With
+// `before_text`, the reset comes instead at the first write of the flush's text, which is the
+// first write while the flush record is armed. That write stores nothing, and RTC memory is as it
+// was after the write before it. Apart from the reset, each write that `fail_write` accepts fails
+// and stores nothing, as with a flash error, and each read that `fail_read` accepts fails.
+// What a test sets up, which reset_during_flush() clears. It is apart from the copy of RTC memory,
+// so that clearing it doesn't put a copy of the ring on the stack.
+struct flush_reset_setup {
+    bool armed = false;
+    std::function<bool(size_t offset)> at;
+    size_t budget = 0;
+    bool before_text = false;
+    std::function<bool(size_t offset)> fail_write;
+    std::function<bool(size_t offset)> fail_read;
+    // RTC memory has been copied.
+    bool kept = false;
+};
+
+struct flush_reset : flush_reset_setup {
+    internal::ring_type ring;
+    internal::rtc_state rtc;
+};
+
+flush_reset s_reset;
+
+void keep_rtc() {
+    s_reset.ring = internal::rtc_ring();
+    s_reset.rtc = internal::rtc();
+    s_reset.kept = true;
+}
+
+// A store that passes each call on to a RAM store that the test keeps, and that brings the reset
+// that s_reset sets up.
+class flush_reset_store final : public pl::sector_store {
+public:
+    explicit flush_reset_store(std::shared_ptr<pl::ram_sector_store> ram)
+        : sector_store(ram->size(), ram->sector_size(), ram->write_size())
+        , _ram(std::move(ram)) {}
+
+private:
+    // Whether s_reset fails a read at `offset`.
+    static bool _fails_read(size_t offset) {
+        return s_reset.fail_read && s_reset.fail_read(offset);
+    }
+
+    idfxx::result<void> do_read(size_t offset, idfxx::byte_span dst) const override {
+        if (_fails_read(offset)) {
+            return idfxx::error(idfxx::errc::fail);
+        }
+        return _ram->try_read(offset, dst);
+    }
+    idfxx::result<void> do_read_raw(size_t offset, idfxx::byte_span dst) const override {
+        if (_fails_read(offset)) {
+            return idfxx::error(idfxx::errc::fail);
+        }
+        return _ram->try_read_raw(offset, dst);
+    }
+    idfxx::result<void> do_write(size_t offset, idfxx::byte_view src) override {
+        if (s_reset.fail_write && !_ram->cut() && s_reset.fail_write(offset)) {
+            return idfxx::error(idfxx::errc::fail);
+        }
+        if (!s_reset.armed || (s_reset.at && s_reset.kept) || _ram->cut()) {
+            return _ram->try_write(offset, src);
+        }
+        if (s_reset.before_text && internal::rtc().flush.armed == 1) {
+            _ram->cut_after(0);
+            return _ram->try_write(offset, src);
+        }
+        if (s_reset.at) {
+            if (s_reset.at(offset)) {
+                keep_rtc();
+                _ram->cut_after(s_reset.budget);
+            }
+            return _ram->try_write(offset, src);
+        }
+        auto written = _ram->try_write(offset, src);
+        keep_rtc();
+        return written;
+    }
+    idfxx::result<void> do_erase_sector(size_t index) override {
+        return _ram->try_erase_sector(index);
+    }
+
+    std::shared_ptr<pl::ram_sector_store> _ram;
+};
+
+constexpr size_t reset_sector = 1024;
+// The log has the store's first 8 sectors, and the fault slots the other 8.
+constexpr size_t reset_log_sectors = 8;
+
+pl::config flush_reset_config(std::shared_ptr<pl::ram_sector_store> ram, size_t slots = 2) {
+    auto c = reset_config();
+    c.storage = std::make_unique<flush_reset_store>(std::move(ram));
+    c.faults = pl::fault_config{.slot_size = 4 * reset_sector, .slot_count = slots};
+    return c;
+}
+
+// The text of line `i` of the flush that the reset stops. Each entry is about 70 bytes.
+std::string flushed_line(int i) {
+    std::array<char, 32> head;
+    const int n = std::snprintf(head.data(), head.size(), "pl flushed %02d ", i);
+    return std::string(head.data(), static_cast<size_t>(n)) +
+        std::string(40, static_cast<char>('a' + i % 26));
+}
+
+// The number of lines in the flush. They are about 1260 bytes, so they fill the rest of the head
+// sector and go on into the next one. They fit in the ring with the lines flushed before them.
+constexpr int flushed_count = 18;
+
+// The offset in the store of the first record in the sector after the hint's sector.
+size_t next_sector_records(const internal::hint_record& h) {
+    return (h.head.sector + 1) % reset_log_sectors * reset_sector + pl::sector_header_size;
+}
+
+// Sets up the reset at the first record of the sector after the hint's sector. It is an `arm` for
+// reset_during_flush().
+void reset_at_next_sector(const internal::hint_record& h) {
+    const size_t next = next_sector_records(h);
+    s_reset.at = [next](size_t offset) { return offset == next; };
+}
+
+struct reset_options {
+    // The number of lines in the flush.
+    int count = flushed_count;
+    // Called before the start after the reset records the panic.
+    std::function<void()> before_take;
+    // The number of fault slots when the log starts after the reset. With another number, the log
+    // has another size.
+    size_t restart_slots = 2;
+    // The flush is the first flush to the new store, so the log is empty when the flush begins.
+    bool empty_log = false;
+    // The log ends partway through a line when the flush begins. An earlier flush failed to write
+    // the next sector's first record, and the log went on without a restart.
+    bool open_line = false;
+    // The reset that the start after the reset finds. After a wake from deep sleep, the start adds
+    // no lines, and the counts in RTC memory are kept.
+    reset_reason reason = reset_reason::panic;
+    // Called after RTC memory is put back as the reset left it, before the start after the reset.
+    std::function<void(pl::ram_sector_store&)> before_restart;
+};
+
+// Runs a boot that a reset stops during a flush, then the start after the reset. The boot starts
+// the log on a new store, and flushes lines that leave the log's head partway through a sector
+// (unless the options ask for an empty log). Then it appends the lines of the flush, and flushes
+// them with the reset that `arm` sets up in s_reset. `arm` is given the hint that the earlier flush
+// left, which holds the log's head. After the reset, nothing more reaches flash, and RTC memory is
+// put back as the reset left it. The start after the reset finds the reset that the options give,
+// a panic by default. Returns the store.
+std::shared_ptr<pl::ram_sector_store> reset_during_flush(
+    const std::function<void(const internal::hint_record&)>& arm,
+    reset_options o = {}
+) {
+    static_cast<flush_reset_setup&>(s_reset) = {};
+    start_clean();
+    auto ram = std::make_shared<pl::ram_sector_store>(2 * reset_log_sectors, reset_sector);
+    start_after(reset_reason::power_on, flush_reset_config(ram));
+    if (!o.empty_log) {
+        TEST_ASSERT_TRUE(pl::try_clear().has_value());
+        for (int i = 0; i < 8; ++i) {
+            pl::append("pl before the flush 0123456789abcdefghijklmnopqrstuvwxyz");
+        }
+        TEST_ASSERT_TRUE(pl::try_flush().has_value());
+        TEST_ASSERT_EQUAL_UINT32(0, internal::rtc().flush.armed);
+    }
+    if (o.open_line) {
+        // The lines fill the head sector, and the write of the next sector's first record fails.
+        // The record in the head sector ends partway through a line.
+        const size_t next = next_sector_records(internal::rtc().hint);
+        for (int i = 0; i < 10; ++i) {
+            pl::append("pl open line " + std::string(60, 'O'));
+        }
+        s_reset.fail_write = [next](size_t offset) { return offset == next; };
+        TEST_ASSERT_FALSE(pl::try_flush().has_value());
+        s_reset.fail_write = nullptr;
+    }
+    for (int i = 0; i < o.count; ++i) {
+        pl::append(flushed_line(i));
+    }
+    arm(internal::rtc().hint);
+    s_reset.armed = true;
+    (void)pl::try_flush();
+    s_reset.armed = false;
+    s_reset.fail_write = nullptr;
+    TEST_ASSERT_TRUE(s_reset.kept);
+
+    ram->cut_after(0);
+    (void)pl::try_stop();
+    ram->restore_power();
+    internal::rtc_ring() = s_reset.ring;
+    internal::rtc() = s_reset.rtc;
+    if (o.before_restart) {
+        o.before_restart(*ram);
+    }
+    s_fake.before_take = std::move(o.before_take);
+    start_after(o.reason, flush_reset_config(ram, o.restart_slots));
+    s_reset.fail_read = nullptr;
+    // The start disarmed the flush record.
+    TEST_ASSERT_TRUE(internal::valid(internal::rtc().flush));
+    TEST_ASSERT_EQUAL_UINT32(0, internal::rtc().flush.armed);
+    return ram;
+}
+
+// Whether `offset` is the offset in the store of the first record of a sector.
+bool first_record(size_t offset) {
+    return offset % reset_sector == pl::sector_header_size;
+}
+
+// The line that reports `n` bytes lost, after its stamp.
+std::string loss_line(uint64_t n) {
+    return " W persistent_log: dropped " + std::to_string(n) + " bytes\n";
+}
+
+// The number of lines in `all` that report a loss.
+size_t loss_lines(std::string_view all) {
+    return occurrences(all, " W persistent_log: dropped ");
+}
+
+// The bytes lost that the counts in RTC memory hold.
+uint64_t counted_dropped() {
+    auto st = pl::try_status();
+    TEST_ASSERT_TRUE(st.has_value());
+    return st->dropped;
+}
+
+// The number of bytes of text of the flush that the flush record in `r` holds.
+uint32_t armed_length(const internal::rtc_state& r) {
+    return internal::ring_type::distance(r.flush.begin, r.flush.end);
+}
+
+// Checks that each line of `all` that holds text of the flush's lines starts with a stamp. The
+// oldest line in the ring that a flush leaves out has lost its start, so it would fail the check
+// if it were written.
+void assert_no_fragment(std::string_view all) {
+    for (size_t at = 0; at < all.size();) {
+        const size_t nl = all.find('\n', at);
+        const size_t end = nl == std::string_view::npos ? all.size() : nl;
+        const std::string_view line = all.substr(at, end - at);
+        at = end + 1;
+        if (line.contains("pl flushed ")) {
+            TEST_ASSERT_TRUE_MESSAGE(line.starts_with("3."), std::string(line).c_str());
+            continue;
+        }
+        for (char c = 'a'; c <= 'z'; ++c) {
+            TEST_ASSERT_FALSE_MESSAGE(
+                line.contains(std::string(5, c)), std::string(line).c_str()
+            );
+        }
+    }
+}
+
+// Checks that `text` holds lines `from` to `to` (not included) of the flush, each whole and once.
+// With `cut`, one line may be there whole twice. The flush wrote the first part of that line before
+// the reset, and the start ended that part with a newline. When that part ended just before the
+// line's newline, it reads as the whole line.
+void assert_each_once(std::string_view text, bool cut, int from = 0, int to = flushed_count) {
+    int twice = 0;
+    for (int i = from; i < to; ++i) {
+        const size_t n = occurrences(text, flushed_line(i) + "\n");
+        TEST_ASSERT_TRUE_MESSAGE(n == 1 || (cut && n == 2), flushed_line(i).c_str());
+        twice += n == 2 ? 1 : 0;
+    }
+    TEST_ASSERT_TRUE(twice <= 1);
+}
+
+// Checks that the log in `all` holds the flush's last line before the entry of the panic, which
+// the start after the reset adds.
+void assert_before_panic(std::string_view all) {
+    const size_t last = all.rfind(flushed_line(flushed_count - 1) + "\n");
+    const size_t panic = all.find(" E persistent_log: fault kind=panic\n");
+    TEST_ASSERT_TRUE(last != std::string_view::npos && panic != std::string_view::npos);
+    TEST_ASSERT_TRUE(last < panic);
+}
+
+// Returns the context of the only fault, which is the panic.
+std::string panic_context() {
+    auto r = pl::try_read_faults();
+    TEST_ASSERT_TRUE(r.has_value());
+    pl::fault f;
+    TEST_ASSERT_TRUE(r->try_next(f).value_or(false));
+    TEST_ASSERT_TRUE(f.kind() == "panic");
+    std::string context;
+    std::array<char, 256> chunk;
+    while (true) {
+        auto n = r->try_next_context_text(chunk);
+        TEST_ASSERT_TRUE(n.has_value());
+        if (n->empty()) {
+            break;
+        }
+        context.append(*n);
+    }
+    TEST_ASSERT_FALSE(r->try_next(f).value_or(true));
+    return context;
+}
+
+// Checks that the panic's context and the log each hold the flush's lines, each whole and once (see
+// assert_each_once() for `cut`), and that the log reports no loss. Returns the log.
+std::string assert_recovered(bool cut) {
+    assert_each_once(panic_context(), cut);
+    std::string all = read_all();
+    assert_each_once(all, cut);
+    TEST_ASSERT_EQUAL_size_t(0, loss_lines(all));
+    return all;
+}
+
+} // namespace
+
+TEST_CASE(
+    "persistent_log a reset before a flush's lines reach flash leaves them to the next flush",
+    "[persistent_log]"
+) {
+    // The reset comes at the first write of the lines, before it stores anything, or 8 bytes into
+    // it, which tears the first record.
+    for (size_t budget : {size_t{0}, size_t{8}}) {
+        reset_during_flush([budget](const internal::hint_record&) {
+            s_reset.at = [](size_t) { return true; };
+            s_reset.budget = budget;
+        });
+        TEST_ASSERT_EQUAL_UINT32(1, s_reset.rtc.flush.armed);
+        assert_before_panic(assert_recovered(false));
+    }
+}
+
+TEST_CASE(
+    "persistent_log a reset between two records of a flush leaves the rest to the next flush",
+    "[persistent_log]"
+) {
+    // The lines fill the head sector, and the reset comes before the first record of the next
+    // sector, after that sector is started.
+    reset_during_flush(reset_at_next_sector);
+    TEST_ASSERT_EQUAL_UINT32(1, s_reset.rtc.flush.armed);
+    assert_before_panic(assert_recovered(true));
+}
+
+TEST_CASE(
+    "persistent_log a reset after a flush's last write writes nothing again",
+    "[persistent_log]"
+) {
+    // RTC memory is as it was after the last write, before the flush disarmed its record.
+    reset_during_flush([](const internal::hint_record&) {});
+    TEST_ASSERT_EQUAL_UINT32(1, s_reset.rtc.flush.armed);
+    assert_recovered(false);
+}
+
+TEST_CASE(
+    "persistent_log a flush before a reset's fault is recorded writes the stopped flush's rest",
+    "[persistent_log]"
+) {
+    // A flush, as the writer task's flush can, runs after the start has opened the log and
+    // before the task that records the panic takes the flash lock. The rest of the stopped flush
+    // is then in flash, and the panic's context holds it from there.
+    bool flushed = false;
+    reset_options o;
+    o.before_take = [&flushed] {
+        flushed = pl::try_flush().has_value() && internal::rtc_ring().unflushed() == 0;
+    };
+    reset_during_flush(reset_at_next_sector, std::move(o));
+    TEST_ASSERT_TRUE(flushed);
+    assert_recovered(true);
+}
+
+namespace {
+
+// The number of lines of a flush that overflow the ring, and the number of its newest lines that
+// are still in the ring after the flush.
+constexpr int lossy_count = static_cast<int>(2 * CONFIG_IDFXX_PERSISTENT_LOG_RTC_RING_SIZE / 70);
+constexpr int lossy_kept = static_cast<int>(CONFIG_IDFXX_PERSISTENT_LOG_RTC_RING_SIZE / 100);
+
+// Runs reset_during_flush() with lines that overflow the ring, so that the flush first writes the
+// line that reports the loss. The start after the reset is a wake from deep sleep, so that it adds
+// no lines, and the counts in RTC memory are kept. Then a flush writes what the ring holds. Returns
+// the number of bytes that the stopped flush counted as lost.
+uint64_t reset_during_lossy_flush(
+    const std::function<void(const internal::hint_record&)>& arm,
+    reset_options o = {}
+) {
+    o.count = lossy_count;
+    o.reason = reset_reason::deep_sleep;
+    uint64_t before = 0;
+    reset_during_flush(
+        [&before, &arm](const internal::hint_record& h) {
+            before = internal::rtc().counters.dropped.value();
+            TEST_ASSERT_TRUE(internal::rtc_ring().pending().lost > 0);
+            arm(h);
+        },
+        std::move(o)
+    );
+    TEST_ASSERT_TRUE(pl::try_flush().has_value());
+    TEST_ASSERT_EQUAL_size_t(0, internal::rtc_ring().unflushed());
+    const uint64_t lost = s_reset.rtc.counters.dropped.value() - before;
+    TEST_ASSERT_TRUE(lost > 0);
+    return lost;
+}
+
+// Checks the log after a reset that came before the ring marked the loss as reported. The next
+// flush reports the loss, so the log holds at least one line that reports it, and no other loss.
+// The ring's newest lines are each in the log once, and no part of the line that the flush left out
+// is in the log.
+void assert_loss_reported_again(uint64_t lost) {
+    TEST_ASSERT_EQUAL_UINT32(0, s_reset.rtc.flush.armed);
+    const std::string all = read_all();
+    TEST_ASSERT_TRUE(occurrences(all, loss_line(lost)) >= 1);
+    TEST_ASSERT_EQUAL_size_t(occurrences(all, loss_line(lost)), loss_lines(all));
+    assert_each_once(all, false, lossy_count - lossy_kept, lossy_count);
+    assert_no_fragment(all);
+    TEST_ASSERT_TRUE(counted_dropped() >= s_reset.rtc.counters.dropped.value());
+}
+
+// Checks the log after a reset that came after the ring marked the loss as reported. The loss is
+// never reported again, and the counts in RTC memory hold it once. The ring's newest lines are each
+// in the log once, or twice with `cut`, and no part of the line that the flush left out is in the
+// log. With `reported`, the line that reports the loss reached flash before the reset.
+void assert_loss_not_reported_again(uint64_t lost, bool reported, bool cut) {
+    const std::string all = read_all();
+    TEST_ASSERT_EQUAL_size_t(reported ? 1 : 0, loss_lines(all));
+    TEST_ASSERT_EQUAL_size_t(reported ? 1 : 0, occurrences(all, loss_line(lost)));
+    assert_each_once(all, cut, lossy_count - lossy_kept, lossy_count);
+    assert_no_fragment(all);
+    TEST_ASSERT_TRUE(counted_dropped() == s_reset.rtc.counters.dropped.value());
+}
+
+} // namespace
+
+TEST_CASE(
+    "persistent_log a reset during the line that reports a loss reports the loss again",
+    "[persistent_log]"
+) {
+    // The reset comes at the first write of the line that reports the loss, before it stores
+    // anything, or 8 bytes into it, which tears the line's record. The ring hasn't marked the loss
+    // as reported, so the next flush reports it, and then writes the lines.
+    for (size_t budget : {size_t{0}, size_t{8}}) {
+        const uint64_t lost = reset_during_lossy_flush([budget](const internal::hint_record&) {
+            s_reset.at = [](size_t) { return true; };
+            s_reset.budget = budget;
+        });
+        assert_loss_reported_again(lost);
+        TEST_ASSERT_EQUAL_size_t(1, loss_lines(read_all()));
+    }
+}
+
+TEST_CASE(
+    "persistent_log a reset at the newline before the line that reports a loss reports it again",
+    "[persistent_log]"
+) {
+    // The log ends partway through a line, so the line that reports the loss first writes a
+    // newline that ends it. The reset comes during the write of that newline.
+    for (size_t budget : {size_t{0}, size_t{8}}) {
+        reset_options o;
+        o.open_line = true;
+        const uint64_t lost = reset_during_lossy_flush(
+            [budget](const internal::hint_record&) {
+                s_reset.at = first_record;
+                s_reset.budget = budget;
+            },
+            std::move(o)
+        );
+        assert_loss_reported_again(lost);
+        TEST_ASSERT_EQUAL_size_t(1, loss_lines(read_all()));
+    }
+}
+
+TEST_CASE(
+    "persistent_log a reset after the line that reports a loss may report the loss twice",
+    "[persistent_log]"
+) {
+    // The line that reports the loss reaches flash whole, and the reset comes before the ring
+    // marks the loss as reported. The next flush reports the loss again. That counts it twice, but
+    // never hides it.
+    const uint64_t lost = reset_during_lossy_flush([](const internal::hint_record&) {
+        s_reset.before_text = true;
+    });
+    assert_loss_reported_again(lost);
+    TEST_ASSERT_TRUE(loss_lines(read_all()) <= 2);
+}
+
+TEST_CASE(
+    "persistent_log a reset after the ring marks a loss reported never reports it again",
+    "[persistent_log]"
+) {
+    // The reset comes at the first write of the lines, before it stores anything, or 8 bytes into
+    // it, which tears the first record.
+    for (size_t budget : {size_t{0}, size_t{8}}) {
+        const uint64_t lost = reset_during_lossy_flush([budget](const internal::hint_record&) {
+            s_reset.at = [](size_t) { return internal::rtc().flush.armed == 1; };
+            s_reset.budget = budget;
+        });
+        TEST_ASSERT_EQUAL_UINT32(1, s_reset.rtc.flush.armed);
+        assert_loss_not_reported_again(lost, true, false);
+    }
+
+    // The reset comes before the first record of the next sector, after the lines fill the head
+    // sector.
+    const uint64_t lost = reset_during_lossy_flush(reset_at_next_sector);
+    TEST_ASSERT_EQUAL_UINT32(1, s_reset.rtc.flush.armed);
+    assert_loss_not_reported_again(lost, true, true);
+}
+
+TEST_CASE(
+    "persistent_log a reset at the newline after a failed loss line never reports the loss",
+    "[persistent_log]"
+) {
+    // The log ends partway through a line. The write of the newline that ends it, before the line
+    // that reports the loss, fails, so that line isn't written. The ring marks the loss as
+    // reported, and the flush writes the newline again before the lines. The reset comes during
+    // that write. The loss is in the counts in RTC memory once, and no flush reports it.
+    for (size_t budget : {size_t{0}, size_t{8}}) {
+        reset_options o;
+        o.open_line = true;
+        const uint64_t lost = reset_during_lossy_flush(
+            [budget](const internal::hint_record&) {
+                auto records = std::make_shared<int>(0);
+                s_reset.fail_write = [records](size_t offset) {
+                    return first_record(offset) && ++*records == 1;
+                };
+                s_reset.at = [records](size_t offset) {
+                    return first_record(offset) && *records == 2;
+                };
+                s_reset.budget = budget;
+            },
+            std::move(o)
+        );
+        TEST_ASSERT_EQUAL_UINT32(0, s_reset.rtc.flush.armed);
+        assert_loss_not_reported_again(lost, false, false);
+    }
+}
+
+TEST_CASE(
+    "persistent_log a reset during the first flush to an empty log leaves the rest to a flush",
+    "[persistent_log]"
+) {
+    // The flush starts the log's first sector, sector 0, so its record has no head. The reset
+    // comes before the sector's header is written, before the first record after it, or after the
+    // flush's last write.
+    for (int point = 0; point < 3; ++point) {
+        reset_options o;
+        o.empty_log = true;
+        reset_during_flush(
+            [point](const internal::hint_record&) {
+                if (point < 2) {
+                    const size_t at = point == 0 ? 0 : pl::sector_header_size;
+                    s_reset.at = [at](size_t offset) { return offset == at; };
+                }
+            },
+            std::move(o)
+        );
+        TEST_ASSERT_EQUAL_UINT32(1, s_reset.rtc.flush.armed);
+        TEST_ASSERT_EQUAL_UINT32(0, s_reset.rtc.flush.head.has_head);
+        assert_before_panic(assert_recovered(false));
+    }
+}
+
+TEST_CASE("persistent_log start disarms a flush record that it can't use", "[persistent_log]") {
+    // A start on a log of another size can't count the text that reached flash. The lines that
+    // the ring marked flushed are counted as lost, and the next flush reports them. The lines that
+    // didn't reach flash are lost.
+    reset_options o;
+    o.restart_slots = 1;
+    reset_during_flush(reset_at_next_sector, std::move(o));
+    TEST_ASSERT_EQUAL_UINT32(1, s_reset.rtc.flush.armed);
+    TEST_ASSERT_TRUE(pl::try_flush().has_value());
+    const std::string all = read_all();
+    TEST_ASSERT_EQUAL_size_t(0, occurrences(all, flushed_line(flushed_count - 1)));
+    TEST_ASSERT_EQUAL_size_t(1, loss_lines(all));
+    TEST_ASSERT_EQUAL_size_t(1, occurrences(all, loss_line(armed_length(s_reset.rtc))));
+    // The start's own entries are whole, so the flush that reports the loss writes them.
+    TEST_ASSERT_TRUE(all.contains(" E persistent_log: fault kind=panic\n"));
+
+    // A start that finds the ring not valid disarms the record.
+    TEST_ASSERT_TRUE(pl::try_stop().has_value());
+    auto& f = internal::rtc().flush;
+    f.armed = 1;
+    internal::seal(f);
+    internal::rtc_ring().magic = 0;
+    start_after(reset_reason::software);
+    TEST_ASSERT_TRUE(internal::valid(f));
+    TEST_ASSERT_EQUAL_UINT32(0, f.armed);
+
+    // A clear disarms it too.
+    f.armed = 1;
+    internal::seal(f);
+    TEST_ASSERT_TRUE(pl::try_clear().has_value());
+    TEST_ASSERT_TRUE(internal::valid(f));
+    TEST_ASSERT_EQUAL_UINT32(0, f.armed);
+}
+
+namespace {
+
+// Runs reset_during_flush() with a reset before the first record of the next sector, after the
+// lines fill the head sector. `before_restart` is called before the start after the reset, which
+// is a wake from deep sleep, so that it adds no lines, and the counts in RTC memory are kept. Then
+// a flush writes what the ring holds. Checks that the start couldn't count the text that reached
+// flash: the flush reports all the text that the ring marked flushed as lost, once. Returns the
+// log. With `oldest_erased`, the log's oldest sector isn't a start, so a read leaves out its first
+// line, which is the line that reports the loss. That line is then looked for in the store's bytes.
+std::string reset_with_unknown_count(
+    std::function<void(pl::ram_sector_store&)> before_restart,
+    bool oldest_erased = false
+) {
+    reset_options o;
+    o.reason = reset_reason::deep_sleep;
+    o.before_restart = std::move(before_restart);
+    const auto store = reset_during_flush(reset_at_next_sector, std::move(o));
+    TEST_ASSERT_EQUAL_UINT32(1, s_reset.rtc.flush.armed);
+    TEST_ASSERT_TRUE(pl::try_flush().has_value());
+    const std::string all = read_all();
+    const uint32_t length = armed_length(s_reset.rtc);
+    if (oldest_erased) {
+        const auto bytes = store->bytes();
+        const std::string_view raw(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        TEST_ASSERT_EQUAL_size_t(1, loss_lines(raw));
+        TEST_ASSERT_EQUAL_size_t(1, occurrences(raw, loss_line(length)));
+    } else {
+        TEST_ASSERT_EQUAL_size_t(1, loss_lines(all));
+        TEST_ASSERT_EQUAL_size_t(1, occurrences(all, loss_line(length)));
+    }
+    TEST_ASSERT_TRUE(counted_dropped() == s_reset.rtc.counters.dropped.value() + length);
+    // The lines that reached flash before the reset are there once. No line is written again.
+    for (int i = 0; i < flushed_count; ++i) {
+        TEST_ASSERT_TRUE_MESSAGE(
+            occurrences(all, flushed_line(i) + "\n") <= 1, flushed_line(i).c_str()
+        );
+    }
+    TEST_ASSERT_EQUAL_size_t(0, occurrences(all, flushed_line(flushed_count - 1)));
+    return all;
+}
+
+} // namespace
+
+TEST_CASE(
+    "persistent_log start counts a stopped flush as lost when its first sector is erased",
+    "[persistent_log]"
+) {
+    // The sector where the text began no longer carries its sequence number.
+    reset_with_unknown_count(
+        [](pl::ram_sector_store& ram) {
+            TEST_ASSERT_TRUE(ram.try_erase_sector(internal::rtc().flush.head.sector).has_value());
+        },
+        true
+    );
+}
+
+TEST_CASE(
+    "persistent_log start counts a stopped flush as lost when reading its text fails",
+    "[persistent_log]"
+) {
+    // Each read of the records after the text's start in its first sector fails while the flush
+    // record is armed. Opening the log reads only the sector headers and the head sector, which
+    // is the next sector.
+    const std::string all = reset_with_unknown_count([](pl::ram_sector_store&) {
+        const auto& f = internal::rtc().flush;
+        const size_t from = f.head.sector * reset_sector + f.head.offset;
+        const size_t to = (f.head.sector + 1) * reset_sector;
+        s_reset.fail_read = [from, to](size_t offset) {
+            return internal::rtc().flush.armed == 1 && offset >= from && offset < to;
+        };
+    });
+    // The text that reached flash is in the log.
+    TEST_ASSERT_EQUAL_size_t(1, occurrences(all, flushed_line(0) + "\n"));
+}
+
+TEST_CASE(
+    "persistent_log start counts nothing as lost for a flush that marked nothing flushed",
+    "[persistent_log]"
+) {
+    // The reset comes after the flush armed its record and before the ring marked the lines
+    // flushed. The start can't count the text, because the log has another size. The lines are
+    // still not flushed, so the next flush writes them, and nothing is lost.
+    reset_options o;
+    o.reason = reset_reason::deep_sleep;
+    o.restart_slots = 1;
+    o.before_restart = [](pl::ram_sector_store&) {
+        internal::rtc_ring().flushed = internal::rtc().flush.begin;
+    };
+    reset_during_flush(
+        [](const internal::hint_record&) {
+            s_reset.at = [](size_t) { return internal::rtc().flush.armed == 1; };
+        },
+        std::move(o)
+    );
+    TEST_ASSERT_EQUAL_UINT32(1, s_reset.rtc.flush.armed);
+    TEST_ASSERT_TRUE(internal::rtc_ring().valid());
+    TEST_ASSERT_TRUE(pl::try_flush().has_value());
+    const std::string all = read_all();
+    TEST_ASSERT_EQUAL_size_t(0, loss_lines(all));
+    assert_each_once(all, false);
+    TEST_ASSERT_TRUE(counted_dropped() == s_reset.rtc.counters.dropped.value());
 }

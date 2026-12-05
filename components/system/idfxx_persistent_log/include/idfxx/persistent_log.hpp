@@ -32,9 +32,10 @@
  * than a power cut. They are then written to flash by a writer task, within 5 seconds by default,
  * or sooner when enough bytes are waiting. Without a writer task, they are written only when the
  * app calls @ref idfxx::persistent_log::flush. Lines that are still in the ring at a reset are
- * written to flash after the next start, except for the lines that a flush was writing when the
- * reset occurred. The log is stored in a flash partition, named `log` unless the app names another
- * one, or in a @ref idfxx::persistent_log::sector_store that the app passes to it (see
+ * written to flash after the next start. This includes the lines that a flush was writing when the
+ * reset occurred and that didn't reach flash. The log is stored in a flash partition, named `log`
+ * unless the app names another one, or in a @ref idfxx::persistent_log::sector_store that the app
+ * passes to it (see
  * @ref idfxx::persistent_log::config::storage).
  *
  * @code
@@ -1313,9 +1314,11 @@ private:
  * Lines that were still in RTC memory at the reset are written at the next flush. After a firmware
  * update that changes `CONFIG_IDFXX_PERSISTENT_LOG_RTC_RING_SIZE`, this function discards those
  * lines instead. If the reset interrupted the last of these lines, this function ends that line.
- * Lines that a flush was writing when the reset occurred are lost. If a power cut left a partial
- * line in flash, that line is also ended, before anything new is written. If that write fails, a
- * warning is logged and the log starts anyway.
+ * These lines include the lines that a flush was writing when the reset occurred and that didn't
+ * reach flash. This function finds which of the flush's lines reached flash. An entry that the
+ * reset cut short is then in flash twice: first its start, and then the whole entry. If a reset or
+ * a power cut left a partial line in flash, that line is also ended, before anything new is
+ * written. If that write fails, a warning is logged and the log starts anyway.
  *
  * If the storage holds log sectors or fault slots in a newer layout, as older firmware finds after
  * a rollback, they are treated as unused. This function logs a warning when it finds them while it
@@ -1411,9 +1414,11 @@ void start(config cfg = {});
  * Lines that were still in RTC memory at the reset are written at the next flush. After a firmware
  * update that changes `CONFIG_IDFXX_PERSISTENT_LOG_RTC_RING_SIZE`, this function discards those
  * lines instead. If the reset interrupted the last of these lines, this function ends that line.
- * Lines that a flush was writing when the reset occurred are lost. If a power cut left a partial
- * line in flash, that line is also ended, before anything new is written. If that write fails, a
- * warning is logged and the log starts anyway.
+ * These lines include the lines that a flush was writing when the reset occurred and that didn't
+ * reach flash. This function finds which of the flush's lines reached flash. An entry that the
+ * reset cut short is then in flash twice: first its start, and then the whole entry. If a reset or
+ * a power cut left a partial line in flash, that line is also ended, before anything new is
+ * written. If that write fails, a warning is logged and the log starts anyway.
  *
  * If the storage holds log sectors or fault slots in a newer layout, as older firmware finds after
  * a rollback, they are treated as unused. This function logs a warning when it finds them while it

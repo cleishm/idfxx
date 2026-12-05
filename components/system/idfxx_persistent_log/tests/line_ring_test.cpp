@@ -14,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <vector>
 
 using namespace idfxx::persistent_log;
 
@@ -520,3 +521,535 @@ TEST_CASE("line_ring is consistent after an append stopped at any step", "[persi
     }
 }
 #endif
+
+namespace {
+
+// A ring of 16 bytes that holds "zz\n", flushed, and then each text of `texts`, in turn, not
+// flushed.
+line_ring<16> flushed_then(const std::vector<std::string_view>& texts) {
+    auto r = fresh<16>();
+    r.append("zz\n");
+    r.mark_flushed(r.pending());
+    for (auto text : texts) {
+        r.append(text);
+    }
+    return r;
+}
+
+// A ring of 16 bytes that holds "zz\n", flushed, and then "aaaa\nbbbb\n", marked flushed for a
+// write to flash that a reset stops. The write began at index 3 and was to end at index 13. Each
+// text of `during` is appended while the write is in progress.
+line_ring<16> in_flight(const std::vector<std::string_view>& during = {}) {
+    auto r = flushed_then({"aaaa\nbbbb\n"});
+    r.mark_flushed(r.pending());
+    for (auto text : during) {
+        r.append(text);
+    }
+    return r;
+}
+
+// A ring of 16 bytes whose pending bytes wrap: "456789abcdef" at the end of `data`, then "ghij". 4
+// bytes were lost before them.
+line_ring<16> lossy_ring() {
+    auto r = fresh<16>();
+    r.append("0123456789");
+    r.append("abcdefghij");
+    return r;
+}
+
+// Checks that two rings hold the same state. With `more_dropped`, `actual` may count more bytes as
+// dropped than `expected`, and report more of them as lost, but never fewer.
+template<size_t N>
+void assert_same_ring(
+    const line_ring<N>& expected,
+    const line_ring<N>& actual,
+    bool more_dropped = false
+) {
+    TEST_ASSERT_TRUE(actual.valid());
+    TEST_ASSERT_EQUAL_UINT32(expected.begin, actual.begin);
+    TEST_ASSERT_EQUAL_UINT32(expected.flushed, actual.flushed);
+    TEST_ASSERT_EQUAL_UINT32(expected.head, actual.head);
+    if (more_dropped) {
+        TEST_ASSERT_TRUE(actual.dropped >= expected.dropped);
+        TEST_ASSERT_TRUE(actual.pending().lost >= expected.pending().lost);
+    } else {
+        TEST_ASSERT_EQUAL_UINT32(expected.dropped, actual.dropped);
+        TEST_ASSERT_EQUAL_UINT32(expected.dropped_at_flush, actual.dropped_at_flush);
+    }
+    assert_same(str(expected.pending()), str(actual.pending()));
+}
+
+} // namespace
+
+TEST_CASE(
+    "line_ring rewind_flushed marks the bytes that didn't reach flash again",
+    "[persistent_log]"
+) {
+    // `to` at the start of a line.
+    auto r = in_flight({"cc\n"});
+    r.rewind_flushed(3, 8, 13);
+    TEST_ASSERT_TRUE(r.valid());
+    TEST_ASSERT_EQUAL_UINT32(8, r.flushed);
+    assert_same("bbbb\ncc\n", str(r.pending()));
+    TEST_ASSERT_EQUAL_UINT32(0, r.pending().lost);
+    TEST_ASSERT_EQUAL_UINT32(0, r.dropped);
+    // A second call leaves the ring as it is.
+    r.rewind_flushed(3, 8, 13);
+    TEST_ASSERT_EQUAL_UINT32(8, r.flushed);
+
+    // `to` in the middle of a line goes back to the start of that line.
+    r = in_flight();
+    r.rewind_flushed(3, 10, 13);
+    TEST_ASSERT_EQUAL_UINT32(8, r.flushed);
+    assert_same("bbbb\n", str(r.pending()));
+    r = in_flight();
+    r.rewind_flushed(3, 4, 13);
+    TEST_ASSERT_EQUAL_UINT32(3, r.flushed);
+
+    // Nothing reached flash.
+    r = in_flight();
+    r.rewind_flushed(3, 3, 13);
+    TEST_ASSERT_EQUAL_UINT32(3, r.flushed);
+    assert_same("aaaa\nbbbb\n", str(r.pending()));
+    TEST_ASSERT_EQUAL_UINT32(0, r.dropped);
+
+    // `to` in a line that starts with a tab goes back to the start of its entry.
+    r = flushed_then({"aa\n\tbbb\n\tc\n"});
+    r.mark_flushed(r.pending());
+    r.rewind_flushed(3, 8, 14);
+    TEST_ASSERT_EQUAL_UINT32(3, r.flushed);
+    assert_same("aa\n\tbbb\n\tc\n", str(r.pending()));
+    r.mark_flushed(r.pending());
+    r.rewind_flushed(3, 11, 14);
+    TEST_ASSERT_EQUAL_UINT32(3, r.flushed);
+    r.mark_flushed(r.pending());
+    r.rewind_flushed(3, 6, 14);
+    TEST_ASSERT_EQUAL_UINT32(3, r.flushed);
+    TEST_ASSERT_EQUAL_UINT32(0, r.dropped);
+}
+
+TEST_CASE(
+    "line_ring rewind_flushed stops at begin and counts what it can't mark",
+    "[persistent_log]"
+) {
+    // An append during the write moved `begin` to 5, inside "aaaa\n". The byte at index 4, which
+    // didn't reach flash, is gone.
+    auto r = in_flight({"ccccccc\n"});
+    TEST_ASSERT_EQUAL_UINT32(5, r.begin);
+    r.rewind_flushed(3, 4, 13);
+    TEST_ASSERT_TRUE(r.valid());
+    TEST_ASSERT_EQUAL_UINT32(5, r.flushed);
+    TEST_ASSERT_EQUAL_UINT32(1, r.dropped);
+    TEST_ASSERT_EQUAL_UINT32(1, r.pending().lost);
+    assert_same("aa\nbbbb\nccccccc\n", str(r.pending()));
+
+    // `to` is after `begin`, but the start of its line is before `begin`. Only `start` is known to
+    // begin a line, so the bytes from `start` to `begin` are counted.
+    r = in_flight({"ccccccc\n"});
+    r.rewind_flushed(3, 6, 13);
+    TEST_ASSERT_EQUAL_UINT32(5, r.flushed);
+    TEST_ASSERT_EQUAL_UINT32(2, r.dropped);
+
+    // The start of the line is after `begin`, so nothing is lost.
+    r = in_flight({"ccccccc\n"});
+    r.rewind_flushed(3, 9, 13);
+    TEST_ASSERT_EQUAL_UINT32(8, r.flushed);
+    TEST_ASSERT_EQUAL_UINT32(0, r.dropped);
+
+    // The appends also dropped unflushed bytes after the write's end, and counted them. Only the
+    // bytes of the write from `to` on are counted now. `flushed` is already at `begin`.
+    r = in_flight({"cc\n", "0123456789abcd\n"});
+    TEST_ASSERT_EQUAL_UINT32(2, r.dropped);
+    TEST_ASSERT_EQUAL_UINT32(15, r.begin);
+    TEST_ASSERT_EQUAL_UINT32(15, r.flushed);
+    r.rewind_flushed(3, 8, 13);
+    TEST_ASSERT_TRUE(r.valid());
+    TEST_ASSERT_EQUAL_UINT32(15, r.flushed);
+    TEST_ASSERT_EQUAL_UINT32(7, r.dropped);
+    TEST_ASSERT_EQUAL_UINT32(7, r.pending().lost);
+}
+
+TEST_CASE(
+    "line_ring rewind_flushed changes nothing at flushed or for indices out of order",
+    "[persistent_log]"
+) {
+    // Everything reached flash.
+    auto r = in_flight();
+    r.rewind_flushed(3, 13, 13);
+    TEST_ASSERT_EQUAL_UINT32(13, r.flushed);
+    // The bytes were never marked flushed, as when a reset comes before mark_flushed().
+    r = fresh<16>();
+    r.append("aaaa\nbbbb\n");
+    r.rewind_flushed(0, 0, 10);
+    TEST_ASSERT_EQUAL_UINT32(0, r.flushed);
+    // `start` after `to`, `to` after `end`, and `to` past the head.
+    r = in_flight();
+    r.rewind_flushed(8, 4, 13);
+    TEST_ASSERT_EQUAL_UINT32(13, r.flushed);
+    r.rewind_flushed(3, 10, 8);
+    TEST_ASSERT_EQUAL_UINT32(13, r.flushed);
+    r.rewind_flushed(3, r.head + 1, 13);
+    TEST_ASSERT_EQUAL_UINT32(13, r.flushed);
+    TEST_ASSERT_EQUAL_UINT32(0, r.dropped);
+    TEST_ASSERT_TRUE(r.valid());
+}
+
+// The call is stopped by an exception thrown from its step hook.
+#ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
+TEST_CASE("line_ring rewind_flushed is consistent after a stop at any step", "[persistent_log]") {
+    // Each case gives what was appended during the write, and where the write stopped. Together,
+    // the cases reach every step.
+    struct scenario {
+        std::vector<std::string_view> during;
+        uint32_t to;
+    };
+    int reached[2] = {};
+    for (const scenario& s : {
+             scenario{{}, 10},
+             scenario{{"ccccccc\n"}, 4},
+             scenario{{"ccccccc\n"}, 6},
+             scenario{{"cc\n", "0123456789abcd\n"}, 8},
+         }) {
+        auto done = in_flight(s.during);
+        done.rewind_flushed(3, s.to, 13);
+        for (auto at : {rewind_step::counted_dropped, rewind_step::moved_flushed}) {
+            auto r = in_flight(s.during);
+            bool stopped = false;
+            try {
+                r.rewind_flushed(3, s.to, 13, [&](rewind_step step) {
+                    if (step == at) {
+                        throw stop{};
+                    }
+                });
+            } catch (const stop&) {
+                stopped = true;
+            }
+            if (!stopped) {
+                continue; // this call has no such step
+            }
+            ++reached[static_cast<int>(at)];
+
+            // The next boot finds the ring valid, and calls again. The two calls leave the ring as
+            // one call does, except that they may count the lost bytes twice. They never count
+            // fewer.
+            TEST_ASSERT_TRUE(r.valid());
+            r.rewind_flushed(3, s.to, 13);
+            assert_same_ring(done, r, true);
+        }
+        // A call after a call that completed leaves `flushed` where it is.
+        auto again = done;
+        again.rewind_flushed(3, s.to, 13);
+        TEST_ASSERT_EQUAL_UINT32(done.flushed, again.flushed);
+        TEST_ASSERT_TRUE(again.dropped >= done.dropped);
+    }
+    for (int n : reached) {
+        TEST_ASSERT_GREATER_THAN(0, n);
+    }
+}
+#endif
+
+namespace {
+
+// Takes the pending bytes of a copy of `start`, appends each text of `during`, and marks the bytes
+// flushed in two parts: the first `n` bytes, then the rest. Checks that this leaves the ring as one
+// mark_flushed() of all the bytes does.
+void assert_split_marks_all(
+    const line_ring<16>& start,
+    size_t n,
+    const std::vector<std::string_view>& during = {}
+) {
+    auto whole = start;
+    const auto p = whole.pending();
+    for (auto text : during) {
+        whole.append(text);
+    }
+    whole.mark_flushed(p);
+
+    auto split = start;
+    auto q = split.pending();
+    for (auto text : during) {
+        split.append(text);
+    }
+    const auto front = line_ring<16>::split_front(q, n);
+    split.mark_flushed(front);
+    split.mark_flushed(q);
+    assert_same_ring(whole, split);
+}
+
+} // namespace
+
+TEST_CASE("line_ring split_front splits the first bytes off pending bytes", "[persistent_log]") {
+    // The pending bytes wrap: "456789abcdef" at the end of `data`, then "ghij". 4 bytes were lost
+    // before them.
+    auto r = lossy_ring();
+    const auto all = r.pending();
+    TEST_ASSERT_EQUAL_size_t(12, all.first.size());
+    TEST_ASSERT_EQUAL_UINT32(4, all.lost);
+    TEST_ASSERT_EQUAL_UINT32(20, all.end);
+
+    // Within the first run.
+    auto p = all;
+    auto front = line_ring<16>::split_front(p, 3);
+    assert_same("456", str(front));
+    TEST_ASSERT_EQUAL_UINT32(7, front.end);
+    TEST_ASSERT_EQUAL_UINT32(4, front.lost);
+    assert_same("789abcdefghij", str(p));
+    TEST_ASSERT_EQUAL_UINT32(20, p.end);
+    TEST_ASSERT_EQUAL_UINT32(0, p.lost);
+
+    // At the end of the first run. The rest is then the first run of p.
+    p = all;
+    front = line_ring<16>::split_front(p, 12);
+    assert_same("456789abcdef", str(front));
+    TEST_ASSERT_TRUE(front.second.empty());
+    TEST_ASSERT_EQUAL_UINT32(16, front.end);
+    assert_same("ghij", str(p));
+    TEST_ASSERT_EQUAL_size_t(4, p.first.size());
+    TEST_ASSERT_TRUE(p.second.empty());
+    TEST_ASSERT_EQUAL_UINT32(0, p.lost);
+
+    // Across the wrap.
+    p = all;
+    front = line_ring<16>::split_front(p, 14);
+    assert_same("456789abcdefgh", str(front));
+    TEST_ASSERT_EQUAL_UINT32(18, front.end);
+    TEST_ASSERT_EQUAL_UINT32(4, front.lost);
+    assert_same("ij", str(p));
+    TEST_ASSERT_EQUAL_size_t(2, p.first.size());
+    TEST_ASSERT_TRUE(p.second.empty());
+    TEST_ASSERT_EQUAL_UINT32(20, p.end);
+
+    // No bytes. The first part still reports the loss.
+    p = all;
+    front = line_ring<16>::split_front(p, 0);
+    TEST_ASSERT_EQUAL_size_t(0, front.size());
+    TEST_ASSERT_EQUAL_UINT32(4, front.end);
+    TEST_ASSERT_EQUAL_UINT32(4, front.lost);
+    assert_same(str(all), str(p));
+    TEST_ASSERT_EQUAL_UINT32(20, p.end);
+    TEST_ASSERT_EQUAL_UINT32(0, p.lost);
+
+    // A number larger than the size of p is taken as that size.
+    for (size_t n : {size_t{16}, size_t{17}, size_t{1000}}) {
+        p = all;
+        front = line_ring<16>::split_front(p, n);
+        assert_same(str(all), str(front));
+        TEST_ASSERT_EQUAL_UINT32(20, front.end);
+        TEST_ASSERT_EQUAL_UINT32(4, front.lost);
+        TEST_ASSERT_EQUAL_size_t(0, p.size());
+        TEST_ASSERT_EQUAL_UINT32(20, p.end);
+        TEST_ASSERT_EQUAL_UINT32(0, p.lost);
+    }
+}
+
+TEST_CASE(
+    "line_ring marking the parts of a split in turn marks what one mark_flushed marks",
+    "[persistent_log]"
+) {
+    // Pending bytes that wrap and report a loss, split at each point.
+    auto lossy = lossy_ring();
+    for (size_t n = 0; n <= 17; ++n) {
+        assert_split_marks_all(lossy, n);
+    }
+
+    // Appends after pending() release some of the bytes, all of them, or all of them and more.
+    auto plain = fresh<16>();
+    plain.append("0123456789");
+    for (size_t n : {size_t{0}, size_t{3}, size_t{8}, size_t{9}, size_t{10}}) {
+        assert_split_marks_all(plain, n, {"abcdefghijklmn"});
+        assert_split_marks_all(plain, n, {"abcdefghij", "klmnopqrst"});
+    }
+    // As above, when the pending bytes report a loss.
+    for (size_t n : {size_t{0}, size_t{2}, size_t{5}, size_t{16}}) {
+        assert_split_marks_all(lossy, n, {"klm"});
+        assert_split_marks_all(lossy, n, {"klmnopqrstuvwxyz"});
+    }
+
+    // Appends between the two marks, as during a flush. The loss and the bytes of p are marked
+    // as told. Only the bytes that the appends released past the end of p are lost.
+    auto r = lossy;
+    auto p = r.pending();
+    r.mark_flushed(line_ring<16>::split_front(p, 5));
+    TEST_ASSERT_EQUAL_UINT32(0, r.pending().lost);
+    r.append("klmnopqrst"); // releases 5 bytes of p
+    r.mark_flushed(p);
+    TEST_ASSERT_TRUE(r.valid());
+    TEST_ASSERT_EQUAL_UINT32(20, r.flushed);
+    TEST_ASSERT_EQUAL_UINT32(0, r.pending().lost);
+    assert_same("klmnopqrst", str(r.pending()));
+    r = lossy;
+    p = r.pending();
+    r.mark_flushed(line_ring<16>::split_front(p, 5));
+    r.append("klmnopqrstuvwxyz"); // releases the other 11 bytes of p
+    r.append("AB");               // releases 2 bytes past p
+    r.mark_flushed(p);
+    TEST_ASSERT_TRUE(r.valid());
+    TEST_ASSERT_EQUAL_UINT32(2, r.pending().lost);
+    assert_same("mnopqrstuvwxyzAB", str(r.pending()));
+}
+
+TEST_CASE(
+    "line_ring drop_unwritten counts the bytes of a write that are behind flushed",
+    "[persistent_log]"
+) {
+    // The write's bytes are all behind `flushed`, so all of them are counted.
+    auto r = in_flight({"cc\n"});
+    r.drop_unwritten(3, 13);
+    TEST_ASSERT_TRUE(r.valid());
+    TEST_ASSERT_EQUAL_UINT32(13, r.flushed);
+    TEST_ASSERT_EQUAL_UINT32(10, r.dropped);
+    TEST_ASSERT_EQUAL_UINT32(10, r.pending().lost);
+    assert_same("cc\n", str(r.pending()));
+    // A flush then reports the loss once.
+    r.mark_flushed(r.pending());
+    TEST_ASSERT_EQUAL_UINT32(0, r.pending().lost);
+
+    // Only the bytes up to `flushed` are counted.
+    r = flushed_then({"aaaa\n"});
+    r.mark_flushed(r.pending());
+    r.append("bbbb\n");
+    r.drop_unwritten(3, 13);
+    TEST_ASSERT_EQUAL_UINT32(8, r.flushed);
+    TEST_ASSERT_EQUAL_UINT32(5, r.dropped);
+    assert_same("bbbb\n", str(r.pending()));
+
+    // Appends during the write dropped unflushed bytes after its end, and counted them. Only the
+    // bytes of the write, up to `end`, are counted now.
+    r = in_flight({"cc\n", "0123456789abcd\n"});
+    TEST_ASSERT_EQUAL_UINT32(2, r.dropped);
+    TEST_ASSERT_EQUAL_UINT32(15, r.flushed);
+    r.drop_unwritten(3, 13);
+    TEST_ASSERT_TRUE(r.valid());
+    TEST_ASSERT_EQUAL_UINT32(15, r.flushed);
+    TEST_ASSERT_EQUAL_UINT32(12, r.dropped);
+    TEST_ASSERT_EQUAL_UINT32(12, r.pending().lost);
+}
+
+TEST_CASE(
+    "line_ring drop_unwritten counts nothing for bytes not flushed or for bad indices",
+    "[persistent_log]"
+) {
+    // The bytes were never marked flushed, as when a reset comes between the arm of the flush
+    // record and mark_flushed(). They are flushed again, so nothing is lost.
+    auto r = flushed_then({"aaaa\nbbbb\n"});
+    r.drop_unwritten(3, 13);
+    TEST_ASSERT_EQUAL_UINT32(3, r.flushed);
+    TEST_ASSERT_EQUAL_UINT32(0, r.dropped);
+    // `start` after `flushed`.
+    r.drop_unwritten(8, 13);
+    TEST_ASSERT_EQUAL_UINT32(0, r.dropped);
+    assert_same("aaaa\nbbbb\n", str(r.pending()));
+
+    // `start` after `end`, and a write that reached its end.
+    r = in_flight();
+    r.drop_unwritten(8, 3);
+    TEST_ASSERT_EQUAL_UINT32(0, r.dropped);
+    r.drop_unwritten(13, 13);
+    TEST_ASSERT_EQUAL_UINT32(0, r.dropped);
+    TEST_ASSERT_TRUE(r.valid());
+
+    // Indices at or past the modulus.
+    auto big = fresh<6144>();
+    big.append("aaaa\nbbbb\n");
+    big.mark_flushed(big.pending());
+    const auto out = static_cast<uint32_t>(line_ring<6144>::modulus);
+    big.drop_unwritten(out, 10);
+    big.drop_unwritten(0, out);
+    big.drop_unwritten(0xFFFFFFFF, 0xFFFFFFFF);
+    TEST_ASSERT_EQUAL_UINT32(0, big.dropped);
+    TEST_ASSERT_TRUE(big.valid());
+    big.drop_unwritten(0, 10);
+    TEST_ASSERT_EQUAL_UINT32(10, big.dropped);
+}
+
+TEST_CASE(
+    "line_ring pending begins at a line only when the byte before it is a newline in the ring",
+    "[persistent_log]"
+) {
+    // After a reset, no byte is before the pending bytes.
+    auto r = fresh<16>();
+    r.append("aa\n");
+    TEST_ASSERT_FALSE(r.pending().at_line);
+    // The flushed bytes end with a newline.
+    r.mark_flushed(r.pending());
+    r.append("bb\n");
+    TEST_ASSERT_TRUE(r.pending().at_line);
+    // The flushed bytes end in the middle of a line.
+    r = fresh<16>();
+    r.append("aa");
+    r.mark_flushed(r.pending());
+    r.append("bb\n");
+    TEST_ASSERT_FALSE(r.pending().at_line);
+
+    // Appends overwrite flushed bytes, but the newline before the pending bytes is still in the
+    // ring.
+    r = fresh<16>();
+    r.append("aaaa\n");
+    r.mark_flushed(r.pending());
+    r.append("bbbbbbbbbbbbb\n");
+    TEST_ASSERT_EQUAL_UINT32(3, r.begin);
+    TEST_ASSERT_TRUE(r.pending().at_line);
+    // An append drops a pending byte, so the byte before the pending bytes is gone.
+    r.append("cc\n");
+    TEST_ASSERT_EQUAL_UINT32(r.begin, r.flushed);
+    TEST_ASSERT_EQUAL_UINT32(1, r.pending().lost);
+    TEST_ASSERT_FALSE(r.pending().at_line);
+
+    // drop_unwritten leaves `flushed` where it is, after the newline that ends the write. The
+    // next pending bytes report the loss, and begin at a line.
+    r = in_flight({"cc\n"});
+    r.drop_unwritten(3, 13);
+    TEST_ASSERT_EQUAL_UINT32(10, r.pending().lost);
+    TEST_ASSERT_TRUE(r.pending().at_line);
+    // When appends during the write dropped bytes after its end, the byte before `flushed` is
+    // gone.
+    r = in_flight({"cc\n", "0123456789abcd\n"});
+    r.drop_unwritten(3, 13);
+    TEST_ASSERT_FALSE(r.pending().at_line);
+}
+
+TEST_CASE("line_ring split_front gives each part whether it begins at a line", "[persistent_log]") {
+    auto r = flushed_then({"aa\nbbb\n"});
+    const auto all = r.pending();
+    TEST_ASSERT_TRUE(all.at_line);
+
+    // The first part begins where p began. The rest begins at a line when the first part ends
+    // with a newline.
+    auto p = all;
+    auto front = line_ring<16>::split_front(p, 3);
+    TEST_ASSERT_TRUE(front.at_line);
+    TEST_ASSERT_TRUE(p.at_line);
+    p = all;
+    front = line_ring<16>::split_front(p, 2);
+    TEST_ASSERT_TRUE(front.at_line);
+    TEST_ASSERT_FALSE(p.at_line);
+    // With no bytes split off, the rest begins where p began.
+    p = all;
+    front = line_ring<16>::split_front(p, 0);
+    TEST_ASSERT_TRUE(front.at_line);
+    TEST_ASSERT_TRUE(p.at_line);
+    // Pending bytes that begin in the middle of a line.
+    auto lossy = lossy_ring();
+    p = lossy.pending();
+    TEST_ASSERT_FALSE(p.at_line);
+    front = line_ring<16>::split_front(p, 3);
+    TEST_ASSERT_FALSE(front.at_line);
+    TEST_ASSERT_FALSE(p.at_line);
+
+    // The first part ends in the second run, after the wrap.
+    r = flushed_then({"0123456789ab\n", "c\n"});
+    const auto wrapped = r.pending();
+    TEST_ASSERT_FALSE(wrapped.second.empty());
+    TEST_ASSERT_TRUE(wrapped.at_line);
+    p = wrapped;
+    front = line_ring<16>::split_front(p, 15);
+    TEST_ASSERT_FALSE(front.second.empty());
+    TEST_ASSERT_TRUE(p.at_line);
+    p = wrapped;
+    front = line_ring<16>::split_front(p, 14);
+    TEST_ASSERT_FALSE(p.at_line);
+    p = wrapped;
+    front = line_ring<16>::split_front(p, 13);
+    TEST_ASSERT_TRUE(front.second.empty());
+    TEST_ASSERT_TRUE(p.at_line);
+}

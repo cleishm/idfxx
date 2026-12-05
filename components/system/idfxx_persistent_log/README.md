@@ -336,11 +336,12 @@ as it was written is listed with `damaged()` set.
 - **The formatting `append()` uses stack.** It formats its text into a buffer of
   `CONFIG_IDFXX_PERSISTENT_LOG_MAX_LINE` bytes (256 by default) on the calling task's stack. This
   is in addition to the stack that `append(text)` and `std::format` use.
-- **A reset during a flush loses the lines being flushed.** Lines still in RTC memory at a reset
-  are written at the next flush. The lines that a flush was writing when the reset happened are
-  lost, rather than written twice. A power cut loses everything in RTC memory. After a firmware
-  update that changes `CONFIG_IDFXX_PERSISTENT_LOG_RTC_RING_SIZE`, `start()` discards the lines in
-  RTC memory.
+- **A reset keeps the lines in RTC memory.** Lines still in RTC memory at a reset are written at
+  the next flush. This includes the lines that a flush was writing when the reset happened and
+  that didn't reach flash. `start()` finds which of these lines reached flash, and the next flush
+  writes the rest. An entry that the reset cut short is in flash twice: first its start, and then
+  the whole entry. A power cut loses everything in RTC memory. After a firmware update that changes
+  `CONFIG_IDFXX_PERSISTENT_LOG_RTC_RING_SIZE`, `start()` discards the lines in RTC memory.
 - **Recording a fault uses stack.** `record_fault` uses up to about 4.7 KiB of the calling task's
   stack in ESP-IDF's default debug build (`-Og`), or 3.1 KiB when built for size (`-Os`), measured
   on esp32s3. ESP-IDF's main task has 3584 bytes by default (`CONFIG_ESP_MAIN_TASK_STACK_SIZE`).

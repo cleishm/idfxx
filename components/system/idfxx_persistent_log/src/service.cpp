@@ -252,23 +252,69 @@ private:
     std::lock_guard<std::mutex> _lock;
 };
 
+// Stores the log's head in @p w. The geometry in @p w is left as it is. Call it with s_flash held.
+void store_head(internal::head_words& w) noexcept {
+    const auto h = s_log ? s_log->head() : std::nullopt;
+    w.has_head = h ? 1 : 0;
+    w.sector = h ? h->sector : 0;
+    w.offset = h ? h->offset : 0;
+    w.seq = h ? h->seq : 0;
+}
+
+// Returns true when @p w was taken on a log range of the geometry @p sector_size and @p size.
+bool same_geometry(const internal::head_words& w, size_t sector_size, size_t size) noexcept {
+    return w.sector_size == sector_size && w.size == size;
+}
+
+// Returns the head that @p w holds, or nothing when the log was empty.
+std::optional<position> head_of(const internal::head_words& w) noexcept {
+    if (w.has_head != 1) {
+        return std::nullopt;
+    }
+    return position{.sector = w.sector, .offset = w.offset, .seq = w.seq};
+}
+
 // Call it with s_flash held.
 void save_hint() noexcept {
-    const auto h = s_log ? s_log->head() : std::nullopt;
-    s_rtc.hint.has_hint = h ? 1 : 0;
-    s_rtc.hint.sector = h ? h->sector : 0;
-    s_rtc.hint.offset = h ? h->offset : 0;
-    s_rtc.hint.seq = h ? h->seq : 0;
+    store_head(s_rtc.hint.head);
     internal::seal(s_rtc.hint);
 }
 
 // Call it with s_flash held.
 std::optional<position> kept_hint(uint32_t sector_size, uint32_t size) noexcept {
     const auto& h = s_rtc.hint;
-    if (!internal::valid(h) || h.has_hint != 1 || h.sector_size != sector_size || h.size != size) {
+    if (!internal::valid(h) || !same_geometry(h.head, sector_size, size)) {
         return std::nullopt;
     }
-    return position{.sector = h.sector, .offset = h.offset, .seq = h.seq};
+    return head_of(h.head);
+}
+
+// Arms the flush record in RTC memory for the text that a flush is about to write: the ring's
+// pending bytes @p p, which the log takes at its head. Call it with s_flash held, after anything
+// that the flush appends before the text.
+void arm_flush(const pending_bytes& p) noexcept {
+    auto& f = s_rtc.flush;
+    f.armed = 1;
+    f.head.sector_size = static_cast<uint32_t>(s_log_region->sector_size());
+    f.head.size = static_cast<uint32_t>(s_log_region->size());
+    store_head(f.head);
+    f.begin = ring_type::back(p.end, static_cast<uint32_t>(p.size()));
+    f.end = p.end;
+    internal::seal(f);
+}
+
+// Disarms the flush record in RTC memory. Call it with s_flash held.
+void disarm_flush() noexcept {
+    std::memset(&s_rtc.flush, 0, sizeof s_rtc.flush);
+    internal::seal(s_rtc.flush);
+}
+
+// Disarms the flush record, then empties the ring. The record is disarmed first, so that a reset
+// between the two never leaves the record armed with indices of the old ring. Call it with s_flash
+// and s_ring_lock held.
+void reset_ring_locked() noexcept {
+    disarm_flush();
+    s_ring.reset();
 }
 
 size_t ring_unflushed() noexcept {
@@ -378,15 +424,11 @@ idfxx::result<void> move_ring_locked() {
         // The ring is valid from start on, unless something else changes its memory. In that case
         // its contents can't be trusted, and they are counted as lost.
         const size_t lost = std::min(s_ring.unflushed(), ring_size);
-        s_ring.reset();
+        reset_ring_locked();
         s_ring.dropped = static_cast<uint32_t>(lost);
     }
-    const auto p = s_ring.pending();
+    auto p = s_ring.pending();
     const size_t size = copy_pending(p);
-    // The bytes are marked flushed before they are written. A reset or a failed write in the middle
-    // of the flush loses the rest of the bytes, rather than writing again the part already in
-    // flash.
-    s_ring.mark_flushed(p);
     portEXIT_CRITICAL_SAFE(&s_ring_lock);
     if (size == 0 && p.lost == 0) {
         return {};
@@ -398,21 +440,63 @@ idfxx::result<void> move_ring_locked() {
         // start. That line is left out, up to its newline, and its bytes are counted with the lost
         // bytes in a separate line. The lines after it that start with a tab continue its entry, so
         // they are left out and counted with it.
-        from = detail::entry_start([](size_t i) { return s_flush_buffer[i]; }, 0, size, false);
-        // The ring has marked the loss as reported, so it is counted now, whether or not the line
-        // that reports it is written.
+        // When the ring knows that the bytes begin at the start of a line, only the lines that
+        // start with a tab are left out.
+        from = detail::entry_start([](size_t i) { return s_flush_buffer[i]; }, 0, size, p.at_line);
+        // The loss is counted and its line is written, then the ring marks the loss as reported,
+        // with the bytes left out. The ring marks it whether or not the line is written, so that a
+        // failed write never counts it again. A reset before the ring marks it reports it again at
+        // the next flush, but never hides it. A reset after that never reports it twice, and the
+        // next flush begins at the text below, at the start of an entry.
         const uint64_t lost = uint64_t{p.lost} + from;
         count_dropped(lost);
         written = append_loss(lost);
+        const auto left_out = ring_type::split_front(p, from);
+        portENTER_CRITICAL_SAFE(&s_ring_lock);
+        s_ring.mark_flushed(left_out);
+        portEXIT_CRITICAL_SAFE(&s_ring_lock);
     }
+    // The text goes at the log's head, so a line that the log leaves open is ended first. The
+    // flush record then holds where the text begins. If the line can't be ended, the text isn't
+    // written.
+    bool armed = false;
     if (from < size) {
+        append_counts ended_with;
+        auto ended = s_log->try_end_line(ended_with);
+        count_append(ended_with, ended);
+        if (ended) {
+            arm_flush(p);
+            armed = true;
+        } else {
+            ESP_LOGE(
+                TAG,
+                "%u bytes are lost because ending the last line in flash failed: %s",
+                static_cast<unsigned>(size - from),
+                ended.error().message().c_str()
+            );
+            if (written) {
+                written = ended;
+            }
+        }
+    }
+    // The text is marked flushed before it is written, so that a failed write never writes again
+    // the part already in flash. A reset during the write leaves the flush record armed. The next
+    // start then marks the bytes that didn't reach flash as not flushed again. A reset before this
+    // point leaves the text unmarked, so that it is flushed again.
+    if (from < size) {
+        portENTER_CRITICAL_SAFE(&s_ring_lock);
+        s_ring.mark_flushed(p);
+        portEXIT_CRITICAL_SAFE(&s_ring_lock);
         size_t appended = 0;
-        auto lines = append_to_log({s_flush_buffer + from, size - from}, appended);
+        if (armed) {
+            auto lines = append_to_log({s_flush_buffer + from, size - from}, appended);
+            disarm_flush();
+            if (written) {
+                written = lines;
+            }
+        }
         // The ring has marked the bytes as flushed, so the bytes that didn't reach flash are lost.
         count_dropped(size - from - appended);
-        if (written) {
-            written = lines;
-        }
     }
     save_hint();
     return written;
@@ -802,6 +886,54 @@ void register_sleep_hook() {
     }
 }
 
+// Takes the flush record in RTC memory into account, right after @p log is opened, before anything
+// is appended to it. When the record is armed, a reset came while a flush wrote its text. The text
+// that reached flash is counted, and the ring marks the rest as not flushed again, so that the next
+// flush writes it. The record is then disarmed. The count is not known when the record was taken
+// on a log range of another geometry, when the log no longer holds the text's start, or when
+// reading the log fails. The ring then counts the text that it marked flushed as lost, so that the
+// next flush reports the loss. @p sector_size and @p size are the geometry of the log's range. Call
+// it with s_flash held, with the ring valid. It is never inlined, so that its locals are not in
+// open_flash's frame.
+[[gnu::noinline]] void recover_flush(const flash_log& log, size_t sector_size, size_t size) {
+    const auto& f = s_rtc.flush;
+    if (!internal::valid(f) || f.armed == 0) {
+        return;
+    }
+    std::optional<size_t> reached;
+    if (same_geometry(f.head, sector_size, size)) {
+        // A log that was empty took the text in its first sector, which is sector 0 with sequence
+        // number 0. If the log is still empty, none of the text reached flash.
+        const auto head = head_of(f.head);
+        const position from =
+            head.value_or(position{.sector = 0, .offset = sector_header_size, .seq = 0});
+        if (!head && !log.head()) {
+            reached = 0;
+        } else if (auto counted = log.try_count_text(from)) {
+            reached = *counted;
+        } else {
+            ESP_LOGW(
+                TAG,
+                "reading the text of a flush that a reset stopped failed: %s",
+                counted.error().message().c_str()
+            );
+        }
+    }
+    // The loss is counted before the record is disarmed. A reset between the two counts it again,
+    // but never hides it.
+    portENTER_CRITICAL_SAFE(&s_ring_lock);
+    if (reached) {
+        const uint32_t length = ring_type::distance(f.begin, f.end);
+        const uint32_t to =
+            ring_type::advance(f.begin, static_cast<uint32_t>(std::min<size_t>(*reached, length)));
+        s_ring.rewind_flushed(f.begin, to, f.end);
+    } else {
+        s_ring.drop_unwritten(f.begin, f.end);
+    }
+    portEXIT_CRITICAL_SAFE(&s_ring_lock);
+    disarm_flush();
+}
+
 // Opens the stores, the log and the fault store, and takes the store from @p cfg. Call it with
 // s_lifecycle held and start_undo armed. If this function fails, start_undo closes what it left
 // open.
@@ -839,10 +971,11 @@ void register_sleep_hook() {
     count_wake();
     // This runs before the log is published, so that a flush that waits for the lock never reads a
     // ring left by a power-on or by a build with another ring size. A line that a reset left
-    // unfinished is ended, so that the next line isn't joined to it.
+    // unfinished is ended, so that the next line isn't joined to it. The text of a flush that a
+    // reset stopped is gone with a ring that isn't valid.
     portENTER_CRITICAL_SAFE(&s_ring_lock);
     if (!s_ring.valid()) {
-        s_ring.reset();
+        reset_ring_locked();
     }
     s_ring.end_line();
     portEXIT_CRITICAL_SAFE(&s_ring_lock);
@@ -857,6 +990,9 @@ void register_sleep_hook() {
     if (!opened) {
         return idfxx::error(opened.error());
     }
+    // This counts the text at the log's end, so it comes before anything is appended to the log.
+    // The newline below that ends a line left open is such an append.
+    recover_flush(*opened, sector_size, log_bytes);
     if (cfg.faults) {
         if (auto faults = open_faults(cfg.faults->slot_size, log_sectors, fault_sectors); !faults) {
             return faults;
@@ -877,8 +1013,8 @@ void register_sleep_hook() {
     s_wake = s_rtc.wake.wake;
     s_wall_clock = cfg.wall_clock;
     s_log.emplace(std::move(*opened));
-    s_rtc.hint.sector_size = static_cast<uint32_t>(sector_size);
-    s_rtc.hint.size = static_cast<uint32_t>(log_bytes);
+    s_rtc.hint.head.sector_size = static_cast<uint32_t>(sector_size);
+    s_rtc.hint.head.size = static_cast<uint32_t>(log_bytes);
     save_hint();
 
     warn_newer_format(label);
@@ -1956,6 +2092,7 @@ void internal::check_rtc(bool deep_sleep_wake) noexcept {
     (void)keep_or_reset(s_rtc.hint);
     (void)keep_or_reset(s_rtc.faults);
     (void)keep_or_reset(s_rtc.counters);
+    (void)keep_or_reset(s_rtc.flush);
     const bool woke = keep_or_reset(s_rtc.wake) && deep_sleep_wake;
     s_rtc.wake.wake = woke ? s_rtc.wake.wake + 1 : 0;
     internal::seal(s_rtc.wake);
@@ -2296,7 +2433,7 @@ idfxx::result<void> try_clear() {
     // holds is lost, not cleared, so it is counted, as a flush and status() count it.
     portENTER_CRITICAL_SAFE(&s_ring_lock);
     const uint32_t lost = count_ring_locked().lost;
-    s_ring.reset();
+    reset_ring_locked();
     portEXIT_CRITICAL_SAFE(&s_ring_lock);
     count_dropped(lost);
     auto cleared = s_log->try_clear();

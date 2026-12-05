@@ -1638,6 +1638,9 @@ TEST_CASE("flash_log's throwing calls throw what the try_ calls return", "[persi
     flash.append("more\n", counts);
     TEST_ASSERT_EQUAL_size_t(5, counts.text);
     TEST_ASSERT_TRUE("after\ncut\ncut again\nmore\n" == read_all(flash));
+    const position at = *flash.head();
+    flash.append("last\n");
+    TEST_ASSERT_TRUE(flash.count_text(at) == std::optional<size_t>(5));
 
     store.cut_after(0);
     TEST_ASSERT_TRUE(code_of([&] { flash.append("lost\n"); }) == idfxx::errc::invalid_state);
@@ -1646,6 +1649,7 @@ TEST_CASE("flash_log's throwing calls throw what the try_ calls return", "[persi
     TEST_ASSERT_TRUE(code_of([&] { (void)flash.tail(tail); }) == idfxx::errc::invalid_state);
     TEST_ASSERT_TRUE(code_of([&] { flash.end_line(); }) == idfxx::errc::invalid_state);
     TEST_ASSERT_TRUE(code_of([&] { flash.end_line(counts); }) == idfxx::errc::invalid_state);
+    TEST_ASSERT_TRUE(code_of([&] { (void)flash.count_text(at); }) == idfxx::errc::invalid_state);
 }
 #endif
 
@@ -2033,4 +2037,139 @@ TEST_CASE(
     std::printf("flash_log tail reader read %u bytes\n", unsigned(read));
     TEST_ASSERT_LESS_OR_EQUAL_size_t(512, read);
     assert_same(lines(365, 13), got);
+}
+
+TEST_CASE("flash_log end_line after an append reads nothing", "[persistent_log]") {
+    // The append shows how the log ends, so end_line doesn't search back for it.
+    testing::counting_store store(8, small_sector);
+    auto flash = open_log(store);
+    append(flash, "line\n");
+    store.reset_count();
+    TEST_ASSERT_TRUE(flash.try_end_line().has_value());
+    TEST_ASSERT_EQUAL_size_t(0, store.bytes_read());
+    append(flash, "open");
+    store.reset_count();
+    append_counts counts;
+    TEST_ASSERT_TRUE(flash.try_end_line(counts).has_value());
+    TEST_ASSERT_EQUAL_size_t(0, store.bytes_read());
+    TEST_ASSERT_EQUAL_size_t(1, counts.newline);
+    assert_same("line\nopen\n", read_all(flash));
+}
+
+// =============================================================================
+// Counting the text after a position
+// =============================================================================
+
+namespace {
+
+// Returns the text in `flash` from `from` to its end, which must be known.
+size_t counted(const flash_log& flash, const position& from) {
+    auto n = flash.try_count_text(from);
+    TEST_ASSERT_TRUE(n.has_value());
+    TEST_ASSERT_TRUE(n->has_value());
+    return **n;
+}
+
+// Returns true when the text in `flash` from `from` to its end is not known.
+bool unknown(const flash_log& flash, const position& from) {
+    auto n = flash.try_count_text(from);
+    TEST_ASSERT_TRUE(n.has_value());
+    return !n->has_value();
+}
+
+} // namespace
+
+TEST_CASE("flash_log count_text counts the text after a position", "[persistent_log]") {
+    ram_sector_store store(8, small_sector);
+    auto flash = open_log(store);
+    append_lines(flash, 0, 3);
+    const position at = *flash.head();
+    TEST_ASSERT_EQUAL_size_t(0, counted(flash, at));
+    append(flash, lines(3, 1));
+    append(flash, lines(4, 2));
+    TEST_ASSERT_EQUAL_size_t(33, counted(flash, at));
+    // A log opened again gives the same count.
+    auto reopened = open_log(store);
+    TEST_ASSERT_EQUAL_size_t(33, counted(reopened, at));
+    // From the sector's first record, the count holds every line in the sector.
+    const position first{.sector = at.sector, .offset = sector_header_size, .seq = at.seq};
+    TEST_ASSERT_EQUAL_size_t(66, counted(reopened, first));
+}
+
+TEST_CASE("flash_log count_text follows the text into the next sectors", "[persistent_log]") {
+    ram_sector_store store(8, small_sector);
+    auto flash = open_log(store);
+    append_lines(flash, 0, 3);
+    const position at = *flash.head();
+    const std::string text = lines(3, 40);
+    append(flash, text);
+    TEST_ASSERT_EQUAL_UINT32(at.sector + 2, flash.head()->sector);
+    TEST_ASSERT_EQUAL_size_t(text.size(), counted(open_log(store), at));
+}
+
+TEST_CASE(
+    "flash_log count_text starts in the next sector from the end of a sector",
+    "[persistent_log]"
+) {
+    ram_sector_store store(8, small_sector);
+    auto flash = open_log(store);
+    append_lines(flash, 0, 4);
+    store.cut_after(record_header_size + 3);
+    TEST_ASSERT_FALSE(flash.try_append("this line is torn\n").has_value());
+    store.restore_power();
+    // The open moves the writer past the torn record, to the end of the sector.
+    auto reopened = open_log(store);
+    const position at = *reopened.head();
+    TEST_ASSERT_EQUAL_UINT32(small_sector, at.offset);
+    TEST_ASSERT_EQUAL_size_t(0, counted(reopened, at));
+    append(reopened, "after\n");
+    TEST_ASSERT_EQUAL_size_t(6, counted(reopened, at));
+}
+
+TEST_CASE("flash_log count_text stops at a record a power cut tore", "[persistent_log]") {
+    ram_sector_store store(8, small_sector);
+    auto flash = open_log(store);
+    append_lines(flash, 0, 2);
+    const position at = *flash.head();
+    append(flash, "first\n");
+    store.cut_after(record_header_size + 3);
+    TEST_ASSERT_FALSE(flash.try_append("this line is torn\n").has_value());
+    store.restore_power();
+    TEST_ASSERT_EQUAL_size_t(6, counted(open_log(store), at));
+
+    // A text that spans two sectors, torn in the second. The first sector's record holds 154
+    // bytes in 160 bytes of writes. Starting the second sector writes its 16-byte header, and the
+    // power is cut 8 bytes into the record after it.
+    ram_sector_store spanned(8, small_sector);
+    auto flash2 = open_log(spanned);
+    append_lines(flash2, 0, 2);
+    const position at2 = *flash2.head();
+    TEST_ASSERT_EQUAL_UINT32(96, at2.offset);
+    spanned.cut_after(160 + block_size + 8);
+    TEST_ASSERT_FALSE(flash2.try_append(lines(10, 30)).has_value());
+    spanned.restore_power();
+    auto reopened = open_log(spanned);
+    TEST_ASSERT_EQUAL_UINT32(at2.sector + 1, reopened.head()->sector);
+    TEST_ASSERT_EQUAL_size_t(154, counted(reopened, at2));
+}
+
+TEST_CASE("flash_log count_text doesn't know a position that doesn't hold", "[persistent_log]") {
+    ram_sector_store store(4, small_sector);
+    auto flash = open_log(store);
+    append_lines(flash, 0, 2);
+    const position at = *flash.head();
+    // The sector doesn't carry the sequence number.
+    TEST_ASSERT_TRUE(unknown(flash, position{.sector = at.sector, .offset = at.offset, .seq = 1}));
+    // Positions outside the log's geometry.
+    TEST_ASSERT_TRUE(unknown(flash, position{.sector = 4, .offset = at.offset, .seq = at.seq}));
+    TEST_ASSERT_TRUE(
+        unknown(flash, position{.sector = at.sector, .offset = 2 * small_sector, .seq = at.seq})
+    );
+    TEST_ASSERT_TRUE(
+        unknown(flash, position{.sector = at.sector, .offset = at.offset + 1, .seq = at.seq})
+    );
+    TEST_ASSERT_TRUE(unknown(flash, position{.sector = at.sector, .offset = 0, .seq = at.seq}));
+    // The ring wraps, and the position's sector is started again with another sequence number.
+    append(flash, lines(2, 100));
+    TEST_ASSERT_TRUE(unknown(flash, at));
 }
