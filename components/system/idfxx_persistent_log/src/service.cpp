@@ -902,14 +902,7 @@ void register_sleep_hook() {
     }
     std::optional<size_t> reached;
     if (same_geometry(f.head, sector_size, size)) {
-        // A log that was empty took the text in its first sector, which is sector 0 with sequence
-        // number 0. If the log is still empty, none of the text reached flash.
-        const auto head = head_of(f.head);
-        const position from =
-            head.value_or(position{.sector = 0, .offset = sector_header_size, .seq = 0});
-        if (!head && !log.head()) {
-            reached = 0;
-        } else if (auto counted = log.try_count_text(from)) {
+        if (auto counted = log.try_count_text(head_of(f.head))) {
             reached = *counted;
         } else {
             ESP_LOGW(
