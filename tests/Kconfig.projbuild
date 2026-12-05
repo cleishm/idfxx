@@ -25,4 +25,37 @@ menu "IDFXX Configuration"
             depends on IDF_TARGET_ESP32S3
     endchoice
 
+    config IDFXX_TEST_SPI_LOOPBACK
+        bool "SPI loopback jumper fitted"
+        default n
+        help
+            A jumper connects the SPI loopback MOSI pin to the MISO pin. The
+            idfxx_spi loopback tests send data and check that the same data
+            comes back. Without the jumper, these tests are ignored.
+
+    if IDFXX_TEST_SPI_LOOPBACK
+
+        config IDFXX_TEST_SPI_LOOPBACK_MOSI
+            int "SPI loopback MOSI GPIO"
+            default 9
+            help
+                The pin that sends data. The default is D10 on a Seeed Studio
+                XIAO ESP32S3.
+
+        config IDFXX_TEST_SPI_LOOPBACK_MISO
+            int "SPI loopback MISO GPIO"
+            default 8
+            help
+                The pin that receives data. Connect it to the MOSI pin. The
+                default is D9 on a Seeed Studio XIAO ESP32S3.
+
+        config IDFXX_TEST_SPI_LOOPBACK_SCLK
+            int "SPI loopback SCLK GPIO"
+            default 7
+            help
+                The clock pin. Leave it unconnected. The default is D8 on a
+                Seeed Studio XIAO ESP32S3.
+
+    endif
+
 endmenu

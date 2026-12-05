@@ -3,6 +3,7 @@
 
 #include "idfxx/future"
 #include "idfxx/spi/master"
+#include "test_cleanup.hpp"
 #include "unity.h"
 
 #include <array>
@@ -451,6 +452,153 @@ TEST_CASE("master_device half-duplex receive derives its phase lengths", "[idfxx
 
     TEST_ASSERT_TRUE(device->try_receive(rx).has_value());
     TEST_ASSERT_TRUE(device->try_polling_receive(rx).has_value());
+}
+
+// =============================================================================
+// Loopback tests
+// A jumper connects MOSI to MISO, so every byte sent comes back. The pins are
+// set with the "SPI loopback jumper fitted" option in tests/Kconfig.projbuild.
+// Without that option, these tests are ignored.
+// =============================================================================
+
+namespace {
+
+#ifdef CONFIG_IDFXX_TEST_SPI_LOOPBACK
+constexpr bool has_loopback = true;
+constexpr gpio loopback_mosi = gpio_constant<CONFIG_IDFXX_TEST_SPI_LOOPBACK_MOSI>::value;
+constexpr gpio loopback_miso = gpio_constant<CONFIG_IDFXX_TEST_SPI_LOOPBACK_MISO>::value;
+constexpr gpio loopback_sclk = gpio_constant<CONFIG_IDFXX_TEST_SPI_LOOPBACK_SCLK>::value;
+#else
+constexpr bool has_loopback = false;
+constexpr gpio loopback_mosi = gpio::nc();
+constexpr gpio loopback_miso = gpio::nc();
+constexpr gpio loopback_sclk = gpio::nc();
+#endif
+
+#define REQUIRE_SPI_LOOPBACK()                                                                     \
+    do {                                                                                           \
+        if (!has_loopback) {                                                                       \
+            TEST_IGNORE_MESSAGE("No SPI loopback jumper configured");                              \
+        }                                                                                          \
+    } while (0)
+
+// A failed assertion longjmps out of the test, and destructors do not run. The bus and the device
+// are held here instead, and release_loopback() runs after every test, so that a failed test does
+// not leave SPI2 claimed for the tests after it.
+std::optional<master_bus>& held_loopback_bus() {
+    static std::optional<master_bus> bus;
+    return bus;
+}
+
+std::optional<master_device>& held_loopback_device() {
+    static std::optional<master_device> device;
+    return device;
+}
+
+void release_loopback() {
+    held_loopback_device().reset();
+    held_loopback_bus().reset();
+}
+
+// Returns a device on a loopback bus. Both stay held until the test ends.
+master_device& make_loopback_device() {
+    idfxx::test::run_after_each_test(&release_loopback);
+
+    bus_config bus_cfg{};
+    bus_cfg.mosi = loopback_mosi;
+    bus_cfg.miso = loopback_miso;
+    bus_cfg.sclk = loopback_sclk;
+    bus_cfg.max_transfer_sz = 4096;
+    auto bus = master_bus::make(host_device::spi2, dma_chan::ch_auto, bus_cfg);
+    TEST_ASSERT_TRUE(bus.has_value());
+    auto& held_bus = held_loopback_bus().emplace(std::move(*bus));
+
+    master_device::config cfg{};
+    cfg.clock_speed = 1000000_Hz;
+    cfg.queue_size = 2;
+    auto device = master_device::make(held_bus, cfg);
+    TEST_ASSERT_TRUE(device.has_value());
+    return held_loopback_device().emplace(std::move(*device));
+}
+
+std::vector<uint8_t> test_pattern(size_t size) {
+    std::vector<uint8_t> data(size);
+    for (size_t i = 0; i < size; ++i) {
+        data[i] = static_cast<uint8_t>(i * 7 + 3);
+    }
+    return data;
+}
+
+} // namespace
+
+TEST_CASE("master_device loopback transfer returns the sent bytes", "[idfxx][spi][hw]") {
+    REQUIRE_SPI_LOOPBACK();
+    auto& device = make_loopback_device();
+
+    // 4 bytes fit in the FIFO; 300 bytes need DMA
+    for (size_t size : {size_t{4}, size_t{300}}) {
+        auto tx = test_pattern(size);
+        std::vector<std::byte> rx(size);
+        TEST_ASSERT_TRUE(device.try_transfer(tx, rx).has_value());
+        TEST_ASSERT_EQUAL_MEMORY(tx.data(), rx.data(), size);
+
+        std::vector<uint8_t> polled(size);
+        TEST_ASSERT_TRUE(device.try_polling_transfer(tx, polled).has_value());
+        TEST_ASSERT_EQUAL_UINT8_ARRAY(tx.data(), polled.data(), size);
+    }
+
+    std::array<uint8_t, 3> rx{};
+    TEST_ASSERT_TRUE(device.try_transfer({0xA5, 0x5A, 0x81}, rx).has_value());
+    TEST_ASSERT_EQUAL_HEX8(0xA5, rx[0]);
+    TEST_ASSERT_EQUAL_HEX8(0x5A, rx[1]);
+    TEST_ASSERT_EQUAL_HEX8(0x81, rx[2]);
+
+    rx = {};
+    TEST_ASSERT_TRUE(device.try_polling_transfer({0x3C, 0xC3, 0x0F}, rx).has_value());
+    TEST_ASSERT_EQUAL_HEX8(0x3C, rx[0]);
+    TEST_ASSERT_EQUAL_HEX8(0xC3, rx[1]);
+    TEST_ASSERT_EQUAL_HEX8(0x0F, rx[2]);
+
+#ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
+    rx = {};
+    device.transfer({0x12, 0x34, 0x56}, rx);
+    TEST_ASSERT_EQUAL_HEX8(0x12, rx[0]);
+    TEST_ASSERT_EQUAL_HEX8(0x34, rx[1]);
+    TEST_ASSERT_EQUAL_HEX8(0x56, rx[2]);
+#endif
+}
+
+TEST_CASE("master_device loopback transaction derives its lengths", "[idfxx][spi][hw]") {
+    REQUIRE_SPI_LOOPBACK();
+    auto& device = make_loopback_device();
+
+    // Length and rx_length come from the buffers
+    auto tx = test_pattern(8);
+    std::array<std::byte, 8> rx{};
+    transaction trans{};
+    trans.tx_buffer = tx;
+    trans.rx_buffer = rx;
+    TEST_ASSERT_TRUE(device.try_transmit(trans).has_value());
+    TEST_ASSERT_EQUAL_MEMORY(tx.data(), rx.data(), rx.size());
+
+    rx = {};
+    TEST_ASSERT_TRUE(device.try_polling_transmit(trans).has_value());
+    TEST_ASSERT_EQUAL_MEMORY(tx.data(), rx.data(), rx.size());
+
+    rx = {};
+    auto f = device.try_queue_trans(trans);
+    TEST_ASSERT_TRUE(f.has_value());
+    TEST_ASSERT_TRUE(f->try_wait().has_value());
+    TEST_ASSERT_EQUAL_MEMORY(tx.data(), rx.data(), rx.size());
+
+    // An explicit length shorter than the buffers sends and receives only that many bits
+    rx = {};
+    trans.length = 16;
+    TEST_ASSERT_TRUE(device.try_transmit(trans).has_value());
+    TEST_ASSERT_EQUAL_MEMORY(tx.data(), rx.data(), 2);
+    for (size_t i = 2; i < rx.size(); ++i) {
+        TEST_ASSERT_EQUAL_HEX8(0, std::to_integer<uint8_t>(rx[i]));
+    }
 }
 
 TEST_CASE("master_device queue_trans/wait per-transaction", "[idfxx][spi][hw]") {
