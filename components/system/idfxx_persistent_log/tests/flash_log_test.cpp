@@ -2063,7 +2063,7 @@ TEST_CASE("flash_log end_line after an append reads nothing", "[persistent_log]"
 namespace {
 
 // Returns the text in `flash` from `from` to its end, which must be known.
-size_t counted(const flash_log& flash, const position& from) {
+size_t counted(const flash_log& flash, std::optional<position> from) {
     auto n = flash.try_count_text(from);
     TEST_ASSERT_TRUE(n.has_value());
     TEST_ASSERT_TRUE(n->has_value());
@@ -2071,7 +2071,7 @@ size_t counted(const flash_log& flash, const position& from) {
 }
 
 // Returns true when the text in `flash` from `from` to its end is not known.
-bool unknown(const flash_log& flash, const position& from) {
+bool unknown(const flash_log& flash, std::optional<position> from) {
     auto n = flash.try_count_text(from);
     TEST_ASSERT_TRUE(n.has_value());
     return !n->has_value();
@@ -2172,4 +2172,33 @@ TEST_CASE("flash_log count_text doesn't know a position that doesn't hold", "[pe
     // The ring wraps, and the position's sector is started again with another sequence number.
     append(flash, lines(2, 100));
     TEST_ASSERT_TRUE(unknown(flash, at));
+}
+
+TEST_CASE(
+    "flash_log count_text without a position counts from the first sector",
+    "[persistent_log]"
+) {
+    ram_sector_store store(4, small_sector);
+    auto flash = open_log(store);
+    // The log is still empty, so it holds none of the text.
+    TEST_ASSERT_EQUAL_size_t(0, counted(flash, std::nullopt));
+    // The text begins in sector 0 and goes on into the next sectors.
+    const std::string text = lines(0, 40);
+    append(flash, text);
+    TEST_ASSERT_TRUE(flash.head()->sector > 0);
+    TEST_ASSERT_EQUAL_size_t(text.size(), counted(open_log(store), std::nullopt));
+    // The ring wraps, and sector 0 is started again with another sequence number.
+    append(flash, lines(40, 100));
+    TEST_ASSERT_TRUE(unknown(flash, std::nullopt));
+}
+
+TEST_CASE("flash_log reads nothing when the head sector's header is gone", "[persistent_log]") {
+    ram_sector_store store(4, small_sector);
+    auto flash = open_log(store);
+    append(flash, lines(0, 40));
+    TEST_ASSERT_TRUE(flash.head()->sector > 0);
+    // Something other than the log erases the sector that the writer is in.
+    TEST_ASSERT_TRUE(store.try_erase_sector(flash.head()->sector).has_value());
+    TEST_ASSERT_TRUE(read_all(flash).empty());
+    TEST_ASSERT_TRUE(tail_of(flash, 10).empty());
 }

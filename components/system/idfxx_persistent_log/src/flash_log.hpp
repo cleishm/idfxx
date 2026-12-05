@@ -352,7 +352,9 @@ public:
      * }
      * @endcode
      *
-     * @param from A position that @ref head returned.
+     * @param from What @ref head returned. When it returned `std::nullopt`, the log was empty, and
+     *             the text began in the first sector that the writer started. That is sector 0,
+     *             with sequence number 0. The count is then 0 if the log is still empty.
      *
      * @return The number of bytes of text, or `std::nullopt` when the count is not known. It is
      *         not known when @p from is not a position in this log's geometry, or when its sector
@@ -360,7 +362,7 @@ public:
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error with the store's error if a read fails.
      */
-    [[nodiscard]] std::optional<size_t> count_text(const position& from) const {
+    [[nodiscard]] std::optional<size_t> count_text(std::optional<position> from) const {
         return unwrap(try_count_text(from));
     }
 #endif
@@ -374,13 +376,16 @@ public:
      * text that the writer put in the log after it was at @p from, up to the reset or the power
      * cut that stopped it.
      *
-     * @param from A position that @ref head returned.
+     * @param from What @ref head returned. When it returned `std::nullopt`, the log was empty, and
+     *             the text began in the first sector that the writer started. That is sector 0,
+     *             with sequence number 0. The count is then 0 if the log is still empty.
      *
      * @return The number of bytes of text, or `std::nullopt` when the count is not known. It is
      *         not known when @p from is not a position in this log's geometry, or when its sector
      *         no longer carries its sequence number. Or the store's error.
      */
-    [[nodiscard]] idfxx::result<std::optional<size_t>> try_count_text(const position& from) const;
+    [[nodiscard]] idfxx::result<std::optional<size_t>>
+    try_count_text(std::optional<position> from) const;
 
     /** @brief Returns true when @ref open used its hint rather than scanning every sector. */
     [[nodiscard]] bool opened_by_hint() const { return _hinted; }
