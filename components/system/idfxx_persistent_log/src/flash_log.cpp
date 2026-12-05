@@ -238,6 +238,52 @@ std::optional<bool> ends_in_line(const sector_scan& s, uint16_t flags) {
     return std::nullopt;
 }
 
+// The way that walk_chain() moves from one sector to the next.
+enum class walk : uint8_t {
+    // To the sector before, which the writer started earlier.
+    back,
+    // To the sector after, which the writer started next.
+    forward,
+};
+
+// Calls @p visit with the index and the header of each sector in a chain of sectors. The chain
+// starts at @p sector, which carries sequence number @p seq. Each next sector is the one before it
+// or after it, as @p dir says, and carries a sequence number one less or one more. The walk stops
+// before a sector whose header isn't valid or doesn't carry that sequence number, after every
+// sector of the store, or when @p visit returns false. @p visit returns `idfxx::result<bool>`,
+// and an error from it stops the walk with that error.
+//
+// Returns the number of sectors that @p visit received.
+template<typename Visit>
+idfxx::result<size_t>
+walk_chain(const sector_store& store, uint32_t sector, uint32_t seq, walk dir, Visit&& visit) {
+    const size_t sectors = store.sector_count();
+    for (size_t i = 0; i < sectors; ++i) {
+        auto h = read_header(store, sector);
+        if (!h) {
+            return idfxx::error(h.error());
+        }
+        if (!h->valid || h->seq != seq) {
+            return i;
+        }
+        auto more = visit(sector, *h);
+        if (!more) {
+            return idfxx::error(more.error());
+        }
+        if (!*more) {
+            return i + 1;
+        }
+        if (dir == walk::back) {
+            sector = static_cast<uint32_t>((sector + sectors - 1) % sectors);
+            --seq;
+        } else {
+            sector = static_cast<uint32_t>((sector + 1) % sectors);
+            ++seq;
+        }
+    }
+    return sectors;
+}
+
 // Whether the log ends partway through a line, found by searching back from the head. It is false
 // when the log holds no text. The sectors are scanned through @p scratch.
 idfxx::result<bool> find_ends_in_line(
@@ -246,27 +292,26 @@ idfxx::result<bool> find_ends_in_line(
     uint32_t seq,
     std::span<std::byte> scratch
 ) {
-    const size_t sectors = store.sector_count();
-    uint32_t sector = head;
-    for (size_t i = 0; i < sectors; ++i) {
-        auto h = read_header(store, sector);
-        if (!h) {
-            return idfxx::error(h.error());
+    bool open = false;
+    auto walked = walk_chain(
+        store,
+        head,
+        seq,
+        walk::back,
+        [&](uint32_t sector, const sector_header& h) -> idfxx::result<bool> {
+            auto scanned = scan_sector(store, sector, false, scratch);
+            if (!scanned) {
+                return idfxx::error(scanned.error());
+            }
+            const auto decided = ends_in_line(*scanned, h.flags);
+            open = decided.value_or(false);
+            return !decided;
         }
-        if (!h->valid || h->seq != seq) {
-            return false;
-        }
-        auto scanned = scan_sector(store, sector, false, scratch);
-        if (!scanned) {
-            return idfxx::error(scanned.error());
-        }
-        if (auto open = ends_in_line(*scanned, h->flags)) {
-            return *open;
-        }
-        sector = static_cast<uint32_t>((sector + sectors - 1) % sectors);
-        --seq;
+    );
+    if (!walked) {
+        return idfxx::error(walked.error());
     }
-    return false;
+    return open;
 }
 
 } // namespace
@@ -558,38 +603,44 @@ std::optional<position> flash_log::head() const {
     return position{.sector = _head, .offset = _offset, .seq = _seq};
 }
 
-idfxx::result<std::optional<size_t>> flash_log::try_count_text(const position& from) const {
-    if (!_fits(from)) {
+idfxx::result<std::optional<size_t>> flash_log::try_count_text(std::optional<position> from) const {
+    if (!from) {
+        // The log was empty. The writer's first sector is sector 0, with sequence number 0.
+        if (!_has_head) {
+            return std::optional<size_t>(0);
+        }
+        from = position{.sector = 0, .offset = sector_header_size, .seq = 0};
+    }
+    if (!_fits(*from)) {
         return std::optional<size_t>();
     }
     // The text is in the sector of @p from, after its offset, and in each sector after it that the
     // writer started next. Each sector that the writer starts carries the next sequence number, and
     // a sequence number is never used twice, so these sectors hold only that text.
-    uint32_t sector = from.sector;
-    uint32_t seq = from.seq;
-    size_t offset = from.offset;
+    size_t offset = from->offset;
     size_t text = 0;
-    for (size_t i = 0; i < _sectors; ++i) {
-        auto h = read_header(*_store, sector);
-        if (!h) {
-            return idfxx::error(h.error());
-        }
-        if (!h->valid || h->seq != seq) {
-            // When the first sector no longer carries its sequence number, it was erased after the
-            // position was taken, and the text in it is not known.
-            if (i == 0) {
-                return std::optional<size_t>();
+    auto walked = walk_chain(
+        *_store,
+        from->sector,
+        from->seq,
+        walk::forward,
+        [&](uint32_t sector, const sector_header&) -> idfxx::result<bool> {
+            auto s = scan_sector(*_store, sector, false, _scan_buffer(), offset);
+            if (!s) {
+                return idfxx::error(s.error());
             }
-            break;
+            text += s->text;
+            offset = sector_header_size;
+            return true;
         }
-        auto s = scan_sector(*_store, sector, false, _scan_buffer(), offset);
-        if (!s) {
-            return idfxx::error(s.error());
-        }
-        text += s->text;
-        sector = static_cast<uint32_t>((sector + 1) % _sectors);
-        ++seq;
-        offset = sector_header_size;
+    );
+    if (!walked) {
+        return idfxx::error(walked.error());
+    }
+    // When the first sector no longer carries its sequence number, it was erased after the position
+    // was taken, and the text in it is not known.
+    if (*walked == 0) {
+        return std::optional<size_t>();
     }
     return std::optional<size_t>(text);
 }
@@ -601,60 +652,52 @@ idfxx::result<flash_log::reader> flash_log::try_read() const {
     // Walk back from the head to the log's start.
     uint32_t first = _head;
     uint32_t seq = _seq;
-    size_t sectors = 1;
-    auto h = read_header(*_store, first);
-    if (!h) {
-        return idfxx::error(h.error());
-    }
-    bool start = h->valid && (h->flags & flag_start) != 0;
-    while (!start && sectors < _sectors) {
-        uint32_t prev = (first + _sectors - 1) % _sectors;
-        auto p = read_header(*_store, prev);
-        if (!p) {
-            return idfxx::error(p.error());
+    bool start = false;
+    auto walked = walk_chain(
+        *_store,
+        _head,
+        _seq,
+        walk::back,
+        [&](uint32_t sector, const sector_header& h) -> idfxx::result<bool> {
+            first = sector;
+            seq = h.seq;
+            start = (h.flags & flag_start) != 0;
+            return !start;
         }
-        if (!p->valid || p->seq != seq - 1) {
-            break;
-        }
-        first = prev;
-        seq = p->seq;
-        ++sectors;
-        start = (p->flags & flag_start) != 0;
+    );
+    if (!walked) {
+        return idfxx::error(walked.error());
     }
     // Only a start that clear() made (or the first sector ever written) is known to begin an
     // entry. The oldest sector left in a ring that has wrapped may begin in the middle of an entry.
-    return reader(*_store, first, seq, sectors, _offset, start);
+    return reader(*_store, first, seq, *walked, _offset, start);
 }
 
 idfxx::result<flash_log::chain> flash_log::_tail_chain(size_t want) const {
     // Walk back from the head, as read() does, until the sectors hold more than the bytes wanted.
     chain c{.first = _head, .first_seq = _seq};
     size_t total = 0;
-    while (c.sectors < _sectors) {
-        uint32_t s = c.first;
-        if (c.sectors > 0) {
-            s = (c.first + _sectors - 1) % _sectors;
+    auto walked = walk_chain(
+        *_store,
+        _head,
+        _seq,
+        walk::back,
+        [&](uint32_t sector, const sector_header& h) -> idfxx::result<bool> {
+            auto scanned = scan_sector(*_store, sector, false, _scan_buffer());
+            if (!scanned) {
+                return idfxx::error(scanned.error());
+            }
+            c.first = sector;
+            c.first_seq = h.seq;
+            total += scanned->text;
+            c.starts = (h.flags & flag_start) != 0;
+            return !c.starts && total <= want;
         }
-        auto h = read_header(*_store, s);
-        if (!h) {
-            return idfxx::error(h.error());
-        }
-        if (!h->valid || (c.sectors > 0 && h->seq != c.first_seq - 1)) {
-            break;
-        }
-        auto scanned = scan_sector(*_store, s, false, _scan_buffer());
-        if (!scanned) {
-            return idfxx::error(scanned.error());
-        }
-        c.first = s;
-        c.first_seq = h->seq;
-        ++c.sectors;
-        total += scanned->text;
-        c.starts = (h->flags & flag_start) != 0;
-        if (c.starts || total > want) {
-            break;
-        }
+    );
+    if (!walked) {
+        return idfxx::error(walked.error());
     }
+    c.sectors = *walked;
     return c;
 }
 
