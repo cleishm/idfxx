@@ -34,20 +34,26 @@ ring_type& rtc_ring() noexcept;
 // magic and the CRC distinguish a record from what the memory holds after a power-on, or after an
 // update that lays the memory out differently.
 
-/// The hint for flash_log::open, which saves the next open from reading every sector's header. The
-/// record also holds the geometry (sector size and size) of the log range that the hint was taken
-/// on. The hint is used only on a range of the same geometry, and flash_log checks it against what
-/// the range holds.
-struct hint_record {
-    static constexpr uint32_t record_magic = 0x31484c50; // "PLH1"
-
-    uint32_t magic;
-    uint32_t has_hint;
+/// The position of the log's head, as flash_log::head() gives it, and the geometry (sector size and
+/// size) of the log range that it was taken on.
+struct head_words {
+    // 1 when the log held a head, and 0 when the log was empty.
+    uint32_t has_head;
     uint32_t sector_size;
     uint32_t size;
     uint32_t sector;
     uint32_t offset;
     uint32_t seq;
+};
+
+/// The hint for flash_log::open, which saves the next open from reading every sector's header. The
+/// hint is used only on a range of the same geometry, and flash_log checks it against what the
+/// range holds.
+struct hint_record {
+    static constexpr uint32_t record_magic = 0x31484c50; // "PLH1"
+
+    uint32_t magic;
+    head_words head;
     // The CRC of the words before it.
     uint32_t crc;
 };
@@ -169,6 +175,25 @@ struct time_record {
     uint32_t crc;
 };
 
+/// The text that a flush is writing to the log in flash. A flush arms the record before it writes
+/// the text, and disarms it when the write ends. A start that finds the record armed uses it to
+/// find the text that didn't reach flash (see recover_flush() in service.cpp).
+struct flush_record {
+    static constexpr uint32_t record_magic = 0x31504c50; // "PLP1"
+
+    uint32_t magic;
+    // 1 while a flush writes the text, and 0 otherwise.
+    uint32_t armed;
+    // The log's head when the write began. The text begins there. When the log was empty, the
+    // text begins in the log's first sector.
+    head_words head;
+    // The ring indices of the text: its first byte, and one past its last byte.
+    uint32_t begin;
+    uint32_t end;
+    // The CRC of the words before it.
+    uint32_t crc;
+};
+
 /// The records, in RTC memory.
 struct rtc_state {
     hint_record hint;
@@ -177,16 +202,19 @@ struct rtc_state {
     counter_record counters;
     identity_record identity;
     time_record time;
+    flush_record flush;
 };
 
 // A dynamic initializer would wipe them on every boot.
 static_assert(std::is_trivially_default_constructible_v<rtc_state>);
+static_assert(std::has_unique_object_representations_v<head_words>);
 static_assert(std::has_unique_object_representations_v<hint_record>);
 static_assert(std::has_unique_object_representations_v<wake_record>);
 static_assert(std::has_unique_object_representations_v<fault_record>);
 static_assert(std::has_unique_object_representations_v<counter_record>);
 static_assert(std::has_unique_object_representations_v<identity_record>);
 static_assert(std::has_unique_object_representations_v<time_record>);
+static_assert(std::has_unique_object_representations_v<flush_record>);
 static_assert(detail::fault_version_size % 4 == 0 && detail::fault_elf_sha256_size % 4 == 0);
 static_assert(check_fault_memory<CONFIG_IDFXX_PERSISTENT_LOG_SUPPRESSED_FAULTS>());
 
@@ -212,7 +240,7 @@ bool sealed(const Record& r) noexcept {
 
 /// Whether a record holds only what sealing it could have left.
 inline bool valid(const hint_record& r) noexcept {
-    return sealed(r) && r.has_hint <= 1;
+    return sealed(r) && r.head.has_head <= 1;
 }
 
 inline bool valid(const wake_record& r) noexcept {
@@ -231,6 +259,10 @@ inline bool valid(const time_record& r) noexcept {
     return sealed(r) && r.has_wall <= 1 && r.sleeping <= 1;
 }
 
+inline bool valid(const flush_record& r) noexcept {
+    return sealed(r) && r.armed <= 1 && r.head.has_head <= 1;
+}
+
 inline bool valid(const fault_record& r) noexcept {
     return sealed(r) && r.has_core_dump_crc <= 1 && r.recording <= 1 &&
         r.reset_kinds < (uint32_t{1} << fault_reset_count);
@@ -240,9 +272,10 @@ inline bool valid(const fault_record& r) noexcept {
 rtc_state& rtc() noexcept;
 
 /// Checks each record other than the identity record and the time record separately, and zeroes
-/// and seals any of them that isn't valid. Then it counts the wake. After a wake from deep sleep,
-/// the count is one more than before. Otherwise, it is 0, and the counts in the counter record are
-/// cleared too. Start runs it once per boot, and the tests run it as a boot would.
+/// and seals any of them that isn't valid. A zeroed flush record is disarmed. Then it counts the
+/// wake. After a wake from deep sleep, the count is one more than before. Otherwise, it is 0, and
+/// the counts in the counter record are cleared too. Start runs it once per boot, and the tests run
+/// it as a boot would.
 ///
 /// @param deep_sleep_wake Whether the boot is a wake from deep sleep.
 void check_rtc(bool deep_sleep_wake) noexcept;

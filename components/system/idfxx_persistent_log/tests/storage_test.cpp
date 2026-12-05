@@ -410,10 +410,10 @@ TEST_CASE(
     TEST_ASSERT_TRUE(pl::try_stop().has_value());
     const internal::hint_record hint = internal::rtc().hint;
     TEST_ASSERT_TRUE(internal::valid(hint));
-    TEST_ASSERT_EQUAL_UINT32(1, hint.has_hint);
-    TEST_ASSERT_EQUAL_UINT32(sector, hint.sector_size);
-    TEST_ASSERT_EQUAL_UINT32(sectors * sector, hint.size);
-    TEST_ASSERT_TRUE(hint.sector >= 2);
+    TEST_ASSERT_EQUAL_UINT32(1, hint.head.has_head);
+    TEST_ASSERT_EQUAL_UINT32(sector, hint.head.sector_size);
+    TEST_ASSERT_EQUAL_UINT32(sectors * sector, hint.head.size);
+    TEST_ASSERT_TRUE(hint.head.sector >= 2);
 
     // When the log is started on B with A's hint, it finds B's own head.
     b->reset_counts();
@@ -435,13 +435,20 @@ TEST_CASE(
 
 namespace {
 
-// A store that, once armed, copies the RTC ring at its first write. The copy is what a reset
+// The RTC ring and the flush record, as a reset leaves them.
+struct saved_rtc {
+    internal::ring_type ring;
+    internal::flush_record flush;
+};
+
+// A store that, once armed, copies the RTC ring and the flush record at the first write of a
+// flush's text, which is its first write while the flush record is armed. The copy is what a reset
 // during that write would leave.
 class reset_store final : public pl::sector_store {
 public:
     reset_store(
         std::shared_ptr<pl::ram_sector_store> ram,
-        std::shared_ptr<std::optional<internal::ring_type>> saved
+        std::shared_ptr<std::optional<saved_rtc>> saved
     )
         : sector_store(ram->size(), ram->sector_size(), ram->write_size())
         , _ram(std::move(ram))
@@ -455,8 +462,8 @@ private:
         return _ram->try_read_raw(offset, dst);
     }
     idfxx::result<void> do_write(size_t offset, idfxx::byte_view src) override {
-        if (_saved && !*_saved) {
-            *_saved = internal::rtc_ring();
+        if (_saved && !*_saved && internal::rtc().flush.armed == 1) {
+            *_saved = saved_rtc{.ring = internal::rtc_ring(), .flush = internal::rtc().flush};
         }
         return _ram->try_write(offset, src);
     }
@@ -465,7 +472,7 @@ private:
     }
 
     std::shared_ptr<pl::ram_sector_store> _ram;
-    std::shared_ptr<std::optional<internal::ring_type>> _saved;
+    std::shared_ptr<std::optional<saved_rtc>> _saved;
 };
 
 size_t occurrences(std::string_view hay, std::string_view needle) {
@@ -484,18 +491,20 @@ TEST_CASE(
 ) {
     idfxx::test::run_after_each_test(stop_log);
     auto ram = make_ram(16, 512);
-    auto saved = std::make_shared<std::optional<internal::ring_type>>();
+    auto saved = std::make_shared<std::optional<saved_rtc>>();
 
-    // Flush a line, put the ring back as a reset during the write would leave it, and start again.
+    // Flush a line, and put the ring and the flush record back as a reset just after the write of
+    // the line would leave them. Then start again. The start finds the line in flash.
     TEST_ASSERT_TRUE(
         pl::try_start(store_config(std::make_unique<reset_store>(ram, saved))).has_value()
     );
     pl::append("pl in flight");
     TEST_ASSERT_TRUE(pl::try_flush().has_value());
     TEST_ASSERT_TRUE(saved->has_value());
-    TEST_ASSERT_TRUE(contains({(*saved)->data, sizeof (*saved)->data}, "pl in flight\n"));
+    TEST_ASSERT_TRUE(contains({(*saved)->ring.data, sizeof (*saved)->ring.data}, "pl in flight\n"));
     TEST_ASSERT_TRUE(pl::try_stop().has_value());
-    internal::rtc_ring() = **saved;
+    internal::rtc_ring() = (*saved)->ring;
+    internal::rtc().flush = (*saved)->flush;
     TEST_ASSERT_TRUE(
         pl::try_start(store_config(std::make_unique<reset_store>(ram, nullptr))).has_value()
     );
@@ -514,9 +523,10 @@ TEST_CASE(
     pl::append("pl last");
     TEST_ASSERT_TRUE(pl::try_flush().has_value());
     TEST_ASSERT_TRUE(saved->has_value());
-    TEST_ASSERT_TRUE(contains({(*saved)->data, sizeof (*saved)->data}, "pl last\n"));
+    TEST_ASSERT_TRUE(contains({(*saved)->ring.data, sizeof (*saved)->ring.data}, "pl last\n"));
     TEST_ASSERT_TRUE(pl::try_stop().has_value());
-    internal::rtc_ring() = **saved;
+    internal::rtc_ring() = (*saved)->ring;
+    internal::rtc().flush = (*saved)->flush;
     TEST_ASSERT_TRUE(
         pl::try_start(store_config(std::make_unique<reset_store>(ram, nullptr))).has_value()
     );
