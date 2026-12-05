@@ -72,6 +72,13 @@ component changes.
 - `idfxx_epaper` `2.0.2`, `idfxx_jpeg` `1.0.2`, `idfxx_fatfs` `1.0.1`, `idfxx_net` `3.0.1` —
   require idfxx_core `^1.4.0`. This change does not affect their API or behavior.
 
+### New components
+
+- `idfxx_mdns` `1.0.0` — advertises the device's hostname and its DNS-SD services, with TXT records,
+  subtypes and delegated hosts. It runs one-shot PTR, SRV, TXT, A and AAAA queries, which block or
+  return a future. A browser follows the instances of a service type. Local lookups return the
+  services that the device advertises.
+
 ## v2026.11.18
 
 Six new components add SD and MMC card access, FAT filesystems on cards and flash, message digests
