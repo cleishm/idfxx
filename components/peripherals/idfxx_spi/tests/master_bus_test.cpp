@@ -5,11 +5,14 @@
 // Uses ESP-IDF Unity test framework with compile-time static_asserts
 
 #include "idfxx/spi/master"
+#include "test_cleanup.hpp"
 #include "unity.h"
 
 #include <driver/spi_master.h>
 #include <esp_idf_version.h>
+#include <optional>
 #include <type_traits>
+#include <utility>
 
 using namespace idfxx;
 using namespace idfxx::spi;
@@ -92,6 +95,34 @@ TEST_CASE("bus_config union aliasing", "[idfxx][spi]") {
 // These tests interact with actual SPI hardware
 // =============================================================================
 
+namespace {
+
+// A failed assertion longjmps out of the test, and destructors do not run. The bus and the device
+// are held here instead, and release_held() runs after every test, so that a failed test does not
+// leave the SPI host claimed for the tests after it.
+std::optional<idfxx::result<master_bus>>& held_bus() {
+    static std::optional<idfxx::result<master_bus>> bus;
+    return bus;
+}
+
+std::optional<idfxx::result<master_device>>& held_device() {
+    static std::optional<idfxx::result<master_device>> device;
+    return device;
+}
+
+void release_held() {
+    held_device().reset();
+    held_bus().reset();
+}
+
+// Holds the result of creating a bus until the test ends, and returns it.
+idfxx::result<master_bus>& hold_bus(idfxx::result<master_bus> bus) {
+    idfxx::test::run_after_each_test(&release_held);
+    return held_bus().emplace(std::move(bus));
+}
+
+} // namespace
+
 TEST_CASE("master_bus::make with valid config succeeds", "[idfxx][spi]") {
     bus_config cfg{};
     cfg.mosi = gpio_11;
@@ -99,7 +130,7 @@ TEST_CASE("master_bus::make with valid config succeeds", "[idfxx][spi]") {
     cfg.sclk = gpio_12;
     cfg.max_transfer_sz = 4096;
 
-    auto result = master_bus::make(host_device::spi2, dma_chan::ch_auto, cfg);
+    auto& result = hold_bus(master_bus::make(host_device::spi2, dma_chan::ch_auto, cfg));
     TEST_ASSERT_TRUE(result.has_value());
     TEST_ASSERT_EQUAL(host_device::spi2, result->host());
 }
@@ -111,7 +142,7 @@ TEST_CASE("master_bus::make with zero max transfer size fails", "[idfxx][spi]") 
     cfg.sclk = gpio_12;
     cfg.max_transfer_sz = 0;
 
-    auto result = master_bus::make(host_device::spi2, dma_chan::ch_auto, cfg);
+    auto& result = hold_bus(master_bus::make(host_device::spi2, dma_chan::ch_auto, cfg));
     TEST_ASSERT_FALSE(result.has_value());
     TEST_ASSERT_TRUE(result.error() == idfxx::errc::invalid_arg);
 }
@@ -124,7 +155,7 @@ TEST_CASE("master_bus::make with zero DMA burst size fails", "[idfxx][spi]") {
     cfg.sclk = gpio_12;
     cfg.dma_burst_size = 0;
 
-    auto result = master_bus::make(host_device::spi2, dma_chan::ch_auto, cfg);
+    auto& result = hold_bus(master_bus::make(host_device::spi2, dma_chan::ch_auto, cfg));
     TEST_ASSERT_FALSE(result.has_value());
     TEST_ASSERT_TRUE(result.error() == idfxx::errc::invalid_arg);
 }
@@ -146,7 +177,7 @@ TEST_CASE("master_bus host() returns correct host", "[idfxx][spi]") {
     cfg.sclk = gpio_12;
     cfg.max_transfer_sz = 4096;
 
-    auto result = master_bus::make(host_device::spi2, dma_chan::disabled, cfg);
+    auto& result = hold_bus(master_bus::make(host_device::spi2, dma_chan::disabled, cfg));
     TEST_ASSERT_TRUE(result.has_value());
     TEST_ASSERT_EQUAL(host_device::spi2, result->host());
 }
@@ -158,7 +189,7 @@ TEST_CASE("master_bus::make with SPI3 host succeeds", "[idfxx][spi]") {
     cfg.sclk = gpio_12;
     cfg.max_transfer_sz = 4096;
 
-    auto result = master_bus::make(host_device::spi3, dma_chan::ch_auto, cfg);
+    auto& result = hold_bus(master_bus::make(host_device::spi3, dma_chan::ch_auto, cfg));
     TEST_ASSERT_TRUE(result.has_value());
     TEST_ASSERT_EQUAL(host_device::spi3, result->host());
 }
@@ -169,7 +200,7 @@ TEST_CASE("master_bus::make with DMA disabled succeeds", "[idfxx][spi]") {
     cfg.mosi = gpio_11;
     cfg.sclk = gpio_12;
 
-    auto result = master_bus::make(host_device::spi2, dma_chan::disabled, cfg);
+    auto& result = hold_bus(master_bus::make(host_device::spi2, dma_chan::disabled, cfg));
     TEST_ASSERT_TRUE(result.has_value());
 }
 
@@ -180,7 +211,7 @@ TEST_CASE("master_bus::make with specific DMA channel succeeds", "[idfxx][spi]")
     cfg.sclk = gpio_12;
     cfg.max_transfer_sz = 4096;
 
-    auto result = master_bus::make(host_device::spi2, dma_chan::ch_1, cfg);
+    auto& result = hold_bus(master_bus::make(host_device::spi2, dma_chan::ch_1, cfg));
     TEST_ASSERT_TRUE(result.has_value());
 }
 #endif
@@ -192,13 +223,14 @@ TEST_CASE("master_bus destructor frees bus", "[idfxx][spi]") {
     cfg.max_transfer_sz = 4096;
 
     {
-        auto result = master_bus::make(host_device::spi2, dma_chan::ch_auto, cfg);
+        auto& result = hold_bus(master_bus::make(host_device::spi2, dma_chan::ch_auto, cfg));
         TEST_ASSERT_TRUE(result.has_value());
-        // Bus should be freed when result goes out of scope
+        // Destroying the bus frees it
+        held_bus().reset();
     }
 
     // Should be able to create a new bus on the same host after destruction
-    auto result2 = master_bus::make(host_device::spi2, dma_chan::ch_auto, cfg);
+    auto& result2 = hold_bus(master_bus::make(host_device::spi2, dma_chan::ch_auto, cfg));
     TEST_ASSERT_TRUE(result2.has_value());
 }
 
@@ -207,7 +239,7 @@ TEST_CASE("master_bus max_transaction_length with DMA does not depend on devices
     bus_config cfg{};
     cfg.max_transfer_sz = 4096;
 
-    auto bus = master_bus::make(host_device::spi2, dma_chan::ch_auto, cfg);
+    auto& bus = hold_bus(master_bus::make(host_device::spi2, dma_chan::ch_auto, cfg));
     TEST_ASSERT_TRUE(bus.has_value());
 
     size_t without_devices = bus->max_transaction_length();
@@ -216,7 +248,7 @@ TEST_CASE("master_bus max_transaction_length with DMA does not depend on devices
     {
         master_device::config dev_cfg{};
         dev_cfg.clock_speed = 1000000_Hz;
-        auto device = master_device::make(*bus, dev_cfg);
+        auto& device = held_device().emplace(master_device::make(*bus, dev_cfg));
         TEST_ASSERT_TRUE(device.has_value());
 
         TEST_ASSERT_EQUAL(without_devices, bus->max_transaction_length());
@@ -224,6 +256,7 @@ TEST_CASE("master_bus max_transaction_length with DMA does not depend on devices
         size_t idf_max = 0;
         TEST_ASSERT_EQUAL(ESP_OK, spi_bus_get_max_transaction_len(SPI2_HOST, &idf_max));
         TEST_ASSERT_EQUAL(idf_max, bus->max_transaction_length());
+        held_device().reset();
     }
 
     // All devices removed
@@ -231,7 +264,7 @@ TEST_CASE("master_bus max_transaction_length with DMA does not depend on devices
 }
 
 TEST_CASE("master_bus max_transaction_length without DMA is the FIFO size", "[idfxx][spi]") {
-    auto bus = master_bus::make(host_device::spi2, dma_chan::disabled, bus_config{});
+    auto& bus = hold_bus(master_bus::make(host_device::spi2, dma_chan::disabled, bus_config{}));
     TEST_ASSERT_TRUE(bus.has_value());
 
     TEST_ASSERT_EQUAL(SOC_SPI_MAXIMUM_BUFFER_SIZE, bus->max_transaction_length());
@@ -239,12 +272,13 @@ TEST_CASE("master_bus max_transaction_length without DMA is the FIFO size", "[id
     {
         master_device::config dev_cfg{};
         dev_cfg.clock_speed = 1000000_Hz;
-        auto device = master_device::make(*bus, dev_cfg);
+        auto& device = held_device().emplace(master_device::make(*bus, dev_cfg));
         TEST_ASSERT_TRUE(device.has_value());
 
         size_t idf_max = 0;
         TEST_ASSERT_EQUAL(ESP_OK, spi_bus_get_max_transaction_len(SPI2_HOST, &idf_max));
         TEST_ASSERT_EQUAL(idf_max, bus->max_transaction_length());
+        held_device().reset();
     }
 
     TEST_ASSERT_EQUAL(SOC_SPI_MAXIMUM_BUFFER_SIZE, bus->max_transaction_length());

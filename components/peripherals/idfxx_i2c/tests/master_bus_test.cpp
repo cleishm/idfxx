@@ -5,10 +5,12 @@
 // Uses ESP-IDF Unity test framework with compile-time static_asserts
 
 #include "idfxx/i2c/master"
+#include "test_cleanup.hpp"
 
 #include <chrono>
 #include <concepts>
 #include <mutex>
+#include <optional>
 #include <system_error>
 #include <thread>
 #include <type_traits>
@@ -87,8 +89,6 @@ static_assert(!has_wait_all_done<master_bus>);
 
 // =============================================================================
 // Runtime tests (Unity TEST_CASE)
-// Unity asserts longjmp out of the test, so every assertion runs after the bus
-// has gone out of scope. Otherwise a failure would leave i2c0 allocated.
 // =============================================================================
 
 namespace {
@@ -98,6 +98,24 @@ namespace {
 template<typename R>
 std::error_code error_of(R result) {
     return result.has_value() ? std::error_code{} : result.error();
+}
+
+// A failed assertion longjmps out of the test, and destructors do not run. The bus is held here
+// instead, and release_held() runs after every test, so that a failed test does not leave i2c0
+// allocated for the tests after it.
+std::optional<idfxx::result<master_bus>>& held_bus() {
+    static std::optional<idfxx::result<master_bus>> bus;
+    return bus;
+}
+
+void release_held() {
+    held_bus().reset();
+}
+
+// Holds the result of creating a bus until the test ends, and returns it.
+idfxx::result<master_bus>& hold_bus(idfxx::result<master_bus> bus) {
+    idfxx::test::run_after_each_test(&release_held);
+    return held_bus().emplace(std::move(bus));
 }
 
 } // namespace
@@ -132,11 +150,11 @@ TEST_CASE("master_bus::make with config succeeds", "[idfxx][i2c][master_bus]") {
     bool created = false;
     quanta::frequency::hertz frequency{0};
     {
-        auto result = master_bus::make(port::i2c0, {
+        auto& result = hold_bus(master_bus::make(port::i2c0, {
             .sda = TEST_SDA,
             .scl = TEST_SCL,
             .frequency = 400_kHz,
-        });
+        }));
         if (result.has_value()) {
             created = true;
             frequency = result->frequency();
@@ -150,13 +168,13 @@ TEST_CASE("master_bus::make with config custom settings succeeds", "[idfxx][i2c]
     bool created = false;
     quanta::frequency::hertz frequency{0};
     {
-        auto result = master_bus::make(port::i2c0, {
+        auto& result = hold_bus(master_bus::make(port::i2c0, {
             .sda = TEST_SDA,
             .scl = TEST_SCL,
             .frequency = 100_kHz,
             .glitch_ignore_cnt = 5,
             .enable_internal_pullup = false,
-        });
+        }));
         if (result.has_value()) {
             created = true;
             frequency = result->frequency();
@@ -171,7 +189,7 @@ TEST_CASE("master_bus::make on a port already in use fails with invalid_state", 
     bool created = false;
     std::error_code ec;
     {
-        auto first = master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, 100_kHz);
+        auto& first = hold_bus(master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, 100_kHz));
         if (first.has_value()) {
             created = true;
             auto second = master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, 100_kHz);
@@ -189,7 +207,7 @@ TEST_CASE("master_bus scan_devices returns vector", "[idfxx][i2c][master_bus]") 
     bool created = false;
     size_t count = 0;
     {
-        auto bus_result = master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, 100_kHz);
+        auto& bus_result = hold_bus(master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, 100_kHz));
         if (bus_result.has_value()) {
             created = true;
             // Scan for devices (may return empty if no devices connected)
@@ -204,7 +222,7 @@ TEST_CASE("master_bus try_probe with invalid address returns error", "[idfxx][i2
     bool created = false;
     bool probed = false;
     {
-        auto bus_result = master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, 100_kHz);
+        auto& bus_result = hold_bus(master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, 100_kHz));
         if (bus_result.has_value()) {
             created = true;
             // Address 0x00 is reserved, so probing it should fail
@@ -220,7 +238,7 @@ TEST_CASE("master_bus try_probe of an absent device fails with not_found", "[idf
     bool created = false;
     std::error_code ec;
     {
-        auto bus_result = master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, 100_kHz);
+        auto& bus_result = hold_bus(master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, 100_kHz));
         if (bus_result.has_value()) {
             created = true;
             auto probe_result = bus_result->try_probe(0x50);
@@ -238,7 +256,7 @@ TEST_CASE("master_bus try_probe fails with timeout while another task holds the 
     bool created = false;
     std::error_code ec;
     {
-        auto bus_result = master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, 100_kHz);
+        auto& bus_result = hold_bus(master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, 100_kHz));
         if (bus_result.has_value()) {
             created = true;
             auto& bus = *bus_result;
@@ -262,7 +280,7 @@ TEST_CASE("master_bus is lockable", "[idfxx][i2c][master_bus]") {
     bool timed_owned = false;
     bool deadline_owned = false;
     {
-        auto bus_result = master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, 100_kHz);
+        auto& bus_result = hold_bus(master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, 100_kHz));
         if (bus_result.has_value()) {
             created = true;
             auto& bus = *bus_result;
@@ -308,7 +326,7 @@ TEST_CASE("master_bus try_lock_for times out while another task holds the bus", 
     bool created = false;
     bool acquired = true;
     {
-        auto bus_result = master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, 100_kHz);
+        auto& bus_result = hold_bus(master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, 100_kHz));
         if (bus_result.has_value()) {
             created = true;
             auto& bus = *bus_result;
@@ -330,7 +348,7 @@ TEST_CASE("master_bus frequency accessor works", "[idfxx][i2c][master_bus]") {
     bool created = false;
     quanta::frequency::hertz frequency{0};
     {
-        auto bus_result = master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, 400_kHz);
+        auto& bus_result = hold_bus(master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, 400_kHz));
         if (bus_result.has_value()) {
             created = true;
             frequency = bus_result->frequency();
@@ -344,7 +362,7 @@ TEST_CASE("master_bus port accessor works", "[idfxx][i2c][master_bus]") {
     bool created = false;
     port bus_port = static_cast<port>(-1);
     {
-        auto bus_result = master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, 100_kHz);
+        auto& bus_result = hold_bus(master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, 100_kHz));
         if (bus_result.has_value()) {
             created = true;
             bus_port = bus_result->port();
