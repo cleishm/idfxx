@@ -10,11 +10,11 @@ dependencies:
     public: true
     override_path: ../../core/idfxx_core
   cleishm/idfxx_lcd:
-    version: "^4.0.0"
+    version: "^4.0.1"
     public: true
     override_path: ../../displays/idfxx_lcd
   cleishm/idfxx_panel_io:
-    version: "^3.0.0"
+    version: "^3.0.1"
     public: true
     override_path: ../../displays/idfxx_panel_io
   espressif/esp_lcd_ili9341:

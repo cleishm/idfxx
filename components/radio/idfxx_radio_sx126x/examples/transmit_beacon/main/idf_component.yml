@@ -3,10 +3,10 @@ dependencies:
     version: "^3.0.1"
     override_path: ../../..
   cleishm/idfxx_radio:
-    version: "^3.0.0"
+    version: "^3.0.1"
     override_path: ../../../../../radio/idfxx_radio
   cleishm/idfxx_spi:
-    version: "^3.0.0"
+    version: "^3.0.1"
     override_path: ../../../../../peripherals/idfxx_spi
   cleishm/idfxx_gpio:
     version: "^1.1.2"

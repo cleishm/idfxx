@@ -10,6 +10,6 @@ dependencies:
     public: true
     override_path: ../../core/idfxx_core
   cleishm/idfxx_http:
-    version: "^1.0.3"
+    version: "^1.0.4"
     public: true
     override_path: ../../protocols/idfxx_http
