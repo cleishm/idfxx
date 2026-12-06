@@ -528,6 +528,14 @@ public:
      */
     [[nodiscard]] static result<master_device> make(master_bus& bus, const config& cfg);
 
+    /**
+     * @brief Destroys the device and removes it from the bus.
+     *
+     * The destructor waits for queued transactions to complete. If the calling thread holds the
+     * device lock, the destructor releases the lock at every recursion level.
+     *
+     * Destroying the device while another thread holds its lock is undefined behavior.
+     */
     ~master_device();
 
     master_device(const master_device&) = delete;

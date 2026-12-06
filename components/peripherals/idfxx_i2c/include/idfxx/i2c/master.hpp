@@ -284,6 +284,11 @@ public:
     [[nodiscard]] static result<master_bus>
     make(enum port port, gpio sda, gpio scl, quanta::frequency::hertz frequency);
 
+    /**
+     * @brief Destroys the bus and releases its port.
+     *
+     * Destroying the bus while any thread holds its lock is undefined behavior.
+     */
     ~master_bus();
 
     master_bus(const master_bus&) = delete;

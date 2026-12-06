@@ -179,6 +179,21 @@ void master_device::_delete() noexcept {
                 }
                 --pending;
             }
+
+            // ESP-IDF also rejects the removal while the device holds the bus. If this thread
+            // holds the device lock, release every level of it first. device_mtx is recursive, so
+            // try_lock() fails only if another thread holds it. That is a precondition violation,
+            // and it is not handled here. If try_lock() succeeds, a nonzero lock_depth belongs to
+            // this thread.
+            if (_async->device_mtx.try_lock()) {
+                if (_async->lock_depth > 0) {
+                    spi_device_release_bus(_handle);
+                    for (; _async->lock_depth > 0; --_async->lock_depth) {
+                        _async->device_mtx.unlock();
+                    }
+                }
+                _async->device_mtx.unlock();
+            }
         }
         auto err = spi_bus_remove_device(_handle);
         if (err != ESP_OK) {
