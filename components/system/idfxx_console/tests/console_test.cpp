@@ -7,9 +7,13 @@
 #include <idfxx/console>
 #include <unity.h>
 
+#include "test_cleanup.hpp"
+
+#include <optional>
 #include <stdexcept>
 #include <system_error>
 #include <type_traits>
+#include <utility>
 
 using namespace idfxx;
 using namespace idfxx::console;
@@ -40,11 +44,33 @@ static_assert(std::is_move_assignable_v<repl>);
 
 namespace {
 
+// Whether a fixture initialized the console and has not deinitialized it yet.
+bool& console_initialized() {
+    static bool initialized = false;
+    return initialized;
+}
+
+// Deinitializes the console if a fixture left it initialized. A failed assertion longjmps out of
+// the test, and the fixture's destructor does not run. This function runs after every test, so that
+// a failed test does not leave the console initialized for the tests after it.
+void release_console() {
+    if (console_initialized()) {
+        console_initialized() = false;
+        (void)try_deinit();
+    }
+}
+
 // Helper: initialize console, run test body, deinitialize
 struct console_fixture {
-    console_fixture() { TEST_ASSERT_TRUE(try_init().has_value()); }
+    console_fixture() {
+        idfxx::test::run_after_each_test(&release_console);
+        auto r = try_init();
+        console_initialized() = r.has_value();
+        TEST_ASSERT_TRUE(r.has_value());
+    }
 
     ~console_fixture() {
+        console_initialized() = false;
         auto r = try_deinit();
         TEST_ASSERT_TRUE(r.has_value());
     }
@@ -298,12 +324,40 @@ TEST_CASE("console uart_config default values", "[idfxx][console]") {
     TEST_ASSERT_FALSE(cfg.rx_gpio.has_value());
 }
 
+namespace {
+
+// A failed assertion longjmps out of the test, and destructors do not run. The REPLs are held here
+// instead, and release_held_repls() runs after every test, so that a failed test does not leave a
+// REPL running for the tests after it.
+std::optional<result<repl>>& held_repl() {
+    static std::optional<result<repl>> r;
+    return r;
+}
+
+std::optional<result<repl>>& held_repl2() {
+    static std::optional<result<repl>> r;
+    return r;
+}
+
+void release_held_repls() {
+    held_repl2().reset();
+    held_repl().reset();
+}
+
+// Holds the result of creating a REPL until the test ends, and returns it.
+result<repl>& hold_repl(result<repl> r) {
+    idfxx::test::run_after_each_test(&release_held_repls);
+    return held_repl().emplace(std::move(r));
+}
+
+} // namespace
+
 TEST_CASE("console repl make rejects invalid config", "[idfxx][console]") {
-    auto zero_cmdline = repl::make({.max_cmdline_length = 0}, {});
+    auto& zero_cmdline = hold_repl(repl::make({.max_cmdline_length = 0}, {}));
     TEST_ASSERT_FALSE(zero_cmdline.has_value());
     TEST_ASSERT_EQUAL(std::to_underlying(errc::invalid_arg), zero_cmdline.error().value());
 
-    auto nc_tx = repl::make({}, {.tx_gpio = idfxx::gpio::nc()});
+    auto& nc_tx = held_repl2().emplace(repl::make({}, {.tx_gpio = idfxx::gpio::nc()}));
     TEST_ASSERT_FALSE(nc_tx.has_value());
     TEST_ASSERT_EQUAL(std::to_underlying(errc::invalid_arg), nc_tx.error().value());
 }

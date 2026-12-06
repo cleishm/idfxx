@@ -11,13 +11,43 @@
 
 #include "idfxx/epaper/el133uf1"
 #include "idfxx/epaper/panel"
+#include "test_cleanup.hpp"
 #include "unity.h"
 
 #include <concepts>
+#include <optional>
 #include <type_traits>
 #include <utility>
 
 using namespace idfxx::epaper;
+
+namespace {
+
+// A failed assertion longjmps out of the test, and destructors do not run. The bus and the display
+// are held here instead, and release_held() runs after every test, so that a failed test does not
+// leave SPI2 claimed for the tests after it.
+std::optional<idfxx::result<idfxx::spi::master_bus>>& held_bus() {
+    static std::optional<idfxx::result<idfxx::spi::master_bus>> bus;
+    return bus;
+}
+
+std::optional<idfxx::result<el133uf1>>& held_display() {
+    static std::optional<idfxx::result<el133uf1>> display;
+    return display;
+}
+
+void release_held() {
+    held_display().reset();
+    held_bus().reset();
+}
+
+// Holds the result of creating a bus until the test ends, and returns it.
+idfxx::result<idfxx::spi::master_bus>& hold_bus(idfxx::result<idfxx::spi::master_bus> bus) {
+    idfxx::test::run_after_each_test(&release_held);
+    return held_bus().emplace(std::move(bus));
+}
+
+} // namespace
 
 // =============================================================================
 // Compile-time tests (static_assert)
@@ -98,18 +128,20 @@ TEST_CASE("el133uf1 accepts full and fast refreshes, not partial", "[idfxx][epap
     idfxx::spi::bus_config bus_cfg{};
     bus_cfg.mosi = idfxx::gpio_11;
     bus_cfg.sclk = idfxx::gpio_12;
-    auto bus = idfxx::spi::master_bus::make(idfxx::spi::host_device::spi2, idfxx::spi::dma_chan::ch_auto, bus_cfg);
+    auto& bus = hold_bus(idfxx::spi::master_bus::make(
+        idfxx::spi::host_device::spi2, idfxx::spi::dma_chan::ch_auto, bus_cfg
+    ));
     TEST_ASSERT_TRUE(bus.has_value());
 
     idfxx::gpio busy = idfxx::gpio_7;
     TEST_ASSERT_TRUE(busy.try_set_pull_mode(idfxx::gpio::pull_mode::pullup).has_value());
 
-    auto display = el133uf1::make(*bus, {
+    auto& display = held_display().emplace(el133uf1::make(*bus, {
         .master_cs_gpio = idfxx::gpio_10,
         .slave_cs_gpio = idfxx::gpio_9,
         .dc_gpio = idfxx::gpio_8,
         .busy_gpio = busy,
-    });
+    }));
     TEST_ASSERT_TRUE(display.has_value());
 
     TEST_ASSERT_TRUE(display->try_refresh(refresh_mode::full).has_value());

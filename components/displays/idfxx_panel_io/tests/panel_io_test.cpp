@@ -5,10 +5,13 @@
 // Uses ESP-IDF Unity test framework with compile-time static_asserts
 
 #include "idfxx/panel_io"
+#include "test_cleanup.hpp"
 #include "unity.h"
 
 #include <esp_lcd_panel_io.h>
+#include <optional>
 #include <type_traits>
+#include <utility>
 
 using idfxx::panel_io;
 using namespace quanta::frequency_literals;
@@ -21,6 +24,46 @@ inline constexpr auto TEST_SDA = idfxx::gpio_4;
 inline constexpr auto TEST_SDA = idfxx::gpio_21;
 #endif
 inline constexpr auto TEST_SCL = idfxx::gpio_9;
+
+namespace {
+
+// A failed assertion longjmps out of the test, and destructors do not run. The buses and the panel
+// IO are held here instead, and release_held() runs after every test, so that a failed test does
+// not leave SPI2 or i2c0 claimed for the tests after it.
+std::optional<idfxx::result<idfxx::spi::master_bus>>& held_spi_bus() {
+    static std::optional<idfxx::result<idfxx::spi::master_bus>> bus;
+    return bus;
+}
+
+std::optional<idfxx::result<idfxx::i2c::master_bus>>& held_i2c_bus() {
+    static std::optional<idfxx::result<idfxx::i2c::master_bus>> bus;
+    return bus;
+}
+
+std::optional<idfxx::result<panel_io>>& held_io() {
+    static std::optional<idfxx::result<panel_io>> io;
+    return io;
+}
+
+void release_held() {
+    held_io().reset();
+    held_i2c_bus().reset();
+    held_spi_bus().reset();
+}
+
+// Holds the result of creating an SPI bus until the test ends, and returns it.
+idfxx::result<idfxx::spi::master_bus>& hold_spi_bus(idfxx::result<idfxx::spi::master_bus> bus) {
+    idfxx::test::run_after_each_test(&release_held);
+    return held_spi_bus().emplace(std::move(bus));
+}
+
+// Holds the result of creating an I2C bus until the test ends, and returns it.
+idfxx::result<idfxx::i2c::master_bus>& hold_i2c_bus(idfxx::result<idfxx::i2c::master_bus> bus) {
+    idfxx::test::run_after_each_test(&release_held);
+    return held_i2c_bus().emplace(std::move(bus));
+}
+
+} // namespace
 
 // =============================================================================
 // Compile-time tests (static_assert)
@@ -151,16 +194,18 @@ TEST_CASE("spi panel_io make rejects zero trans_queue_depth", "[idfxx][panel_io]
     bus_cfg.mosi = idfxx::gpio_11;
     bus_cfg.miso = idfxx::gpio_13;
     bus_cfg.sclk = idfxx::gpio_12;
-    auto bus = idfxx::spi::master_bus::make(idfxx::spi::host_device::spi2, idfxx::spi::dma_chan::ch_auto, bus_cfg);
+    auto& bus = hold_spi_bus(idfxx::spi::master_bus::make(
+        idfxx::spi::host_device::spi2, idfxx::spi::dma_chan::ch_auto, bus_cfg
+    ));
     TEST_ASSERT_TRUE(bus.has_value());
 
-    auto io = panel_io::make(*bus, panel_io::spi_config{
+    auto& io = held_io().emplace(panel_io::make(*bus, panel_io::spi_config{
         .cs_gpio = idfxx::gpio_10,
         .pclk_freq = 10_MHz,
         .trans_queue_depth = 0,
         .lcd_cmd_bits = 8,
         .lcd_param_bits = 8,
-    });
+    }));
     TEST_ASSERT_FALSE(io.has_value());
     TEST_ASSERT_EQUAL(std::to_underlying(idfxx::errc::invalid_arg), io.error().value());
 }
@@ -170,16 +215,18 @@ TEST_CASE("spi panel_io make rejects invalid config", "[idfxx][panel_io]") {
     bus_cfg.mosi = idfxx::gpio_11;
     bus_cfg.miso = idfxx::gpio_13;
     bus_cfg.sclk = idfxx::gpio_12;
-    auto bus = idfxx::spi::master_bus::make(idfxx::spi::host_device::spi2, idfxx::spi::dma_chan::ch_auto, bus_cfg);
+    auto& bus = hold_spi_bus(idfxx::spi::master_bus::make(
+        idfxx::spi::host_device::spi2, idfxx::spi::dma_chan::ch_auto, bus_cfg
+    ));
     TEST_ASSERT_TRUE(bus.has_value());
 
     // Unconnected cs_gpio.
-    auto io = panel_io::make(*bus, panel_io::spi_config{
+    auto& io = held_io().emplace(panel_io::make(*bus, panel_io::spi_config{
         .cs_gpio = idfxx::gpio::nc(),
         .pclk_freq = 10_MHz,
         .lcd_cmd_bits = 8,
         .lcd_param_bits = 8,
-    });
+    }));
     TEST_ASSERT_FALSE(io.has_value());
     TEST_ASSERT_EQUAL(std::to_underlying(idfxx::errc::invalid_arg), io.error().value());
 
@@ -247,12 +294,15 @@ TEST_CASE("i2c_config struct initialization", "[idfxx][panel_io]") {
 }
 
 TEST_CASE("i2c panel_io make rejects invalid config", "[idfxx][panel_io]") {
-    auto bus = idfxx::i2c::master_bus::make(idfxx::i2c::port::i2c0, TEST_SDA, TEST_SCL, 400_kHz);
+    auto& bus = hold_i2c_bus(
+        idfxx::i2c::master_bus::make(idfxx::i2c::port::i2c0, TEST_SDA, TEST_SCL, 400_kHz)
+    );
     TEST_ASSERT_TRUE(bus.has_value());
 
     // Zero device_address.
-    auto io =
-        panel_io::make(*bus, {.device_address = 0, .scl_speed = 400_kHz, .lcd_cmd_bits = 8, .lcd_param_bits = 8});
+    auto& io = held_io().emplace(panel_io::make(
+        *bus, {.device_address = 0, .scl_speed = 400_kHz, .lcd_cmd_bits = 8, .lcd_param_bits = 8}
+    ));
     TEST_ASSERT_FALSE(io.has_value());
     TEST_ASSERT_EQUAL(std::to_underlying(idfxx::errc::invalid_arg), io.error().value());
 
@@ -276,32 +326,36 @@ TEST_CASE("spi panel_io queues color transfers", "[idfxx][panel_io]") {
     bus_cfg.mosi = idfxx::gpio_11;
     bus_cfg.miso = idfxx::gpio_13;
     bus_cfg.sclk = idfxx::gpio_12;
-    auto bus = idfxx::spi::master_bus::make(idfxx::spi::host_device::spi2, idfxx::spi::dma_chan::ch_auto, bus_cfg);
+    auto& bus = hold_spi_bus(idfxx::spi::master_bus::make(
+        idfxx::spi::host_device::spi2, idfxx::spi::dma_chan::ch_auto, bus_cfg
+    ));
     TEST_ASSERT_TRUE(bus.has_value());
 
-    auto io = panel_io::make(*bus, panel_io::spi_config{
+    auto& io = held_io().emplace(panel_io::make(*bus, panel_io::spi_config{
         .cs_gpio = idfxx::gpio_10,
         .pclk_freq = 10_MHz,
         .lcd_cmd_bits = 8,
         .lcd_param_bits = 8,
-    });
+    }));
     TEST_ASSERT_TRUE(io.has_value());
 
     TEST_ASSERT_TRUE(io->queues_color_transfers());
 }
 
 TEST_CASE("i2c panel_io does not queue color transfers", "[idfxx][panel_io]") {
-    auto bus = idfxx::i2c::master_bus::make(idfxx::i2c::port::i2c0, TEST_SDA, TEST_SCL, 400_kHz);
+    auto& bus = hold_i2c_bus(
+        idfxx::i2c::master_bus::make(idfxx::i2c::port::i2c0, TEST_SDA, TEST_SCL, 400_kHz)
+    );
     TEST_ASSERT_TRUE(bus.has_value());
 
-    auto io = panel_io::make(*bus, panel_io::i2c_config{
+    auto& io = held_io().emplace(panel_io::make(*bus, panel_io::i2c_config{
         .device_address = 0x3C,
         .scl_speed = 400_kHz,
         .control_phase_bytes = 1,
         .dc_bit_offset = 6,
         .lcd_cmd_bits = 8,
         .lcd_param_bits = 8,
-    });
+    }));
     TEST_ASSERT_TRUE(io.has_value());
 
     TEST_ASSERT_FALSE(io->queues_color_transfers());

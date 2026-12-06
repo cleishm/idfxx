@@ -7,6 +7,7 @@
 #include "../src/sx126x_codec.hpp"
 #include "../src/sx126x_internal.hpp"
 #include "idfxx/radio/sx126x"
+#include "test_cleanup.hpp"
 #include "unity.h"
 
 #include <idfxx/gpio>
@@ -16,6 +17,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <type_traits>
 #include <utility>
 
@@ -320,14 +322,45 @@ TEST_CASE("pack_rx_duty_cycle lays out rx then sleep, MSB first", "[idfxx][radio
 
 namespace {
 
-idfxx::spi::master_bus make_unpopulated_bus() {
+// A failed assertion longjmps out of the test, and destructors do not run. The bus and the radio
+// are held here instead, and release_held() runs after every test, so that a failed test does not
+// leave SPI2 claimed or the GPIO ISR service installed for the tests after it.
+std::optional<idfxx::spi::master_bus>& held_bus() {
+    static std::optional<idfxx::spi::master_bus> bus;
+    return bus;
+}
+
+std::optional<idfxx::result<sx126x>>& held_radio() {
+    static std::optional<idfxx::result<sx126x>> radio;
+    return radio;
+}
+
+// Whether the running test installed the GPIO ISR service.
+bool& isr_service_installed() {
+    static bool installed = false;
+    return installed;
+}
+
+void release_held() {
+    held_radio().reset();
+    held_bus().reset();
+    if (isr_service_installed()) {
+        isr_service_installed() = false;
+        idfxx::gpio::uninstall_isr_service();
+    }
+}
+
+// Returns a bus on SPI2 with no device attached. It stays held until the test ends.
+idfxx::spi::master_bus& make_unpopulated_bus() {
+    idfxx::test::run_after_each_test(&release_held);
+
     idfxx::spi::bus_config cfg{};
     cfg.mosi = idfxx::gpio_11;
     cfg.miso = idfxx::gpio_13;
     cfg.sclk = idfxx::gpio_12;
     auto r = idfxx::spi::master_bus::make(idfxx::spi::host_device::spi2, idfxx::spi::dma_chan::ch_auto, cfg);
     TEST_ASSERT_TRUE(r.has_value());
-    return std::move(*r);
+    return held_bus().emplace(std::move(*r));
 }
 
 sx126x::config no_chip_config() {
@@ -341,12 +374,14 @@ sx126x::config no_chip_config() {
     };
 }
 
-// The driver installs a DIO1 ISR, which needs the GPIO ISR service.
+// The driver installs a DIO1 ISR, which needs the GPIO ISR service. The guard installs the service
+// if it is not installed yet. release_held() uninstalls it after the test, after the radio is
+// destroyed.
 struct isr_service_guard {
-    bool installed = idfxx::gpio::try_install_isr_service().has_value();
-    ~isr_service_guard() {
-        if (installed) {
-            idfxx::gpio::uninstall_isr_service();
+    isr_service_guard() {
+        idfxx::test::run_after_each_test(&release_held);
+        if (idfxx::gpio::try_install_isr_service().has_value()) {
+            isr_service_installed() = true;
         }
     }
 };
@@ -355,20 +390,20 @@ struct isr_service_guard {
 
 TEST_CASE("sx126x::make with no chip attached reports not_found", "[idfxx][radio][sx126x][hw]") {
     isr_service_guard isr;
-    auto bus = make_unpopulated_bus();
-    auto radio = sx126x::make(bus, no_chip_config());
+    auto& bus = make_unpopulated_bus();
+    auto& radio = held_radio().emplace(sx126x::make(bus, no_chip_config()));
     TEST_ASSERT_FALSE(radio.has_value());
     TEST_ASSERT_TRUE(radio.error() == idfxx::errc::not_found);
 }
 
 TEST_CASE("sx126x::try_probe with no chip attached reports not_found", "[idfxx][radio][sx126x][hw]") {
     isr_service_guard isr;
-    auto bus = make_unpopulated_bus();
+    auto& bus = make_unpopulated_bus();
     // A warm start issues no SPI traffic, so construction succeeds without a
     // chip. The explicit probe then reports that the chip is missing.
     auto cfg = no_chip_config();
     cfg.warm_start = true;
-    auto radio = sx126x::make(bus, cfg);
+    auto& radio = held_radio().emplace(sx126x::make(bus, cfg));
     TEST_ASSERT_TRUE(radio.has_value());
     auto probed = radio->try_probe();
     TEST_ASSERT_FALSE(probed.has_value());
@@ -377,25 +412,25 @@ TEST_CASE("sx126x::try_probe with no chip attached reports not_found", "[idfxx][
 
 TEST_CASE("sx126x::make rejects an out-of-range worker priority", "[idfxx][radio][sx126x][hw]") {
     isr_service_guard isr;
-    auto bus = make_unpopulated_bus();
+    auto& bus = make_unpopulated_bus();
     // A warm start issues no SPI traffic, so construction reaches the worker
     // task without a chip.
     auto cfg = no_chip_config();
     cfg.warm_start = true;
     cfg.worker_priority = configMAX_PRIORITIES;
-    auto radio = sx126x::make(bus, cfg);
+    auto& radio = held_radio().emplace(sx126x::make(bus, cfg));
     TEST_ASSERT_FALSE(radio.has_value());
     TEST_ASSERT_TRUE(radio.error() == idfxx::errc::invalid_arg);
 }
 
 TEST_CASE("sx126x escape hatch rejects frames longer than one transfer", "[idfxx][radio][sx126x][hw]") {
     isr_service_guard isr;
-    auto bus = make_unpopulated_bus();
+    auto& bus = make_unpopulated_bus();
     // A warm start issues no SPI traffic, and oversized frames are rejected
     // before any transfer, so no chip is needed.
     auto cfg = no_chip_config();
     cfg.warm_start = true;
-    auto radio = sx126x::make(bus, cfg);
+    auto& radio = held_radio().emplace(sx126x::make(bus, cfg));
     TEST_ASSERT_TRUE(radio.has_value());
 
     std::array<std::byte, 300> big{};
@@ -421,13 +456,13 @@ TEST_CASE("sx126x escape hatch rejects frames longer than one transfer", "[idfxx
 
 TEST_CASE("sx126x buffer access is limited to the 256-byte data buffer", "[idfxx][radio][sx126x][hw]") {
     isr_service_guard isr;
-    auto bus = make_unpopulated_bus();
+    auto& bus = make_unpopulated_bus();
     // A warm start issues no SPI traffic, and oversized accesses are rejected
     // before any transfer, so no chip is needed. The accepted full-buffer
     // accesses below clock their frames onto the unpopulated bus.
     auto cfg = no_chip_config();
     cfg.warm_start = true;
-    auto radio = sx126x::make(bus, cfg);
+    auto& radio = held_radio().emplace(sx126x::make(bus, cfg));
     TEST_ASSERT_TRUE(radio.has_value());
 
     // 257 bytes still fit one frame, but not the chip's data buffer.
