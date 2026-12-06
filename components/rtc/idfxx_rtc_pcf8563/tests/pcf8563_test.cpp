@@ -11,6 +11,7 @@
 #include "idfxx/i2c/master"
 #include "idfxx/rtc/clock"
 #include "idfxx/rtc/pcf8563"
+#include "test_cleanup.hpp"
 #include "unity.h"
 
 #include <array>
@@ -677,10 +678,40 @@ TEST_CASE("pcf8563 make rejects a bus frequency above 400 kHz", "[idfxx][rtc][pc
     TEST_ASSERT_TRUE(rejected);
 }
 
+namespace {
+
+// A failed or ignored test longjmps out of the test, and destructors do not run. The bus and the
+// RTC are held here instead, and release_held() runs after every test, so that such a test does
+// not leave i2c0 allocated for the tests after it.
+std::optional<idfxx::result<idfxx::i2c::master_bus>>& held_bus() {
+    static std::optional<idfxx::result<idfxx::i2c::master_bus>> bus;
+    return bus;
+}
+
+std::optional<idfxx::result<pcf8563>>& held_rtc() {
+    static std::optional<idfxx::result<pcf8563>> rtc;
+    return rtc;
+}
+
+void release_held() {
+    held_rtc().reset();
+    held_bus().reset();
+}
+
+// Holds the result of creating a bus until the test ends, and returns it.
+idfxx::result<idfxx::i2c::master_bus>& hold_bus(idfxx::result<idfxx::i2c::master_bus> bus) {
+    idfxx::test::run_after_each_test(&release_held);
+    return held_bus().emplace(std::move(bus));
+}
+
+} // namespace
+
 TEST_CASE("pcf8563 set_time restarts a stopped clock", "[idfxx][rtc][pcf8563][hw]") {
-    auto bus = idfxx::i2c::master_bus::make(idfxx::i2c::port::i2c0, TEST_SDA, TEST_SCL, 100_kHz);
+    auto& bus = hold_bus(
+        idfxx::i2c::master_bus::make(idfxx::i2c::port::i2c0, TEST_SDA, TEST_SCL, 100_kHz)
+    );
     TEST_ASSERT_TRUE_MESSAGE(bus.has_value(), "Failed to create I2C bus");
-    auto rtc = pcf8563::make(*bus);
+    auto& rtc = held_rtc().emplace(pcf8563::make(*bus));
     if (is_error(rtc, idfxx::errc::not_found)) {
         TEST_IGNORE_MESSAGE("no PCF8563 attached");
     }

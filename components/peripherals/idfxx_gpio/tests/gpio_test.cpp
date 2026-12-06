@@ -5,6 +5,7 @@
 // Uses ESP-IDF Unity test framework with compile-time static_asserts
 
 #include "idfxx/gpio"
+#include "test_cleanup.hpp"
 #include "unity.h"
 
 #include <driver/gpio.h>
@@ -341,18 +342,50 @@ TEST_CASE("gpio is_digital_io_pin_capable", "[idfxx][gpio]") {
 // ISR service tests
 // =============================================================================
 
+namespace {
+
+// A failed assertion longjmps out of the test, and the test's own uninstall does not run.
+// release_isr_service() runs after every test, so that a failed test does not leave the GPIO ISR
+// service installed for the tests after it. This flag records whether the running test installed
+// the service.
+bool& isr_service_installed() {
+    static bool installed = false;
+    return installed;
+}
+
+// Uninstalls the GPIO ISR service if the running test installed it.
+void release_isr_service() {
+    if (isr_service_installed()) {
+        isr_service_installed() = false;
+        gpio::uninstall_isr_service();
+    }
+}
+
+// Installs the GPIO ISR service. If the install succeeds, release_isr_service() uninstalls the
+// service when the test ends.
+result<void> install_isr_service() {
+    idfxx::test::run_after_each_test(&release_isr_service);
+    auto result = gpio::try_install_isr_service();
+    if (result.has_value()) {
+        isr_service_installed() = true;
+    }
+    return result;
+}
+
+} // namespace
+
 TEST_CASE("gpio ISR service install and uninstall", "[idfxx][gpio]") {
     // Install ISR service
-    auto result = gpio::try_install_isr_service();
+    auto result = install_isr_service();
     TEST_ASSERT_TRUE(result.has_value());
 
     // Uninstall
-    gpio::uninstall_isr_service();
+    release_isr_service();
 }
 
 TEST_CASE("gpio ISR handler add and remove with raw callback", "[idfxx][gpio]") {
     // Install ISR service first
-    auto install_result = gpio::try_install_isr_service();
+    auto install_result = install_isr_service();
     TEST_ASSERT_TRUE(install_result.has_value());
 
     gpio g = gpio::make(0).value();
@@ -372,11 +405,11 @@ TEST_CASE("gpio ISR handler add and remove with raw callback", "[idfxx][gpio]") 
     TEST_ASSERT_TRUE(remove_result.has_value());
 
     // Uninstall ISR service
-    gpio::uninstall_isr_service();
+    release_isr_service();
 }
 
 TEST_CASE("gpio ISR handler add and remove with functional callback", "[idfxx][gpio]") {
-    auto install_result = gpio::try_install_isr_service();
+    auto install_result = install_isr_service();
     TEST_ASSERT_TRUE(install_result.has_value());
 
     gpio g = gpio::make(0).value();
@@ -391,11 +424,11 @@ TEST_CASE("gpio ISR handler add and remove with functional callback", "[idfxx][g
     auto remove_result = g.try_isr_handler_remove(*handle_result);
     TEST_ASSERT_TRUE(remove_result.has_value());
 
-    gpio::uninstall_isr_service();
+    release_isr_service();
 }
 
 TEST_CASE("gpio ISR handler remove of a removed handler returns not_found", "[idfxx][gpio]") {
-    auto install_result = gpio::try_install_isr_service();
+    auto install_result = install_isr_service();
     TEST_ASSERT_TRUE(install_result.has_value());
 
     gpio g = gpio::make(0).value();
@@ -417,7 +450,7 @@ TEST_CASE("gpio ISR handler remove of a removed handler returns not_found", "[id
     TEST_ASSERT_FALSE(after_all.has_value());
     TEST_ASSERT_EQUAL(std::to_underlying(idfxx::errc::not_found), after_all.error().value());
 
-    gpio::uninstall_isr_service();
+    release_isr_service();
 }
 
 namespace {
@@ -432,7 +465,7 @@ isr_remove_probe isr_probe;
 } // namespace
 
 TEST_CASE("gpio ISR handler removed twice from an ISR returns not_found", "[idfxx][gpio][hw]") {
-    auto install_result = gpio::try_install_isr_service();
+    auto install_result = install_isr_service();
     TEST_ASSERT_TRUE(install_result.has_value());
 
     isr_probe = {};
@@ -470,11 +503,11 @@ TEST_CASE("gpio ISR handler removed twice from an ISR returns not_found", "[idfx
 
     g.intr_disable();
     g.set_level(gpio::level::low);
-    gpio::uninstall_isr_service();
+    release_isr_service();
 }
 
 TEST_CASE("gpio ISR handler remove all", "[idfxx][gpio]") {
-    auto install_result = gpio::try_install_isr_service();
+    auto install_result = install_isr_service();
     TEST_ASSERT_TRUE(install_result.has_value());
 
     gpio g = gpio::make(0).value();
@@ -490,11 +523,11 @@ TEST_CASE("gpio ISR handler remove all", "[idfxx][gpio]") {
     // Remove all
     g.isr_handler_remove_all();
 
-    gpio::uninstall_isr_service();
+    release_isr_service();
 }
 
 TEST_CASE("unique_isr_handle RAII lifecycle", "[idfxx][gpio]") {
-    auto install_result = gpio::try_install_isr_service();
+    auto install_result = install_isr_service();
     TEST_ASSERT_TRUE(install_result.has_value());
 
     gpio g = gpio::make(0).value();
@@ -515,11 +548,11 @@ TEST_CASE("unique_isr_handle RAII lifecycle", "[idfxx][gpio]") {
     }
     // moved_handle destructor removes the handler
 
-    gpio::uninstall_isr_service();
+    release_isr_service();
 }
 
 TEST_CASE("unique_isr_handle release", "[idfxx][gpio]") {
-    auto install_result = gpio::try_install_isr_service();
+    auto install_result = install_isr_service();
     TEST_ASSERT_TRUE(install_result.has_value());
 
     gpio g = gpio::make(0).value();
@@ -540,11 +573,11 @@ TEST_CASE("unique_isr_handle release", "[idfxx][gpio]") {
     auto remove_result = g.try_isr_handler_remove(released);
     TEST_ASSERT_TRUE(remove_result.has_value());
 
-    gpio::uninstall_isr_service();
+    release_isr_service();
 }
 
 TEST_CASE("unique_isr_handle move assignment cleans up target", "[idfxx][gpio]") {
-    auto install_result = gpio::try_install_isr_service();
+    auto install_result = install_isr_service();
     TEST_ASSERT_TRUE(install_result.has_value());
 
     gpio g = gpio::make(0).value();
@@ -565,7 +598,7 @@ TEST_CASE("unique_isr_handle move assignment cleans up target", "[idfxx][gpio]")
     // handle1 now owns handler2, handle2 is empty
     // Destructor of handle1 removes handler2
 
-    gpio::uninstall_isr_service();
+    release_isr_service();
 }
 
 // =============================================================================
