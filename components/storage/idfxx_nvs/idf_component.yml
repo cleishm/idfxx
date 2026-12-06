@@ -10,6 +10,6 @@ dependencies:
     public: true
     override_path: ../../core/idfxx_core
   cleishm/idfxx_partition:
-    version: "^2.0.0"
+    version: "^2.0.1"
     public: true
     override_path: ../../storage/idfxx_partition

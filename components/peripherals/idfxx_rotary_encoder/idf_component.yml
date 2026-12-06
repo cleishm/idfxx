@@ -1,4 +1,4 @@
-version: "2.0.1"
+version: "2.0.2"
 description: "Incremental rotary encoder driver"
 url: "https://github.com/cleishm/idfxx/tree/main/components/peripherals/idfxx_rotary_encoder"
 repository: "https://github.com/cleishm/idfxx.git"
@@ -6,13 +6,13 @@ license: "Apache-2.0"
 dependencies:
   idf: ">=5.5"
   cleishm/idfxx_core:
-    version: "^1.2.0"
+    version: "^1.4.0"
     public: true
     override_path: ../../core/idfxx_core
   cleishm/idfxx_gpio:
-    version: "^1.0.0"
+    version: "^1.1.2"
     public: true
     override_path: ../../peripherals/idfxx_gpio
   cleishm/idfxx_timer:
-    version: "^1.0.0"
+    version: "^1.1.2"
     override_path: ../../system/idfxx_timer

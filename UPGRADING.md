@@ -5,6 +5,25 @@ components whose migration needs more than the one-line summary in [CHANGELOG.md
 changelog summarizes every change in each release, including the changes shared across components.
 This file gives the per-component details. Releases are listed newest first.
 
+## v2026.12.06
+
+### idfxx_task 2.0.1 → 3.0.0
+
+- Without `CONFIG_COMPILER_CXX_EXCEPTIONS`, the `task` constructor, `task::spawn()` and
+  `task::self::set_priority()` are not available. Create a task with `task::make()`, which returns
+  `result<task>`, or with `task::try_spawn()`, which returns `result<void>`. Change the priority of
+  the current task with `self::try_set_priority()`, which returns `result<void>`.
+- A config value that is out of range fails with `idfxx::errc::invalid_arg`. The constructor and
+  `spawn()` throw `std::system_error`, and `make()` and `try_spawn()` return the error. In 2.x,
+  FreeRTOS received the value unchanged. These values are out of range:
+  - A `priority` of `configMAX_PRIORITIES` or more.
+  - A `stack_size` below `configMINIMAL_STACK_SIZE`, which grows with
+    `CONFIG_FREERTOS_IDLE_TASK_STACKSIZE`.
+  - A `core_affinity` of `core_1` when `CONFIG_FREERTOS_UNICORE` is set.
+- `self::set_priority()` is no longer `noexcept`. It throws `std::system_error` with
+  `idfxx::errc::invalid_arg` for a priority of `configMAX_PRIORITIES` or more.
+  `task::try_set_priority()` returns that error for such a priority.
+
 ## v2026.11.18
 
 ### idfxx_gfx 2.0.0 → 3.0.0

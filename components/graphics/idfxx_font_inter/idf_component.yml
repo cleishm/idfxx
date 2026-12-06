@@ -1,4 +1,4 @@
-version: "1.0.0"
+version: "1.0.1"
 description: "The Inter typeface (Regular and Medium, 16-48 px) as idfxx proportional font data"
 url: "https://github.com/cleishm/idfxx/tree/main/components/graphics/idfxx_font_inter"
 repository: "https://github.com/cleishm/idfxx.git"
@@ -9,6 +9,6 @@ files:
 dependencies:
   idf: ">=5.5"
   cleishm/idfxx_font:
-    version: "^1.1.0"
+    version: "^1.1.1"
     public: true
     override_path: ../../graphics/idfxx_font

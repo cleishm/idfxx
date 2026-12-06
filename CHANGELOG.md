@@ -6,8 +6,76 @@ The repository follows [calendar versioning](https://calver.org/); individual co
 [semantic versioning](https://semver.org/) independently. A component's version only bumps when that
 component changes.
 
-## Unreleased
+## v2026.12.06
 
+A new component, idfxx_persistent_log, keeps log lines and faults in flash across resets. idfxx_log
+adds log sinks. idfxx_task 3.0.0 checks task configs and adds result-based task creation. The
+documentation of every component is rewritten in plain language, and docs that stated the wrong
+behavior are corrected. Only components that changed since v2026.11.18 are listed, each with its
+new version. Each listed component requires its idfxx dependencies at the versions in this release
+or later.
+
+### Upgrading
+
+These changes need attention when upgrading:
+
+- **idfxx_task 3.0.0.** Without `CONFIG_COMPILER_CXX_EXCEPTIONS`, the `task` constructor,
+  `task::spawn()` and `task::self::set_priority()` are not available. Use `task::make()`,
+  `task::try_spawn()` and `self::try_set_priority()`. A task config value that is out of range
+  fails with `idfxx::errc::invalid_arg`.
+- **idfxx_wifi 4.1.0.** `connect(timeout)` and `connect_sta` no longer fail at the first
+  disconnect. They connect again until the timeout elapses. Code that retries after a failed
+  connect can pass its whole time limit as the timeout instead.
+
+See [UPGRADING.md](UPGRADING.md#v20261206) for the steps that idfxx_task 3.0.0 needs.
+
+### New components
+
+- `idfxx_persistent_log` `0.1.0` — a new component that keeps a log in flash across resets and
+  power cuts. By default, it stores ESP-IDF's warnings and errors. The app adds its own lines. It
+  also stores the faults that the app records, and a reset that a fault causes. Each fault keeps a
+  copy of the log lines that led up to it. Lines go first to RTC memory, and then to a flash
+  partition or to a `sector_store` that the app implements. The app reads the log and the faults
+  as entries or as text.
+
+### Breaking changes
+
+- `idfxx_task` `3.0.0` — creating a task with an out-of-range priority, a stack size below
+  `configMINIMAL_STACK_SIZE` or a core that FreeRTOS does not run on fails with `invalid_arg`.
+  Before, FreeRTOS stopped the program with an assert for an out-of-range priority or core, and it
+  set up a stack that was too small. `task::make()` and `task::try_spawn()` create tasks and return
+  a result. The constructor, `spawn()` and `self::set_priority()` are available only with
+  `CONFIG_COMPILER_CXX_EXCEPTIONS`, and they throw `std::system_error`. `try_set_priority()` and
+  the new `self::try_set_priority()` check the priority range.
+
+### Enhancements
+
+- `idfxx_log` `1.1.0` — adds log sinks. A sink receives the log lines that it wants. The lines that
+  it receives do not depend on the console's log levels. `add_sink(s)` adds a sink for the lines
+  logged through `idfxx::log`. With `CONFIG_IDFXX_LOG_ALL_LINES` enabled, `add_sink(all_lines, s)`
+  adds a sink for every ESP-IDF log line. `remove_sink(s)` returns once no call into the sink is in
+  progress. The formatting functions also format a line that is more verbose than the console's
+  level, if a sink wants it. Without `CONFIG_IDFXX_STD_FORMAT`, the component compiles no sources.
+  As a result, an app can disable `std::format` while a component that it uses depends on
+  idfxx_log.
+- `idfxx_nvs` `2.1.0` — adds `find_value<T>`, `find_string`, `find_blob` and `find_blob<T>`, with
+  `try_*` forms. They return an empty `std::optional` when the key is not found or holds a value of
+  another type. They throw or return any other error. A read, `blob_size` or erase with a key
+  longer than 15 characters fails with `nvs::errc::key_too_long`. Before, the operation used the
+  entry whose key is the first 15 characters of the key.
+- `idfxx_wifi` `4.1.0` — `connect(timeout)` and `connect_sta` connect again each time the station
+  is disconnected before it gets an address, until the timeout elapses. Before, they failed at the
+  first disconnect. At the timeout, they stop the attempt in progress, log the last disconnect
+  reason and fail with `wifi::errc::timeout`. If the station already has an address, they return
+  it. A `disconnect()`, a `stop()`, or a `set_roles()` without the station role from another task
+  ends the wait with `wifi::errc::not_connect`, `wifi::errc::not_started` or `wifi::errc::mode`.
+- `idfxx_epaper` `2.1.0`, `idfxx_epaper_el133uf1` `2.1.0` — adds the protected
+  `do_has_shadow_frame()` hook. A driver that keeps a shadow frame, which is a copy of the frame in
+  host memory, returns `true` from it. On such a panel, `write` and `clear` do not wait for an
+  update in progress. As a result, the app can write the next frame while the panel refreshes. The
+  new protected `is_busy()` reads the BUSY line once without waiting. The EL133UF1 driver keeps a
+  shadow frame. When the update has finished, the next write or clear turns the panel's drive rails
+  off.
 - `idfxx_http_server` `3.1.0` — `request::set_status`, `send_error` and `try_send_error` take a
   `status_code`. The `int` forms behave the same way. `set_status` sends the reason phrase of every
   listed status code. For any other value, it sends the number followed by a space. Before, it sent
@@ -25,8 +93,6 @@ component changes.
   Before, it was destroyed while it ran. A server can be moved while it handles requests. Before,
   a move raced with the server task. The session callbacks also run for a session that opens while
   the server starts. `idfxx_http_server` requires `idfxx_core` `^1.4.0`.
-- `idfxx_https_server` `4.0.1` — requires `idfxx_http_server` `3.1.0`, so an `ssl_server` gets the
-  `idfxx_http_server` `3.1.0` fixes. The `wildcard_uri_match` docs match those of `server::config`.
 - `idfxx_core` `1.4.0` — `<idfxx/hex>` parses hexadecimal text with `parse_hex` and
   `try_parse_hex`. The bytes go into the caller's buffer or into a `std::array`. The text can
   have a separator between bytes.
@@ -37,22 +103,6 @@ component changes.
   refresh.
 - `idfxx_netif` `2.2.0` — deprecates `dhcp_option_id`, which nothing in idfxx uses. Set DHCP server
   options with `dhcp_server_config`.
-- `idfxx_gfx` `3.0.1`, `idfxx_lcd_ili9341` `4.0.1` — the ILI9341 examples mirror the image
-  horizontally in portrait, as most ILI9341 modules need. The orientation table in the
-  `idfxx_lcd_ili9341` README gives the `swap_xy()` and `mirror()` settings that these modules need
-  for each orientation.
-- `idfxx_lcd_touch_stmpe610` `4.0.1` — the `touch_paint` example mirrors the panel and the touch
-  X axis in portrait. The Touch Orientation section of the README gives touch settings that match
-  the `idfxx_lcd_ili9341` orientation table.
-- `idfxx_wifi` `4.0.1`, `idfxx_net` `3.0.1`, `idfxx_netif` `2.2.0`, `idfxx_http_client` `3.0.1`,
-  `idfxx_http_server` `3.1.0`, `idfxx_https_server` `4.0.1`, `idfxx_crypto` `1.0.1` — the Wi-Fi
-  examples initialize NVS before `wifi::init()`. Without NVS, `wifi::init()` failed. The examples
-  with listeners on the system event loop set `CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE` to 4096.
-  Their listeners format log messages and overflowed the default stack. The `idfxx_wifi` docs say
-  that `init()` needs NVS.
-- `idfxx_event` `1.0.4` — the docs say that listeners on the system event loop run on the system
-  event task, and that its default stack is too small for listeners that format log messages. The
-  `event_loop_demo` example sets the stack to 4096.
 - `idfxx_epaper_image` `1.2.0` — requires epaper-image `^0.7.0`, which corrects the tint that the
   EL133UF1 shows in mixed colors. On the EL133UF1, mixed colors lose a yellow cast, most visibly
   blues, greens, skies and skin. Grays and the most saturated reds and magentas do not change. The
@@ -64,13 +114,67 @@ component changes.
   their constraint to `^0.7.0`. Code that fills every member of `epi_colour_panel_config_t` or
   `epi_config_t` by name, such as for `calibration::make`, sets the new `cast_field` and
   `skip_colour_correction` members, or `-Wmissing-field-initializers` reports them.
+
+### Fixes
+
+- `idfxx_radio_sx126x` `3.0.1` — `sx126x::make` fails with `invalid_arg` when `worker_priority`,
+  `worker_stack_size` or `worker_core` is out of range. Before, it created the worker task with the
+  value unchanged. The `dio1_mask` docs list `header_err`, which the default mask includes. The
+  docs say that a packet that crosses the end of the receive buffer in continuous mode reads back
+  intact.
+- `idfxx_spi` `3.0.1` — destroying or move-assigning over a `master_device` while the calling
+  thread holds its lock releases the lock first. Before, the device stayed registered, and the bus
+  could not be freed.
+- `idfxx_gpio` `1.1.2` — `isr_handler_remove` and `try_isr_handler_remove` fail with `not_found`
+  for a handler that an earlier remove or `isr_handler_remove_all` already removed. Before, they
+  reported success.
+- `idfxx_pwm` `3.1.1` — `set_duty`, `fade_to` and the `start` overloads that take an
+  `output_config`, and their `try_*` forms, fail with `invalid_arg` for a NaN duty. Before, a NaN
+  duty caused undefined behavior.
+- `idfxx_https_server` `4.0.1` — requires `idfxx_http_server` `3.1.0`, so an `ssl_server` gets the
+  `idfxx_http_server` `3.1.0` fixes. The `wildcard_uri_match` docs match those of `server::config`.
+- `idfxx_gfx` `3.0.1`, `idfxx_lcd_ili9341` `4.0.1` — the ILI9341 examples mirror the image
+  horizontally in portrait, as most ILI9341 modules need. The orientation table in the
+  `idfxx_lcd_ili9341` README gives the `swap_xy()` and `mirror()` settings that these modules need
+  for each orientation.
+- `idfxx_lcd_touch_stmpe610` `4.0.1` — the `touch_paint` example mirrors the panel and the touch
+  X axis in portrait. The Touch Orientation section of the README gives touch settings that match
+  the `idfxx_lcd_ili9341` orientation table.
+- `idfxx_wifi` `4.1.0`, `idfxx_net` `3.0.1`, `idfxx_netif` `2.2.0`, `idfxx_http_client` `3.0.1`,
+  `idfxx_http_server` `3.1.0`, `idfxx_https_server` `4.0.1`, `idfxx_crypto` `1.0.1` — the Wi-Fi
+  examples initialize NVS before `wifi::init()`. Without NVS, `wifi::init()` failed. The examples
+  with listeners on the system event loop set `CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE` to 4096.
+  Their listeners format log messages and overflowed the default stack. The `idfxx_wifi` docs say
+  that `init()` needs NVS.
+- `idfxx_event` `1.0.4` — the docs say that listeners on the system event loop run on the system
+  event task, and that its default stack is too small for listeners that format log messages. The
+  `event_loop_demo` example sets the stack to 4096.
 - `idfxx_epaper_ssd1680` `3.0.1`, `idfxx_epaper_el133uf1` `2.1.0`, `idfxx_epaper_uc8179` `3.0.1` —
   the sources carry the MIT license notices of the Seeed_GFX2 and Adafruit_EPD code that their
   waveform tables and register sequences come from.
 - `idfxx_sdcard` `1.0.1` — `card::make` over SPI checks that the bus has DMA before it adds the
   card's device to the bus. A bus without DMA no longer has a device added and removed again.
-- `idfxx_epaper` `2.0.2`, `idfxx_jpeg` `1.0.2`, `idfxx_fatfs` `1.0.1`, `idfxx_net` `3.0.1` —
+- `idfxx_epaper` `2.1.0`, `idfxx_jpeg` `1.0.2`, `idfxx_fatfs` `1.0.1`, `idfxx_net` `3.0.1` —
   require idfxx_core `^1.4.0`. This change does not affect their API or behavior.
+- `idfxx_hw_support` `1.2.1`, `idfxx_epaper_ssd1680` `3.0.1`, `idfxx_epaper_uc8179` `3.0.1`,
+  `idfxx_wifi` `4.1.0`, `idfxx_http_server` `3.1.0`, `idfxx_fatfs` `1.0.1`, `idfxx_nvs` `2.1.0`,
+  `idfxx_crypto` `1.0.1` — error messages, log lines, example output and compile-time error text
+  say "Wi-Fi", "ePaper" and "tag size". The idfxx_nvs log lines name the secure init functions
+  that they follow. The error messages of idfxx_nvs, idfxx_crypto and idfxx_http_server say what
+  their error codes mean.
+- `idfxx_crypto` `1.0.1` — the `webhook_verify` example sets the main task stack to 4096 bytes.
+- `idfxx_adc` `2.1.1`, `idfxx_button` `2.0.2`, `idfxx_console` `2.0.2`, `idfxx_dht` `2.1.1`,
+  `idfxx_ds18x20` `4.0.1`, `idfxx_event_group` `1.0.4`, `idfxx_font` `1.1.1`, `idfxx_font_inter`
+  `1.0.1`, `idfxx_font_spleen` `1.0.3`, `idfxx_http` `1.0.4`, `idfxx_i2c` `3.0.1`, `idfxx_image`
+  `1.0.2`, `idfxx_lcd` `4.0.1`, `idfxx_lcd_image` `2.0.1`, `idfxx_lcd_ssd1306` `3.0.1`,
+  `idfxx_lcd_touch` `3.0.2`, `idfxx_onewire` `2.0.1`, `idfxx_ota` `2.0.1`, `idfxx_panel_io`
+  `3.0.1`, `idfxx_partition` `2.0.1`, `idfxx_queue` `1.0.4`, `idfxx_radio` `3.0.1`,
+  `idfxx_rotary_encoder` `2.0.2`, `idfxx_rtc` `1.0.1`, `idfxx_rtc_pcf8563` `1.0.1`, `idfxx_sleep`
+  `1.1.2`, `idfxx_spi` `3.0.1`, `idfxx_timer` `1.1.2` — documentation fixes. The idfxx_lcd_ssd1306
+  and idfxx_rotary_encoder docs say that use of a moved-from object is undefined behavior. The
+  idfxx_queue docs say that `overwrite` needs a queue of length 1. The idfxx_i2c docs say that
+  destroying a bus while a thread holds its lock is undefined behavior. The idfxx_event_group and
+  idfxx_queue examples require idfxx_task `^3.0.0`.
 
 ## v2026.11.18
 

@@ -10,11 +10,11 @@ dependencies:
     public: true
     override_path: ../../core/idfxx_core
   cleishm/idfxx_radio:
-    version: "^3.0.0"
+    version: "^3.0.1"
     public: true
     override_path: ../../radio/idfxx_radio
   cleishm/idfxx_spi:
-    version: "^3.0.0"
+    version: "^3.0.1"
     public: true
     override_path: ../../peripherals/idfxx_spi
   cleishm/idfxx_gpio:
@@ -26,7 +26,7 @@ dependencies:
     public: false
     override_path: ../../system/idfxx_task
   cleishm/idfxx_event_group:
-    version: "^1.0.3"
+    version: "^1.0.4"
     public: false
     override_path: ../../system/idfxx_event_group
   cleishm/quanta:

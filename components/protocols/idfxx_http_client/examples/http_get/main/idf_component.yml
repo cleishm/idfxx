@@ -12,7 +12,7 @@ dependencies:
     version: "^1.0.4"
     override_path: ../../../../../system/idfxx_event
   cleishm/idfxx_event_group:
-    version: "^1.0.3"
+    version: "^1.0.4"
     override_path: ../../../../../system/idfxx_event_group
   cleishm/idfxx_log:
     version: "^1.1.0"

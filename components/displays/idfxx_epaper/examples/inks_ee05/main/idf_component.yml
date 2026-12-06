@@ -9,10 +9,10 @@ dependencies:
     version: "^1.4.0"
     override_path: ../../../../../core/idfxx_core
   cleishm/idfxx_panel_io:
-    version: "^3.0.0"
+    version: "^3.0.1"
     override_path: ../../../../../displays/idfxx_panel_io
   cleishm/idfxx_spi:
-    version: "^3.0.0"
+    version: "^3.0.1"
     override_path: ../../../../../peripherals/idfxx_spi
   cleishm/idfxx_gpio:
     version: "^1.1.2"

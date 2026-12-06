@@ -1,4 +1,4 @@
-version: "2.0.1"
+version: "2.0.2"
 description: "Interactive console REPL and command management for ESP32"
 url: "https://github.com/cleishm/idfxx/tree/main/components/system/idfxx_console"
 repository: "https://github.com/cleishm/idfxx.git"
@@ -6,10 +6,10 @@ license: "Apache-2.0"
 dependencies:
   idf: ">=5.5"
   cleishm/idfxx_core:
-    version: "^1.2.0"
+    version: "^1.4.0"
     public: true
     override_path: ../../core/idfxx_core
   cleishm/idfxx_gpio:
-    version: "^1.0.0"
+    version: "^1.1.2"
     public: true
     override_path: ../../peripherals/idfxx_gpio

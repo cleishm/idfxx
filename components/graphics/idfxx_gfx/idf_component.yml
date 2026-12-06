@@ -10,6 +10,6 @@ dependencies:
     public: true
     override_path: ../../core/idfxx_core
   cleishm/idfxx_font:
-    version: "^1.1.0"
+    version: "^1.1.1"
     public: true
     override_path: ../../graphics/idfxx_font

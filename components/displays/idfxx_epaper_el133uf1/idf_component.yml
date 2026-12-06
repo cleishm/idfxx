@@ -18,7 +18,7 @@ dependencies:
     public: true
     override_path: ../../peripherals/idfxx_gpio
   cleishm/idfxx_spi:
-    version: "^3.0.0"
+    version: "^3.0.1"
     public: true
     override_path: ../../peripherals/idfxx_spi
   cleishm/quanta:
