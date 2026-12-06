@@ -806,17 +806,12 @@ TEST_CASE("master_device lock is recursive", "[idfxx][spi]") {
     auto& device = held_device().emplace(master_device::make(bus, default_device_config()));
     TEST_ASSERT_TRUE(device.has_value());
 
-    // Each assertion runs after the bus is released. A device that holds the bus can't be removed,
-    // so a failure while it is held would leave SPI2 claimed.
     device->lock();
     device->lock();
-    bool relocked = device->try_lock();
-    if (relocked) {
-        device->unlock();
-    }
+    TEST_ASSERT_TRUE(device->try_lock());
     device->unlock();
     device->unlock();
-    TEST_ASSERT_TRUE(relocked);
+    device->unlock();
 
     // Fully released: acquirable again from scratch.
     TEST_ASSERT_TRUE(device->try_lock());
@@ -828,8 +823,6 @@ TEST_CASE("master_device lock excludes other threads", "[idfxx][spi]") {
     auto& device = held_device().emplace(master_device::make(bus, default_device_config()));
     TEST_ASSERT_TRUE(device.has_value());
 
-    // The assertion runs after the bus is released. A device that holds the bus can't be removed,
-    // so a failure while it is held would leave SPI2 claimed.
     device->lock();
     bool acquired = true;
     std::thread contender([&]() {
@@ -839,8 +832,8 @@ TEST_CASE("master_device lock excludes other threads", "[idfxx][spi]") {
         }
     });
     contender.join();
-    device->unlock();
     TEST_ASSERT_FALSE(acquired);
+    device->unlock();
 
     std::thread successor([&]() {
         acquired = device->try_lock();
@@ -857,17 +850,34 @@ TEST_CASE("master_device polling transactions while holding lock", "[idfxx][spi]
     auto& device = held_device().emplace(master_device::make(bus, default_device_config()));
     TEST_ASSERT_TRUE(device.has_value());
 
-    // The assertions run after the bus is released. A device that holds the bus can't be removed,
-    // so a failure while it is held would leave SPI2 claimed.
-    bool transmitted = false;
-    bool received = false;
-    {
-        std::lock_guard lk(*device);
-        uint8_t tx[] = {0x9F};
-        uint8_t rx[3] = {};
-        transmitted = device->try_polling_transmit(tx).has_value();
-        received = transmitted && device->try_polling_receive(rx).has_value();
-    }
-    TEST_ASSERT_TRUE(transmitted);
-    TEST_ASSERT_TRUE(received);
+    std::lock_guard lk(*device);
+    uint8_t tx[] = {0x9F};
+    uint8_t rx[3] = {};
+    TEST_ASSERT_TRUE(device->try_polling_transmit(tx).has_value());
+    TEST_ASSERT_TRUE(device->try_polling_receive(rx).has_value());
+}
+
+TEST_CASE("master_device destroyed while locked releases the bus", "[idfxx][spi]") {
+    auto& bus = make_test_bus();
+    auto& device = held_device().emplace(master_device::make(bus, default_device_config()));
+    TEST_ASSERT_TRUE(device.has_value());
+
+    // The lock is taken at more than one level, so the destructor must release all of them.
+    device->lock();
+    device->lock();
+    TEST_ASSERT_TRUE(device->try_lock());
+    held_device().reset();
+
+    // The bus accepts a new device.
+    auto& device2 = held_device().emplace(master_device::make(bus, default_device_config()));
+    TEST_ASSERT_TRUE(device2.has_value());
+    held_device().reset();
+
+    // The bus can be freed and created again on SPI2.
+    held_bus().reset();
+    auto& bus2 = make_test_bus();
+    auto& device3 = held_device().emplace(master_device::make(bus2, default_device_config()));
+    TEST_ASSERT_TRUE(device3.has_value());
+    TEST_ASSERT_TRUE(device3->try_lock());
+    device3->unlock();
 }
