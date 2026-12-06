@@ -5,12 +5,14 @@
 // Uses ESP-IDF Unity test framework with compile-time static_asserts
 
 #include "idfxx/i2c/master"
+#include "test_cleanup.hpp"
 
 #include <array>
 #include <bit>
 #include <chrono>
 #include <concepts>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <system_error>
 #include <thread>
@@ -401,9 +403,6 @@ static_assert(!read_bool_value<master_device>);
 
 // =============================================================================
 // Runtime tests (Unity TEST_CASE)
-// Unity asserts longjmp out of the test, so every assertion runs after the bus
-// and device have gone out of scope. Otherwise a failure would leave i2c0
-// allocated.
 // =============================================================================
 
 namespace {
@@ -414,6 +413,44 @@ std::error_code error_of(const R& result) {
     return result.has_value() ? std::error_code{} : result.error();
 }
 
+// A failed assertion longjmps out of the test, and destructors do not run. The bus and the devices
+// are held here instead, and release_held() runs after every test, so that a failed test does not
+// leave i2c0 allocated for the tests after it.
+std::optional<idfxx::result<master_bus>>& held_bus() {
+    static std::optional<idfxx::result<master_bus>> bus;
+    return bus;
+}
+
+std::optional<idfxx::result<master_device>>& held_device() {
+    static std::optional<idfxx::result<master_device>> device;
+    return device;
+}
+
+std::optional<idfxx::result<master_device>>& held_device2() {
+    static std::optional<idfxx::result<master_device>> device;
+    return device;
+}
+
+std::optional<master_device>& held_moved_device() {
+    static std::optional<master_device> device;
+    return device;
+}
+
+void release_held() {
+    held_moved_device().reset();
+    held_device2().reset();
+    held_device().reset();
+    held_bus().reset();
+}
+
+// Returns the result of creating a 100 kHz bus on i2c0. The bus stays held until the test ends.
+idfxx::result<master_bus>& make_test_bus() {
+    idfxx::test::run_after_each_test(&release_held);
+    return held_bus().emplace(
+        master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, quanta::frequency::kilohertz(100))
+    );
+}
+
 } // namespace
 
 TEST_CASE("master_device::make with valid bus succeeds", "[idfxx][i2c][master_device]") {
@@ -421,11 +458,11 @@ TEST_CASE("master_device::make with valid bus succeeds", "[idfxx][i2c][master_de
     bool device_created = false;
     uint16_t address = 0;
     {
-        auto bus_result = master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, quanta::frequency::kilohertz(100));
+        auto& bus_result = make_test_bus();
         if (bus_result.has_value()) {
             bus_created = true;
             // Create a device at 0x50, a common EEPROM address. The device may not be present
-            auto device_result = master_device::make(*bus_result, 0x50);
+            auto& device_result = held_device().emplace(master_device::make(*bus_result, 0x50));
             if (device_result.has_value()) {
                 device_created = true;
                 address = device_result->address();
@@ -442,12 +479,12 @@ TEST_CASE("master_device::make with config succeeds", "[idfxx][i2c][master_devic
     bool device_created = false;
     uint16_t address = 0;
     {
-        auto bus_result = master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, quanta::frequency::kilohertz(100));
+        auto& bus_result = make_test_bus();
         if (bus_result.has_value()) {
             bus_created = true;
-            auto device_result = master_device::make(*bus_result, 0x50, {
+            auto& device_result = held_device().emplace(master_device::make(*bus_result, 0x50, {
                 .scl_speed = quanta::frequency::kilohertz(400),
-            });
+            }));
             if (device_result.has_value()) {
                 device_created = true;
                 address = device_result->address();
@@ -464,11 +501,11 @@ TEST_CASE("master_device::make with config default scl_speed uses bus frequency"
     bool device_created = false;
     uint16_t address = 0;
     {
-        auto bus_result = master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, quanta::frequency::kilohertz(100));
+        auto& bus_result = make_test_bus();
         if (bus_result.has_value()) {
             bus_created = true;
             // With scl_speed unset, the device uses the bus frequency
-            auto device_result = master_device::make(*bus_result, 0x50, {});
+            auto& device_result = held_device().emplace(master_device::make(*bus_result, 0x50, {}));
             if (device_result.has_value()) {
                 device_created = true;
                 address = device_result->address();
@@ -495,7 +532,7 @@ TEST_CASE("master_device::make with zero scl_speed fails", "[idfxx][i2c][master_
     bool bus_created = false;
     std::error_code ec;
     {
-        auto bus_result = master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, quanta::frequency::kilohertz(100));
+        auto& bus_result = make_test_bus();
         if (bus_result.has_value()) {
             bus_created = true;
             ec = error_of(master_device::make(*bus_result, 0x50, {
@@ -511,7 +548,7 @@ TEST_CASE("master_device::make with zero scl_wait_us fails", "[idfxx][i2c][maste
     bool bus_created = false;
     std::error_code ec;
     {
-        auto bus_result = master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, quanta::frequency::kilohertz(100));
+        auto& bus_result = make_test_bus();
         if (bus_result.has_value()) {
             bus_created = true;
             ec = error_of(master_device::make(*bus_result, 0x50, {
@@ -528,12 +565,12 @@ TEST_CASE("master_device register_address accessor reflects the config", "[idfxx
     register_address_size default_size = register_address_size::two_bytes;
     register_address_size two_byte_size = register_address_size::one_byte;
     {
-        auto bus_result = master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, quanta::frequency::kilohertz(100));
+        auto& bus_result = make_test_bus();
         if (bus_result.has_value()) {
-            auto default_device = master_device::make(*bus_result, 0x50);
-            auto two_byte_device = master_device::make(*bus_result, 0x51, {
+            auto& default_device = held_device().emplace(master_device::make(*bus_result, 0x50));
+            auto& two_byte_device = held_device2().emplace(master_device::make(*bus_result, 0x51, {
                 .register_address = register_address_size::two_bytes,
-            });
+            }));
             if (default_device.has_value() && two_byte_device.has_value()) {
                 device_created = true;
                 default_size = default_device->register_address();
@@ -552,17 +589,19 @@ TEST_CASE("master_device scl_speed accessor reflects the config or the bus frequ
     int32_t configured_hz = 0;
     int32_t moved_hz = 0;
     {
-        auto bus_result = master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, quanta::frequency::kilohertz(100));
+        auto& bus_result = make_test_bus();
         if (bus_result.has_value()) {
-            auto default_device = master_device::make(*bus_result, 0x50);
-            auto configured_device = master_device::make(*bus_result, 0x51, {
-                .scl_speed = quanta::frequency::kilohertz(400),
-            });
+            auto& default_device = held_device().emplace(master_device::make(*bus_result, 0x50));
+            auto& configured_device = held_device2().emplace(
+                master_device::make(*bus_result, 0x51, {
+                    .scl_speed = quanta::frequency::kilohertz(400),
+                })
+            );
             if (default_device.has_value() && configured_device.has_value()) {
                 device_created = true;
                 default_hz = static_cast<int32_t>(default_device->scl_speed().count());
                 configured_hz = static_cast<int32_t>(configured_device->scl_speed().count());
-                master_device moved = std::move(*configured_device);
+                auto& moved = held_moved_device().emplace(std::move(*configured_device));
                 moved_hz = static_cast<int32_t>(moved.scl_speed().count());
             }
         }
@@ -578,9 +617,9 @@ TEST_CASE("master_device transmit API compiles", "[idfxx][i2c][master_device]") 
     // Actual transmission would require hardware device
     bool device_created = false;
     {
-        auto bus_result = master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, quanta::frequency::kilohertz(100));
+        auto& bus_result = make_test_bus();
         if (bus_result.has_value()) {
-            auto device_result = master_device::make(*bus_result, 0x50);
+            auto& device_result = held_device().emplace(master_device::make(*bus_result, 0x50));
             if (device_result.has_value()) {
                 device_created = true;
                 auto& device = *device_result;
@@ -606,9 +645,9 @@ TEST_CASE("master_device transmit API compiles", "[idfxx][i2c][master_device]") 
 TEST_CASE("master_device receive API compiles", "[idfxx][i2c][master_device]") {
     bool device_created = false;
     {
-        auto bus_result = master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, quanta::frequency::kilohertz(100));
+        auto& bus_result = make_test_bus();
         if (bus_result.has_value()) {
-            auto device_result = master_device::make(*bus_result, 0x50);
+            auto& device_result = held_device().emplace(master_device::make(*bus_result, 0x50));
             if (device_result.has_value()) {
                 device_created = true;
                 auto& device = *device_result;
@@ -629,9 +668,9 @@ TEST_CASE("master_device receive API compiles", "[idfxx][i2c][master_device]") {
 TEST_CASE("master_device write_register API compiles", "[idfxx][i2c][master_device]") {
     bool device_created = false;
     {
-        auto bus_result = master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, quanta::frequency::kilohertz(100));
+        auto& bus_result = make_test_bus();
         if (bus_result.has_value()) {
-            auto device_result = master_device::make(*bus_result, 0x50);
+            auto& device_result = held_device().emplace(master_device::make(*bus_result, 0x50));
             if (device_result.has_value()) {
                 device_created = true;
                 auto& device = *device_result;
@@ -652,9 +691,9 @@ TEST_CASE("master_device write_register API compiles", "[idfxx][i2c][master_devi
 TEST_CASE("master_device read_register API compiles", "[idfxx][i2c][master_device]") {
     bool device_created = false;
     {
-        auto bus_result = master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, quanta::frequency::kilohertz(100));
+        auto& bus_result = make_test_bus();
         if (bus_result.has_value()) {
-            auto device_result = master_device::make(*bus_result, 0x50);
+            auto& device_result = held_device().emplace(master_device::make(*bus_result, 0x50));
             if (device_result.has_value()) {
                 device_created = true;
                 auto& device = *device_result;
@@ -675,9 +714,9 @@ TEST_CASE("master_device read_register API compiles", "[idfxx][i2c][master_devic
 TEST_CASE("master_device write_registers API compiles", "[idfxx][i2c][master_device]") {
     bool device_created = false;
     {
-        auto bus_result = master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, quanta::frequency::kilohertz(100));
+        auto& bus_result = make_test_bus();
         if (bus_result.has_value()) {
-            auto device_result = master_device::make(*bus_result, 0x50);
+            auto& device_result = held_device().emplace(master_device::make(*bus_result, 0x50));
             if (device_result.has_value()) {
                 device_created = true;
                 auto& device = *device_result;
@@ -701,9 +740,9 @@ TEST_CASE("master_device bus accessor works", "[idfxx][i2c][master_device]") {
     bool device_created = false;
     port bus_port = static_cast<port>(-1);
     {
-        auto bus_result = master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, quanta::frequency::kilohertz(100));
+        auto& bus_result = make_test_bus();
         if (bus_result.has_value()) {
-            auto device_result = master_device::make(*bus_result, 0x50);
+            auto& device_result = held_device().emplace(master_device::make(*bus_result, 0x50));
             if (device_result.has_value()) {
                 device_created = true;
                 bus_port = device_result->bus().port();
@@ -718,10 +757,10 @@ TEST_CASE("master_device one-byte register address rejects registers above 0xFF"
     bool device_created = false;
     std::error_code read_ec, read_fixed_ec, read_into_ec, write_ec, write_literal_ec, multi_ec, multi_literal_ec;
     {
-        auto bus_result = master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, quanta::frequency::kilohertz(100));
+        auto& bus_result = make_test_bus();
         if (bus_result.has_value()) {
             // The default config uses one-byte register addresses
-            auto device_result = master_device::make(*bus_result, 0x50);
+            auto& device_result = held_device().emplace(master_device::make(*bus_result, 0x50));
             if (device_result.has_value()) {
                 device_created = true;
                 auto& device = *device_result;
@@ -753,9 +792,9 @@ TEST_CASE("master_device read_register with an empty buffer fails with invalid_a
     bool device_created = false;
     std::error_code default_ec, empty_vector_ec;
     {
-        auto bus_result = master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, quanta::frequency::kilohertz(100));
+        auto& bus_result = make_test_bus();
         if (bus_result.has_value()) {
-            auto device_result = master_device::make(*bus_result, 0x50);
+            auto& device_result = held_device().emplace(master_device::make(*bus_result, 0x50));
             if (device_result.has_value()) {
                 device_created = true;
                 auto& device = *device_result;
@@ -777,9 +816,9 @@ TEST_CASE("master_device fixed-size, read-into and literal forms reach the bus",
     std::error_code transmit_literal_ec, transmit_multi_ec, receive_into_ec, receive_fixed_ec, read_into_ec,
         read_fixed_ec, write_literal_ec, multi_literal_ec;
     {
-        auto bus_result = master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, quanta::frequency::kilohertz(100));
+        auto& bus_result = make_test_bus();
         if (bus_result.has_value()) {
-            auto device_result = master_device::make(*bus_result, 0x50);
+            auto& device_result = held_device().emplace(master_device::make(*bus_result, 0x50));
             if (device_result.has_value()) {
                 device_created = true;
                 auto& device = *device_result;
@@ -814,9 +853,9 @@ TEST_CASE("master_device transfer the device doesn't acknowledge fails with inva
     bool device_created = false;
     std::error_code ec;
     {
-        auto bus_result = master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, quanta::frequency::kilohertz(100));
+        auto& bus_result = make_test_bus();
         if (bus_result.has_value()) {
-            auto device_result = master_device::make(*bus_result, 0x50);
+            auto& device_result = held_device().emplace(master_device::make(*bus_result, 0x50));
             if (device_result.has_value()) {
                 device_created = true;
                 std::vector<uint8_t> data{0xAB};
@@ -833,10 +872,10 @@ TEST_CASE("master_device transfer fails with timeout while another task holds th
     bool device_created = false;
     std::error_code transmit_ec, read_ec;
     {
-        auto bus_result = master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, quanta::frequency::kilohertz(100));
+        auto& bus_result = make_test_bus();
         if (bus_result.has_value()) {
             auto& bus = *bus_result;
-            auto device_result = master_device::make(bus, 0x50);
+            auto& device_result = held_device().emplace(master_device::make(bus, 0x50));
             if (device_result.has_value()) {
                 device_created = true;
                 auto& device = *device_result;
@@ -863,9 +902,9 @@ TEST_CASE("master_device change_address rejects an address that doesn't fit the 
     std::error_code change_ec, transmit_ec;
     uint16_t address = 0;
     {
-        auto bus_result = master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, quanta::frequency::kilohertz(100));
+        auto& bus_result = make_test_bus();
         if (bus_result.has_value()) {
-            auto device_result = master_device::make(*bus_result, 0x50);
+            auto& device_result = held_device().emplace(master_device::make(*bus_result, 0x50));
             if (device_result.has_value()) {
                 device_created = true;
                 auto& device = *device_result;
@@ -887,9 +926,9 @@ TEST_CASE("master_device change_address updates the address", "[idfxx][i2c][mast
     std::error_code ec;
     uint16_t address = 0;
     {
-        auto bus_result = master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, quanta::frequency::kilohertz(100));
+        auto& bus_result = make_test_bus();
         if (bus_result.has_value()) {
-            auto device_result = master_device::make(*bus_result, 0x50);
+            auto& device_result = held_device().emplace(master_device::make(*bus_result, 0x50));
             if (device_result.has_value()) {
                 device_created = true;
                 ec = error_of(device_result->try_change_address(0x51));

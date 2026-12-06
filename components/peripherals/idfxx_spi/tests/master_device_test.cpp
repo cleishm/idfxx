@@ -168,7 +168,40 @@ TEST_CASE("transaction default initialization", "[idfxx][spi]") {
 
 namespace {
 
-master_bus make_test_bus() {
+// A failed assertion longjmps out of the test, and destructors do not run. The bus and the devices
+// are held here instead, and release_held() runs after every test, so that a failed test does not
+// leave SPI2 claimed for the tests after it.
+std::optional<master_bus>& held_bus() {
+    static std::optional<master_bus> bus;
+    return bus;
+}
+
+std::optional<idfxx::result<master_device>>& held_device() {
+    static std::optional<idfxx::result<master_device>> device;
+    return device;
+}
+
+std::optional<idfxx::result<master_device>>& held_device2() {
+    static std::optional<idfxx::result<master_device>> device;
+    return device;
+}
+
+std::optional<master_device>& held_moved_device() {
+    static std::optional<master_device> device;
+    return device;
+}
+
+void release_held() {
+    held_moved_device().reset();
+    held_device2().reset();
+    held_device().reset();
+    held_bus().reset();
+}
+
+// Returns a bus on SPI2. It stays held until the test ends.
+master_bus& make_test_bus() {
+    idfxx::test::run_after_each_test(&release_held);
+
     bus_config cfg{};
     cfg.mosi = gpio_11;
     cfg.miso = gpio_13;
@@ -176,7 +209,7 @@ master_bus make_test_bus() {
     cfg.max_transfer_sz = 4096;
     auto r = master_bus::make(host_device::spi2, dma_chan::ch_auto, cfg);
     TEST_ASSERT_TRUE(r.has_value());
-    return std::move(*r);
+    return held_bus().emplace(std::move(*r));
 }
 
 master_device::config default_device_config() {
@@ -189,28 +222,28 @@ master_device::config default_device_config() {
 } // namespace
 
 TEST_CASE("master_device::make creates device on bus", "[idfxx][spi]") {
-    auto bus = make_test_bus();
+    auto& bus = make_test_bus();
     auto dev_cfg = default_device_config();
     dev_cfg.queue_size = 1;
 
-    auto device = master_device::make(bus, dev_cfg);
+    auto& device = held_device().emplace(master_device::make(bus, dev_cfg));
     TEST_ASSERT_TRUE(device.has_value());
     TEST_ASSERT_NOT_NULL(device->idf_handle());
 }
 
 TEST_CASE("master_device::make with zero duty cycle fails", "[idfxx][spi]") {
-    auto bus = make_test_bus();
+    auto& bus = make_test_bus();
     auto dev_cfg = default_device_config();
     dev_cfg.duty_cycle_pos = 0;
 
-    auto device = master_device::make(bus, dev_cfg);
+    auto& device = held_device().emplace(master_device::make(bus, dev_cfg));
     TEST_ASSERT_FALSE(device.has_value());
     TEST_ASSERT_TRUE(device.error() == idfxx::errc::invalid_arg);
 }
 
 TEST_CASE("master_device actual_frequency returns non-zero", "[idfxx][spi]") {
-    auto bus = make_test_bus();
-    auto device = master_device::make(bus, default_device_config());
+    auto& bus = make_test_bus();
+    auto& device = held_device().emplace(master_device::make(bus, default_device_config()));
     TEST_ASSERT_TRUE(device.has_value());
 
     auto freq = device->frequency();
@@ -218,27 +251,27 @@ TEST_CASE("master_device actual_frequency returns non-zero", "[idfxx][spi]") {
 }
 
 TEST_CASE("master_device move semantics", "[idfxx][spi]") {
-    auto bus = make_test_bus();
+    auto& bus = make_test_bus();
     auto dev_cfg = default_device_config();
 
-    auto result = master_device::make(bus, dev_cfg);
+    auto& result = held_device().emplace(master_device::make(bus, dev_cfg));
     TEST_ASSERT_TRUE(result.has_value());
 
     // Move construct
-    master_device moved(std::move(*result));
+    auto& moved = held_moved_device().emplace(std::move(*result));
     TEST_ASSERT_NOT_NULL(moved.idf_handle());
     TEST_ASSERT_NULL(result->idf_handle());
 
     // Move assign
-    auto result2 = master_device::make(bus, dev_cfg);
+    auto& result2 = held_device2().emplace(master_device::make(bus, dev_cfg));
     TEST_ASSERT_TRUE(result2.has_value());
     moved = std::move(*result2);
     TEST_ASSERT_NOT_NULL(moved.idf_handle());
 }
 
 TEST_CASE("master_device basic transmit", "[idfxx][spi][hw]") {
-    auto bus = make_test_bus();
-    auto device = master_device::make(bus, default_device_config());
+    auto& bus = make_test_bus();
+    auto& device = held_device().emplace(master_device::make(bus, default_device_config()));
     TEST_ASSERT_TRUE(device.has_value());
 
     uint8_t data[] = {0x01, 0x02, 0x03, 0x04};
@@ -247,8 +280,8 @@ TEST_CASE("master_device basic transmit", "[idfxx][spi][hw]") {
 }
 
 TEST_CASE("master_device transmit accepts literal bytes", "[idfxx][spi][hw]") {
-    auto bus = make_test_bus();
-    auto device = master_device::make(bus, default_device_config());
+    auto& bus = make_test_bus();
+    auto& device = held_device().emplace(master_device::make(bus, default_device_config()));
     TEST_ASSERT_TRUE(device.has_value());
 
     TEST_ASSERT_TRUE(device->try_transmit({0x9F}).has_value());
@@ -257,8 +290,8 @@ TEST_CASE("master_device transmit accepts literal bytes", "[idfxx][spi][hw]") {
 }
 
 TEST_CASE("master_device receive and transfer with byte buffers", "[idfxx][spi][hw]") {
-    auto bus = make_test_bus();
-    auto device = master_device::make(bus, default_device_config());
+    auto& bus = make_test_bus();
+    auto& device = held_device().emplace(master_device::make(bus, default_device_config()));
     TEST_ASSERT_TRUE(device.has_value());
 
     std::array<std::byte, 4> rx{};
@@ -271,8 +304,8 @@ TEST_CASE("master_device receive and transfer with byte buffers", "[idfxx][spi][
 }
 
 TEST_CASE("master_device receive fixed-size array", "[idfxx][spi][hw]") {
-    auto bus = make_test_bus();
-    auto device = master_device::make(bus, default_device_config());
+    auto& bus = make_test_bus();
+    auto& device = held_device().emplace(master_device::make(bus, default_device_config()));
     TEST_ASSERT_TRUE(device.has_value());
 
     auto r = device->try_receive<3>();
@@ -292,8 +325,8 @@ TEST_CASE("master_device receive fixed-size array", "[idfxx][spi][hw]") {
 }
 
 TEST_CASE("master_device rejects rx_length exceeding buffer", "[idfxx][spi][hw]") {
-    auto bus = make_test_bus();
-    auto device = master_device::make(bus, default_device_config());
+    auto& bus = make_test_bus();
+    auto& device = held_device().emplace(master_device::make(bus, default_device_config()));
     TEST_ASSERT_TRUE(device.has_value());
 
     std::array<std::byte, 1> rx{};
@@ -307,8 +340,8 @@ TEST_CASE("master_device rejects rx_length exceeding buffer", "[idfxx][spi][hw]"
 }
 
 TEST_CASE("master_device rejects transaction length exceeding buffer", "[idfxx][spi][hw]") {
-    auto bus = make_test_bus();
-    auto device = master_device::make(bus, default_device_config());
+    auto& bus = make_test_bus();
+    auto& device = held_device().emplace(master_device::make(bus, default_device_config()));
     TEST_ASSERT_TRUE(device.has_value());
 
     uint8_t data[2] = {0x00, 0x00};
@@ -321,8 +354,8 @@ TEST_CASE("master_device rejects transaction length exceeding buffer", "[idfxx][
 }
 
 TEST_CASE("master_device rejects explicit rx_length exceeding buffer", "[idfxx][spi]") {
-    auto bus = make_test_bus();
-    auto device = master_device::make(bus, default_device_config());
+    auto& bus = make_test_bus();
+    auto& device = held_device().emplace(master_device::make(bus, default_device_config()));
     TEST_ASSERT_TRUE(device.has_value());
 
     uint8_t tx[2] = {0x00, 0x00};
@@ -338,8 +371,8 @@ TEST_CASE("master_device rejects explicit rx_length exceeding buffer", "[idfxx][
 }
 
 TEST_CASE("master_device derives transaction length from tx_buffer", "[idfxx][spi][hw]") {
-    auto bus = make_test_bus();
-    auto device = master_device::make(bus, default_device_config());
+    auto& bus = make_test_bus();
+    auto& device = held_device().emplace(master_device::make(bus, default_device_config()));
     TEST_ASSERT_TRUE(device.has_value());
 
     uint8_t tx[4] = {0x01, 0x02, 0x03, 0x04};
@@ -359,8 +392,8 @@ TEST_CASE("master_device derives transaction length from tx_buffer", "[idfxx][sp
 }
 
 TEST_CASE("master_device rejects explicit zero rx_length in full duplex", "[idfxx][spi]") {
-    auto bus = make_test_bus();
-    auto device = master_device::make(bus, default_device_config());
+    auto& bus = make_test_bus();
+    auto& device = held_device().emplace(master_device::make(bus, default_device_config()));
     TEST_ASSERT_TRUE(device.has_value());
 
     uint8_t tx[2] = {0x01, 0x02};
@@ -384,8 +417,8 @@ TEST_CASE("master_device rejects explicit zero rx_length in full duplex", "[idfx
 }
 
 TEST_CASE("master_device derived length is checked against rx_buffer", "[idfxx][spi]") {
-    auto bus = make_test_bus();
-    auto device = master_device::make(bus, default_device_config());
+    auto& bus = make_test_bus();
+    auto& device = held_device().emplace(master_device::make(bus, default_device_config()));
     TEST_ASSERT_TRUE(device.has_value());
 
     // The derived 32-bit length (and default rx_length) exceeds a 2-byte rx_buffer
@@ -405,8 +438,8 @@ TEST_CASE("master_device derived length is checked against rx_buffer", "[idfxx][
 }
 
 TEST_CASE("master_device derives receive-only length from rx_buffer", "[idfxx][spi][hw]") {
-    auto bus = make_test_bus();
-    auto device = master_device::make(bus, default_device_config());
+    auto& bus = make_test_bus();
+    auto& device = held_device().emplace(master_device::make(bus, default_device_config()));
     TEST_ASSERT_TRUE(device.has_value());
 
     std::array<uint8_t, 3> rx{};
@@ -421,10 +454,10 @@ TEST_CASE("master_device derives receive-only length from rx_buffer", "[idfxx][s
 }
 
 TEST_CASE("master_device half-duplex receive derives its phase lengths", "[idfxx][spi][hw]") {
-    auto bus = make_test_bus();
+    auto& bus = make_test_bus();
     auto dev_cfg = default_device_config();
     dev_cfg.flags = device_flags::halfduplex;
-    auto device = master_device::make(bus, dev_cfg);
+    auto& device = held_device().emplace(master_device::make(bus, dev_cfg));
     TEST_ASSERT_TRUE(device.has_value());
 
     // Receive-only with just an rx_buffer. The derived length is 0, because on chips that can't
@@ -482,27 +515,9 @@ constexpr gpio loopback_sclk = gpio::nc();
         }                                                                                          \
     } while (0)
 
-// A failed assertion longjmps out of the test, and destructors do not run. The bus and the device
-// are held here instead, and release_loopback() runs after every test, so that a failed test does
-// not leave SPI2 claimed for the tests after it.
-std::optional<master_bus>& held_loopback_bus() {
-    static std::optional<master_bus> bus;
-    return bus;
-}
-
-std::optional<master_device>& held_loopback_device() {
-    static std::optional<master_device> device;
-    return device;
-}
-
-void release_loopback() {
-    held_loopback_device().reset();
-    held_loopback_bus().reset();
-}
-
 // Returns a device on a loopback bus. Both stay held until the test ends.
 master_device& make_loopback_device() {
-    idfxx::test::run_after_each_test(&release_loopback);
+    idfxx::test::run_after_each_test(&release_held);
 
     bus_config bus_cfg{};
     bus_cfg.mosi = loopback_mosi;
@@ -511,14 +526,14 @@ master_device& make_loopback_device() {
     bus_cfg.max_transfer_sz = 4096;
     auto bus = master_bus::make(host_device::spi2, dma_chan::ch_auto, bus_cfg);
     TEST_ASSERT_TRUE(bus.has_value());
-    auto& held_bus = held_loopback_bus().emplace(std::move(*bus));
+    auto& held = held_bus().emplace(std::move(*bus));
 
     master_device::config cfg{};
     cfg.clock_speed = 1000000_Hz;
     cfg.queue_size = 2;
-    auto device = master_device::make(held_bus, cfg);
+    auto& device = held_device().emplace(master_device::make(held, cfg));
     TEST_ASSERT_TRUE(device.has_value());
-    return held_loopback_device().emplace(std::move(*device));
+    return *device;
 }
 
 std::vector<uint8_t> test_pattern(size_t size) {
@@ -602,11 +617,11 @@ TEST_CASE("master_device loopback transaction derives its lengths", "[idfxx][spi
 }
 
 TEST_CASE("master_device queue_trans/wait per-transaction", "[idfxx][spi][hw]") {
-    auto bus = make_test_bus();
+    auto& bus = make_test_bus();
     auto dev_cfg = default_device_config();
     dev_cfg.queue_size = 2;
 
-    auto device = master_device::make(bus, dev_cfg);
+    auto& device = held_device().emplace(master_device::make(bus, dev_cfg));
     TEST_ASSERT_TRUE(device.has_value());
 
     uint8_t d1[] = {0x11};
@@ -647,11 +662,11 @@ TEST_CASE("master_device queue_trans/wait per-transaction", "[idfxx][spi][hw]") 
 }
 
 TEST_CASE("master_device transaction vector storage and queueing", "[idfxx][spi][hw]") {
-    auto bus = make_test_bus();
+    auto& bus = make_test_bus();
     auto dev_cfg = default_device_config();
     dev_cfg.queue_size = 4;
 
-    auto device = master_device::make(bus, dev_cfg);
+    auto& device = held_device().emplace(master_device::make(bus, dev_cfg));
     TEST_ASSERT_TRUE(device.has_value());
 
     // Build a vector of transactions. Moving the vector must not affect
@@ -683,11 +698,11 @@ TEST_CASE("master_device transaction vector storage and queueing", "[idfxx][spi]
 }
 
 TEST_CASE("master_device future copy shares completion", "[idfxx][spi][hw]") {
-    auto bus = make_test_bus();
+    auto& bus = make_test_bus();
     auto dev_cfg = default_device_config();
     dev_cfg.queue_size = 1;
 
-    auto device = master_device::make(bus, dev_cfg);
+    auto& device = held_device().emplace(master_device::make(bus, dev_cfg));
     TEST_ASSERT_TRUE(device.has_value());
 
     uint8_t data[] = {0xA5};
@@ -709,11 +724,11 @@ TEST_CASE("master_device future copy shares completion", "[idfxx][spi][hw]") {
 }
 
 TEST_CASE("master_device dropped future slot is eventually reclaimed", "[idfxx][spi][hw]") {
-    auto bus = make_test_bus();
+    auto& bus = make_test_bus();
     auto dev_cfg = default_device_config();
     dev_cfg.queue_size = 2;
 
-    auto device = master_device::make(bus, dev_cfg);
+    auto& device = held_device().emplace(master_device::make(bus, dev_cfg));
     TEST_ASSERT_TRUE(device.has_value());
 
     uint8_t d1[] = {0x10};
@@ -755,16 +770,18 @@ TEST_CASE("master_device dropped future slot is eventually reclaimed", "[idfxx][
 }
 
 TEST_CASE("master_device destructor releases device", "[idfxx][spi]") {
-    auto bus = make_test_bus();
+    auto& bus = make_test_bus();
     auto dev_cfg = default_device_config();
 
     {
-        auto device = master_device::make(bus, dev_cfg);
+        auto& device = held_device().emplace(master_device::make(bus, dev_cfg));
         TEST_ASSERT_TRUE(device.has_value());
+        // Destroying the device releases it
+        held_device().reset();
     }
 
     // Should be able to create again after destruction
-    auto device2 = master_device::make(bus, dev_cfg);
+    auto& device2 = held_device().emplace(master_device::make(bus, dev_cfg));
     TEST_ASSERT_TRUE(device2.has_value());
 }
 
@@ -772,8 +789,8 @@ TEST_CASE("master_device try_lock succeeds when uncontended", "[idfxx][spi]") {
     // Regression: try_lock previously passed a finite timeout to
     // spi_device_acquire_bus, which ESP-IDF rejects. try_lock then always
     // returned false.
-    auto bus = make_test_bus();
-    auto device = master_device::make(bus, default_device_config());
+    auto& bus = make_test_bus();
+    auto& device = held_device().emplace(master_device::make(bus, default_device_config()));
     TEST_ASSERT_TRUE(device.has_value());
 
     TEST_ASSERT_TRUE(device->try_lock());
@@ -785,16 +802,21 @@ TEST_CASE("master_device try_lock succeeds when uncontended", "[idfxx][spi]") {
 }
 
 TEST_CASE("master_device lock is recursive", "[idfxx][spi]") {
-    auto bus = make_test_bus();
-    auto device = master_device::make(bus, default_device_config());
+    auto& bus = make_test_bus();
+    auto& device = held_device().emplace(master_device::make(bus, default_device_config()));
     TEST_ASSERT_TRUE(device.has_value());
 
+    // Each assertion runs after the bus is released. A device that holds the bus can't be removed,
+    // so a failure while it is held would leave SPI2 claimed.
     device->lock();
     device->lock();
-    TEST_ASSERT_TRUE(device->try_lock());
+    bool relocked = device->try_lock();
+    if (relocked) {
+        device->unlock();
+    }
     device->unlock();
     device->unlock();
-    device->unlock();
+    TEST_ASSERT_TRUE(relocked);
 
     // Fully released: acquirable again from scratch.
     TEST_ASSERT_TRUE(device->try_lock());
@@ -802,10 +824,12 @@ TEST_CASE("master_device lock is recursive", "[idfxx][spi]") {
 }
 
 TEST_CASE("master_device lock excludes other threads", "[idfxx][spi]") {
-    auto bus = make_test_bus();
-    auto device = master_device::make(bus, default_device_config());
+    auto& bus = make_test_bus();
+    auto& device = held_device().emplace(master_device::make(bus, default_device_config()));
     TEST_ASSERT_TRUE(device.has_value());
 
+    // The assertion runs after the bus is released. A device that holds the bus can't be removed,
+    // so a failure while it is held would leave SPI2 claimed.
     device->lock();
     bool acquired = true;
     std::thread contender([&]() {
@@ -815,8 +839,8 @@ TEST_CASE("master_device lock excludes other threads", "[idfxx][spi]") {
         }
     });
     contender.join();
-    TEST_ASSERT_FALSE(acquired);
     device->unlock();
+    TEST_ASSERT_FALSE(acquired);
 
     std::thread successor([&]() {
         acquired = device->try_lock();
@@ -829,13 +853,21 @@ TEST_CASE("master_device lock excludes other threads", "[idfxx][spi]") {
 }
 
 TEST_CASE("master_device polling transactions while holding lock", "[idfxx][spi][hw]") {
-    auto bus = make_test_bus();
-    auto device = master_device::make(bus, default_device_config());
+    auto& bus = make_test_bus();
+    auto& device = held_device().emplace(master_device::make(bus, default_device_config()));
     TEST_ASSERT_TRUE(device.has_value());
 
-    std::lock_guard lk(*device);
-    uint8_t tx[] = {0x9F};
-    uint8_t rx[3] = {};
-    TEST_ASSERT_TRUE(device->try_polling_transmit(tx).has_value());
-    TEST_ASSERT_TRUE(device->try_polling_receive(rx).has_value());
+    // The assertions run after the bus is released. A device that holds the bus can't be removed,
+    // so a failure while it is held would leave SPI2 claimed.
+    bool transmitted = false;
+    bool received = false;
+    {
+        std::lock_guard lk(*device);
+        uint8_t tx[] = {0x9F};
+        uint8_t rx[3] = {};
+        transmitted = device->try_polling_transmit(tx).has_value();
+        received = transmitted && device->try_polling_receive(rx).has_value();
+    }
+    TEST_ASSERT_TRUE(transmitted);
+    TEST_ASSERT_TRUE(received);
 }
