@@ -153,7 +153,8 @@ contiguous `std::byte` or `uint8_t` buffer works. Pass text as `std::as_bytes(st
 returned `rx_info::length` is the number of bytes written to the start of the buffer.
 
 **Status:** `probe` (confirms the chip is present and answering), `last_packet_status`,
-`current_rssi`.
+`current_rssi`, `reception_state` (how far the reception of an arriving packet has progressed:
+`none`, `preamble` or `header`).
 
 **Air-time:** `radio.time_on_air(payload_length)` returns the packet's on-air duration under the
 configured link parameters. For compile-time use, call the `constexpr` free function
@@ -179,6 +180,7 @@ wrappers guarded by `CONFIG_COMPILER_CXX_EXCEPTIONS`.
 - `ramp_time` — semantic buckets (`us_10`, `us_40`, `us_200`, `us_800`, `us_3400`). Drivers map to
   the closest supported value.
 - `chip_mode` — `sleep`, `stdby`, `tx`, `rx`, `cad`.
+- `reception` — `none`, `preamble`, `header`.
 - `lora_modulation`, `lora_packet_params` — packet/modulation config structs.
 - `rx_duty_cycle` — listen/sleep windows for duty-cycled receive.
 - `rx_info`, `cad_info`, `packet_status` — result payloads.
@@ -214,6 +216,10 @@ behavior.
   packet. Transmit buffers are staged before `start_transmit` returns and need not outlive the call.
 - Dropping a future before its operation completes is safe: the operation continues, and its
   completion is still observable through events when an event loop is configured.
+- `reception_state` does not wake a sleeping chip and does not end a duty-cycled listen. Some chips
+  (for example the SX126x) give no signal when a detected preamble is noise and no packet follows.
+  In continuous receive, the state can then stay at `preamble` until the next packet ends or the
+  radio starts a new receive. Limit how long you wait on `preamble`.
 - The base interface intentionally omits chip-specific concerns such as TCXO configuration,
   IRQ-register bitfields, and CAD detection thresholds. Concrete drivers such as
   `idfxx::radio::sx126x` provide them.

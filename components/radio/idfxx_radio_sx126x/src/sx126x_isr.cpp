@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <esp_log.h>
 #include <freertos/FreeRTOS.h>
@@ -29,8 +30,8 @@ constexpr const char* TAG = "idfxx::radio::sx126x::isr";
 // first. The driver may no longer be in `expected` activity, because a
 // cancellation may have detached the latch already. Used by the tx_done and
 // cad_done paths. rx_done is handled by sx126x_drain_received instead. That
-// function must park only when a single-shot receive was in flight (a
-// continuous receive stays in rx), and it copies the payload out under the
+// function parks only when a single-shot or duty-cycled receive was in flight
+// (a continuous receive stays in rx), and it copies the payload out under the
 // same lock.
 template<typename Fill>
 void park_and_complete(sx126x::state& s, internal::driver_activity expected, Fill&& fill) {
@@ -97,6 +98,20 @@ result<rx_info> sx126x_drain_received(sx126x::state& s, bool crc_failed) {
         sx126x_set_rf_switch(s, chip_mode::stdby);
         s.driver_state = internal::driver_activity::idle;
         single = std::move(s.active_op);
+    } else if (s.driver_state == internal::driver_activity::rx_continuous &&
+               s.duty_sleep_us.load(std::memory_order_relaxed) != 0) {
+        // A duty-cycled listen also ends with its first packet (§13.1.7): the
+        // chip goes to standby. Park the bookkeeping to match, unless a new
+        // listen has started since the packet ended. A start that is in
+        // progress holds mode_mu, and a chip that has started a new listen is
+        // receiving or in a sleep window.
+        std::unique_lock arm(s.mode_mu, std::try_to_lock);
+        if (arm.owns_lock() && !s.chip_listening()) {
+            s.mode = chip_mode::stdby;
+            sx126x_set_rf_switch(s, chip_mode::stdby);
+            s.driver_state = internal::driver_activity::idle;
+            s.duty_sleep_us = 0;
+        }
     }
     auto fail_single = [&](errc code) {
         if (single) {
@@ -178,6 +193,18 @@ void sx126x_worker_fn(task::self& self, sx126x::state* sp) {
     sx126x::state& s = *sp;
     event_loop* const loop = s.cfg.loop; // may be null — posting is then skipped
 
+    const auto limit = s.awake_busy_limit();
+    constexpr std::chrono::microseconds poll_period = std::chrono::seconds{1};
+    // Wait before the worker tries again to read or clear IRQs that it could
+    // not read or clear.
+    constexpr std::chrono::microseconds retry_period = std::chrono::milliseconds{10};
+    // How many times a pass waits again for an awake chip when BUSY is high
+    // once it holds `mu`. Another task's command can keep BUSY high there.
+    constexpr int busy_retries = 3;
+    std::chrono::microseconds next_wait = poll_period;
+    // Whether IRQs that the worker handled are still set, because their clear
+    // did not happen. The worker then reads again soon, to clear them.
+    bool clear_pending = false;
     while (!self.stop_requested()) {
         // Wait for an ISR notification, with a poll fallback. DIO1 is
         // edge-triggered, so a missed edge (e.g. a transient SPI failure
@@ -185,43 +212,91 @@ void sx126x_worker_fn(task::self& self, sx126x::state* sp) {
         // edge lost during a flash-cache-disabled window) would otherwise
         // leave the chip's IRQ latched and the line high forever. With the
         // periodic status poll, a missed edge causes only a bounded delay.
-        const bool notified = self.wait_for(std::chrono::seconds{1});
+        const bool notified = self.wait_for(next_wait);
+        next_wait = poll_period;
         if (self.stop_requested()) {
             break;
         }
         if (!notified) {
             // Poll tick: skip while the chip sleeps. SPI activity (NSS
             // low) would wake it, and BUSY stays high anyway.
-            std::unique_lock g(s.mu);
-            if (s.mode == chip_mode::sleep) {
+            if (s.mode.load(std::memory_order_relaxed) == chip_mode::sleep) {
                 continue;
             }
-            // Same for the sleep phases of a duty-cycled receive (mode is
-            // `rx` there): BUSY idles high and an SPI poll would wake the
-            // chip and abort the autonomous listen. When BUSY is high, there
-            // is also nothing to drain, because an rx_done returns the chip to
-            // standby, where BUSY is low.
-            if (s.cfg.busy->is_connected() && s.cfg.busy->get_level() == gpio::level::high) {
-                continue;
+            // In a sleep window of a duty-cycled receive (mode is `rx`
+            // there), BUSY idles high. With DIO1 low, no IRQ is pending, and
+            // with no reception tracked, nothing needs the chip's state.
+            // Skip the tick without a wait.
+            if (!clear_pending && s.cfg.busy->is_connected() &&
+                s.cfg.busy->get_level() == gpio::level::high &&
+                s.cfg.dio1->get_level() == gpio::level::low) {
+                std::lock_guard g(s.mu);
+                if (s.rx_progress == reception::none) {
+                    continue;
+                }
             }
         }
 
         // Drain pending IRQs in a loop in case multiple events stacked up.
+        int busy_left = busy_retries;
         for (;;) {
-            auto mask = s.read_irq_status();
-            if (!mask) {
-                ESP_LOGW(TAG, "read_irq_status failed: %s", mask.error().message().c_str());
+            // BUSY that stays high longer than an awake chip holds it means
+            // that the chip is in a sleep window of a duty-cycled receive. An
+            // SPI frame would get no valid reply. Wait without `mu`, so that
+            // the wait does not block other callers.
+            if (!s.wait_awake(limit)) {
+                {
+                    // The chip goes to sleep only when its listen timer ends
+                    // without a packet, so any reception that it tracked is
+                    // over.
+                    std::lock_guard g(s.mu);
+                    s.rx_progress = reception::none;
+                }
+                // IRQs that the chip recorded before it went to sleep hold
+                // DIO1 high and raise no new edge. Read them again after the
+                // sleep window, in the next receive window. A receive window
+                // that is shorter than a tick can pass between two reads, so
+                // the worker repeats the read until it finds the chip awake.
+                const auto sleep_us = s.duty_sleep_us.load(std::memory_order_relaxed);
+                if (sleep_us != 0 &&
+                    (clear_pending || s.cfg.dio1->get_level() == gpio::level::high)) {
+                    next_wait = std::min(poll_period, std::chrono::microseconds(sleep_us));
+                }
                 break;
-            }
-            if (*mask == 0) {
-                break;
-            }
-            // Clear immediately so the chip can re-arm DIO1.
-            if (auto e = s.clear_irq_status(*mask); !e) {
-                ESP_LOGW(TAG, "clear_irq_status failed: %s", e.error().message().c_str());
             }
 
-            const flags<sx126x::irq_flag> irqs{static_cast<sx126x::irq_flag>(*mask)};
+            // Read, clear and update the reception state under `mu`, as
+            // reception_state() does. Otherwise its read could record a
+            // preamble after this pass has handled the end of that packet.
+            // The handling below takes `mu` itself.
+            uint16_t mask = 0;
+            {
+                std::lock_guard g(s.mu);
+                auto read = s.observe_irqs(0xFFFF, internal::observe_busy_limit);
+                if (!read) {
+                    ESP_LOGW(TAG, "IRQ drain failed: %s", read.error().message().c_str());
+                    next_wait = retry_period;
+                    break;
+                }
+                if (!*read) {
+                    // BUSY went high after the wait above.
+                    if (busy_left-- > 0) {
+                        continue;
+                    }
+                    next_wait = retry_period;
+                    break;
+                }
+                mask = (*read)->fresh;
+                clear_pending = (*read)->clear_pending;
+            }
+            if (mask == 0) {
+                if (clear_pending) {
+                    next_wait = retry_period;
+                }
+                break;
+            }
+
+            const flags<sx126x::irq_flag> irqs{static_cast<sx126x::irq_flag>(mask)};
 
             // TX done: complete the operation latch (waking any futures), post
             // the event.
@@ -246,13 +321,14 @@ void sx126x_worker_fn(task::self& self, sx126x::state* sp) {
                         (void)loop->try_post(rx_done, *drained);
                     }
                 }
-            } else if (irqs.contains_any(
-                           sx126x::irq_flag::crc_err | sx126x::irq_flag::header_err
-                       ) &&
+            } else if ((mask & s.dio1_mask() &
+                        (internal::irq_bit_crc_err | internal::irq_bit_header_err)) != 0 &&
                        loop) {
                 // CRC or header error without rx_done: post it as an event. A
                 // header error also fires when an explicit-header packet's
-                // received length exceeds the programmed payload_length.
+                // received length exceeds the programmed payload_length. As
+                // for preamble_detected below, the event is posted only for an
+                // IRQ on DIO1.
                 (void)loop->try_post(crc_error);
             }
 
@@ -270,8 +346,12 @@ void sx126x_worker_fn(task::self& self, sx126x::state* sp) {
                 }
             }
 
-            // Preamble detected (continuous RX only).
-            if (irqs.contains(sx126x::irq_flag::preamble_detected) && loop) {
+            // Preamble detected (continuous RX only). The chip records the IRQ
+            // even when it is not routed to DIO1. Post the event only when it
+            // is, because otherwise the poll finds it up to a second late.
+            if (irqs.contains(sx126x::irq_flag::preamble_detected) &&
+                (s.dio1_mask() & std::to_underlying(sx126x::irq_flag::preamble_detected)) != 0 &&
+                loop) {
                 (void)loop->try_post(preamble_detected);
             }
         }

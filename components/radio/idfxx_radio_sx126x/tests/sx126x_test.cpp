@@ -329,6 +329,115 @@ TEST_CASE("rf_switch_for drives and holds the RF-switch pins for each mode", "[i
     }
 }
 
+TEST_CASE("next_reception follows a packet from preamble to its end", "[idfxx][radio][sx126x]") {
+    constexpr uint16_t preamble = codec::irq_bit_preamble_detected;
+    constexpr uint16_t header = codec::irq_bit_header_valid;
+    constexpr std::array<uint16_t, 4> ends{
+        codec::irq_bit_rx_done,
+        codec::irq_bit_crc_err,
+        codec::irq_bit_header_err,
+        codec::irq_bit_timeout,
+    };
+    constexpr uint16_t rx_done = codec::irq_bit_rx_done;
+
+    // No bits leave the state unchanged.
+    for (auto r : {reception::none, reception::preamble, reception::header}) {
+        TEST_ASSERT_TRUE(codec::next_reception(r, 0) == r);
+    }
+    // Bits that the state does not follow leave it unchanged.
+    constexpr uint16_t tx_and_cad = std::to_underlying(sx126x::irq_flag::tx_done) |
+                                    std::to_underlying(sx126x::irq_flag::cad_done) |
+                                    std::to_underlying(sx126x::irq_flag::cad_detected);
+    TEST_ASSERT_TRUE(
+        codec::next_reception(reception::preamble, tx_and_cad) == reception::preamble
+    );
+
+    // Explicit header: none -> preamble -> header -> none.
+    TEST_ASSERT_TRUE(codec::next_reception(reception::none, preamble) == reception::preamble);
+    TEST_ASSERT_TRUE(codec::next_reception(reception::preamble, preamble) == reception::preamble);
+    TEST_ASSERT_TRUE(codec::next_reception(reception::preamble, header) == reception::header);
+    TEST_ASSERT_TRUE(codec::next_reception(reception::none, header) == reception::header);
+    TEST_ASSERT_TRUE(
+        codec::next_reception(reception::none, preamble | header) == reception::header
+    );
+    TEST_ASSERT_TRUE(codec::next_reception(reception::header, header) == reception::header);
+    TEST_ASSERT_TRUE(codec::next_reception(reception::header, rx_done) == reception::none);
+
+    // A preamble does not move the state back from header.
+    TEST_ASSERT_TRUE(codec::next_reception(reception::header, preamble) == reception::header);
+
+    // Fixed-length header: no header_valid, so preamble goes straight to none.
+    TEST_ASSERT_TRUE(codec::next_reception(reception::preamble, rx_done) == reception::none);
+
+    // Every packet end returns to none from every state, also when the same read holds the
+    // start bits.
+    for (auto end : ends) {
+        for (auto r : {reception::none, reception::preamble, reception::header}) {
+            TEST_ASSERT_TRUE(codec::next_reception(r, end) == reception::none);
+            TEST_ASSERT_TRUE(codec::next_reception(r, end | preamble) == reception::none);
+            TEST_ASSERT_TRUE(codec::next_reception(r, end | header) == reception::none);
+            TEST_ASSERT_TRUE(codec::next_reception(r, end | preamble | header) == reception::none);
+        }
+    }
+}
+
+TEST_CASE("status_is_rx reads the chip mode from a status byte", "[idfxx][radio][sx126x]") {
+    // Chip mode in bits 6:4 (table 13-76). The command status in bits 3:1 does not count.
+    TEST_ASSERT_TRUE(codec::status_is_rx(0x50));
+    TEST_ASSERT_TRUE(codec::status_is_rx(0x54));
+    TEST_ASSERT_TRUE(codec::status_is_rx(0xD2));
+    TEST_ASSERT_FALSE(codec::status_is_rx(0x20)); // STBY_RC
+    TEST_ASSERT_FALSE(codec::status_is_rx(0x30)); // STBY_XOSC
+    TEST_ASSERT_FALSE(codec::status_is_rx(0x60)); // TX
+    TEST_ASSERT_FALSE(codec::status_is_rx(0x00));
+    TEST_ASSERT_FALSE(codec::status_is_rx(0xFF));
+}
+
+TEST_CASE(
+    "pack_dio_irq_params lays out the IRQ and DIO1 masks, MSB first", "[idfxx][radio][sx126x]"
+) {
+    auto p = codec::pack_dio_irq_params(0x0257, 0x0243);
+    const std::array<uint8_t, 8> expected{0x02, 0x57, 0x02, 0x43, 0x00, 0x00, 0x00, 0x00};
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(expected.data(), p.data(), expected.size());
+}
+
+TEST_CASE(
+    "the chip records every IRQ that the driver handles, whatever the DIO1 mask",
+    "[idfxx][radio][sx126x]"
+) {
+    constexpr uint16_t preamble = codec::irq_bit_preamble_detected;
+    constexpr uint16_t header = codec::irq_bit_header_valid;
+    auto irq_mask = [](const std::array<uint8_t, 8>& p) {
+        return static_cast<uint16_t>((p[0] << 8) | p[1]);
+    };
+    auto dio1_mask = [](const std::array<uint8_t, 8>& p) {
+        return static_cast<uint16_t>((p[2] << 8) | p[3]);
+    };
+
+    // The recorded IRQs are the DIO1 default plus header_valid.
+    TEST_ASSERT_EQUAL_HEX16(codec::default_irq_mask | header, codec::recorded_irq_mask);
+
+    // Default DIO1 mask: the chip records the default plus header_valid, and DIO1 rises for the
+    // default only.
+    auto def = codec::pack_dio_irq_params(codec::recorded_irq_mask, codec::default_irq_mask);
+    TEST_ASSERT_EQUAL_HEX16(codec::recorded_irq_mask, irq_mask(def));
+    TEST_ASSERT_EQUAL_HEX16(codec::default_irq_mask, dio1_mask(def));
+
+    // Wake-on-radio: preamble_detected off DIO1 is still recorded.
+    constexpr uint16_t wake_on_radio = codec::default_irq_mask & ~preamble;
+    auto wor = codec::pack_dio_irq_params(codec::recorded_irq_mask, wake_on_radio);
+    TEST_ASSERT_EQUAL_HEX16(codec::recorded_irq_mask, irq_mask(wor));
+    TEST_ASSERT_EQUAL_HEX16(wake_on_radio, dio1_mask(wor));
+    TEST_ASSERT_EQUAL_HEX16(0, dio1_mask(wor) & preamble);
+
+    // A DIO1 mask with an IRQ that the driver does not handle: the chip records it too, so that
+    // DIO1 rises for it.
+    constexpr uint16_t with_timeout = codec::default_irq_mask | codec::irq_bit_timeout;
+    auto tmo = codec::pack_dio_irq_params(codec::recorded_irq_mask, with_timeout);
+    TEST_ASSERT_EQUAL_HEX16(codec::recorded_irq_mask | codec::irq_bit_timeout, irq_mask(tmo));
+    TEST_ASSERT_EQUAL_HEX16(with_timeout, dio1_mask(tmo));
+}
+
 // =============================================================================
 // Hardware-dependent tests: chip presence with nothing attached
 //
@@ -471,6 +580,50 @@ TEST_CASE("sx126x escape hatch rejects frames longer than one transfer", "[idfxx
     auto rb = radio->try_read_buffer(0, big);
     TEST_ASSERT_FALSE(rb.has_value());
     TEST_ASSERT_TRUE(rb.error() == idfxx::errc::invalid_arg);
+}
+
+TEST_CASE("sx126x reports no reception when it is not receiving", "[idfxx][radio][sx126x][hw]") {
+    isr_service_guard isr;
+    auto& bus = make_unpopulated_bus();
+    // A warm-started driver does not know whether the chip is listening, so it reports none
+    // without SPI traffic until it starts a receive. No chip is needed.
+    auto cfg = no_chip_config();
+    cfg.warm_start = true;
+    auto& radio = held_radio().emplace(sx126x::make(bus, cfg));
+    TEST_ASSERT_TRUE(radio.has_value());
+
+    auto r = radio->try_reception_state();
+    TEST_ASSERT_TRUE(r.has_value());
+    TEST_ASSERT_TRUE(*r == reception::none);
+}
+
+TEST_CASE(
+    "sx126x starts a listen only from standby or another listen", "[idfxx][radio][sx126x][hw]"
+) {
+    isr_service_guard isr;
+    auto& bus = make_unpopulated_bus();
+    // The commands clock their frames onto the unpopulated bus, and BUSY reads low, so no chip is
+    // needed.
+    auto cfg = no_chip_config();
+    cfg.warm_start = true;
+    auto& radio = held_radio().emplace(sx126x::make(bus, cfg));
+    TEST_ASSERT_TRUE(radio.has_value());
+
+    // A single-shot receive owns the radio until it ends.
+    std::array<std::byte, 16> buf{};
+    auto rx = radio->try_start_receive(buf);
+    TEST_ASSERT_TRUE(rx.has_value());
+    auto during_rx = radio->try_start_listening();
+    TEST_ASSERT_FALSE(during_rx.has_value());
+    TEST_ASSERT_TRUE(during_rx.error() == idfxx::errc::invalid_state);
+
+    // From standby, and again while listening.
+    TEST_ASSERT_TRUE(radio->try_standby().has_value());
+    TEST_ASSERT_TRUE(radio->try_start_listening().has_value());
+    TEST_ASSERT_TRUE(radio->current_mode() == idfxx::radio::chip_mode::rx);
+    TEST_ASSERT_TRUE(radio->try_start_listening().has_value());
+    TEST_ASSERT_TRUE(radio->current_mode() == idfxx::radio::chip_mode::rx);
+    TEST_ASSERT_TRUE(radio->try_standby().has_value());
 }
 
 TEST_CASE("sx126x buffer access is limited to the 256-byte data buffer", "[idfxx][radio][sx126x][hw]") {

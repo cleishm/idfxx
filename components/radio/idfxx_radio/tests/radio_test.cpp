@@ -291,3 +291,14 @@ TEST_CASE("chip_mode to_string and formatter", "[idfxx][radio]") {
     TEST_ASSERT_EQUAL_STRING("rx", s.c_str());
 #endif
 }
+
+TEST_CASE("reception to_string and formatter", "[idfxx][radio]") {
+    TEST_ASSERT_EQUAL_STRING("none", idfxx::to_string(reception::none).c_str());
+    TEST_ASSERT_EQUAL_STRING("preamble", idfxx::to_string(reception::preamble).c_str());
+    TEST_ASSERT_EQUAL_STRING("header", idfxx::to_string(reception::header).c_str());
+    TEST_ASSERT_EQUAL_STRING("unknown(99)", idfxx::to_string(static_cast<reception>(99)).c_str());
+#ifdef CONFIG_IDFXX_STD_FORMAT
+    auto s = std::format("{}", reception::preamble);
+    TEST_ASSERT_EQUAL_STRING("preamble", s.c_str());
+#endif
+}
