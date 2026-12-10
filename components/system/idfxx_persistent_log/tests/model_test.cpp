@@ -1767,7 +1767,8 @@ void clear_op(run& r) {
 void restart_op(run& r) {
     stop_op(r);
     if (r.rng.chance(50)) {
-        r.boot = r.rng.below(100000);
+        // The count 0 means that the count isn't known, and a fault doesn't keep it.
+        r.boot = 1 + r.rng.below(99999);
     }
     start(r);
     ++s_tally.restarts;
@@ -2401,7 +2402,8 @@ void one_run(uint32_t seed) {
                           )
                         : std::make_shared<pl::ram_sector_store>(r.sectors, r.sector_size);
     r.ctl = std::make_shared<control>();
-    r.boot = r.rng.below(100000);
+    // The count 0 means that the count isn't known, and a fault doesn't keep it.
+    r.boot = 1 + r.rng.below(99999);
     r.op_name = "start";
     start(r);
     // Start from empty, so that the ring and the store hold nothing from earlier tests.

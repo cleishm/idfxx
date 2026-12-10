@@ -814,6 +814,12 @@ open_faults(size_t slot_size, size_t log_sectors, size_t fault_sectors) {
     ESP_LOGW(TAG, "ending the last line in flash failed: %s", ec.message().c_str());
 }
 
+// Logs that finding the boot count failed. It is never inlined, so that the error's message is not
+// in open_flash's frame.
+[[gnu::noinline]] void warn_boot_count_failed(const std::error_code& ec) {
+    ESP_LOGW(TAG, "finding the boot count failed: %s; the count is 0", ec.message().c_str());
+}
+
 // Logs the warnings for log sectors and fault slots of a newer layout. @p label is the partition's
 // label, or null when the config passes in a store. Call it with s_flash held. It is never inlined,
 // so that its locals are not in open_flash's frame.
@@ -941,9 +947,11 @@ void register_sleep_hook() {
 }
 
 // Takes the start of each line from text that is passed in pieces, and keeps the boot count of the
-// last line that starts with a stamp. An entry's first line starts with its stamp, and its other
-// lines start with a tab, so this is the boot count of the last stamped entry. The start of a line
-// may span pieces, so its first max_prefix_size bytes are collected in a buffer of its own.
+// last line that starts with a stamp with a count that isn't 0. An entry's first line starts with
+// its stamp, and its other lines start with a tab, so this is the boot count of the last such
+// stamped entry. The count 0 means that the count isn't known, so a stamp with the count 0 is
+// skipped. The start of a line may span pieces, so its first max_prefix_size bytes are collected
+// in a buffer of its own.
 class stamp_finder {
 public:
     // Starts again, before text that may begin partway through a line. The fields are set one by
@@ -969,8 +977,8 @@ public:
         }
     }
 
-    // Ends the text, and returns the boot count of the last stamped entry, or std::nullopt when no
-    // entry was stamped.
+    // Ends the text, and returns the boot count of the last stamped entry whose count isn't 0, or
+    // std::nullopt when there is no such entry.
     [[nodiscard]] std::optional<uint32_t> newest() noexcept {
         if (_taking) {
             _check();
@@ -990,7 +998,7 @@ private:
 
     // Parses the start of the line that is being taken.
     void _check() noexcept {
-        if (const auto boot = stamped_boot({_prefix, _size})) {
+        if (const auto boot = stamped_boot({_prefix, _size}); boot && *boot != 0) {
             _boot = boot;
         }
     }
@@ -1006,10 +1014,10 @@ private:
 // start of a line. Use it with s_flash held.
 stamp_finder s_stamps;
 
-// Returns the boot count of the newest stamped entry in the ring, or std::nullopt when the ring
-// holds none. It copies the ring's whole entries into s_flush_buffer, and passes them to s_stamps.
-// Call it with s_flash held, before the log is published. It is never inlined, so that its locals
-// are not in open_flash's frame.
+// Returns the boot count of the newest stamped entry in the ring whose count isn't 0, or
+// std::nullopt when the ring holds none. It copies the ring's whole entries into s_flush_buffer,
+// and passes them to s_stamps. Call it with s_flash held, before the log is published. It is never
+// inlined, so that its locals are not in open_flash's frame.
 [[gnu::noinline]] std::optional<uint32_t> newest_ring_boot() noexcept {
     // The text begins at the start of an entry.
     const std::string_view text = copy_newest_in_memory(s_flush_buffer);
@@ -1021,16 +1029,17 @@ stamp_finder s_stamps;
 // Sets s_boot to the boot count of this start, and keeps the count in the wake record. The count
 // is @p given, when it holds one. Otherwise, it is the count that the wake record holds: the count
 // of an earlier start in this boot, or in the boot before a wake from deep sleep. Otherwise, it is
-// one more than the boot count of the newest stamped entry, in the ring and then in @p log, or 1
-// when neither holds one. In @p log, it first reads the newest sector that holds text. When that
-// sector holds no stamped entry, it reads the sectors at the end that hold a sector's worth of
-// text. Each time that it finds no stamped entry, it reads back twice as far, until it has read the
-// whole log. @p sector_size and @p size are the geometry of the log's range. It reads through
+// one more than the boot count of the newest stamped entry whose count isn't 0, in the ring and
+// then in @p log, or 1 when neither holds one. In @p log, it first reads the newest sector that
+// holds text. When that sector holds no such entry, it reads the sectors at the end that hold a
+// sector's worth of text. Each time that it finds no such entry, it reads back twice as far, until
+// it has read the whole log. If a read of @p log fails, the count is 0, and a warning is logged.
+// @p sector_size and @p size are the geometry of the log's range. It reads through
 // flash_log::try_visit_back(), which uses less stack than flash_log::try_read_tail(), because
 // start's stack is small and these reads run on it. Call it with s_flash held, after
 // recover_flush() and before anything is appended to the log. It is never inlined, so that its
 // locals are not in open_flash's frame.
-[[gnu::noinline]] idfxx::result<void>
+[[gnu::noinline]] void
 take_boot(std::optional<uint32_t> given, const flash_log& log, size_t sector_size, size_t size) {
     if (given) {
         s_boot = *given;
@@ -1039,6 +1048,7 @@ take_boot(std::optional<uint32_t> given, const flash_log& log, size_t sector_siz
     } else {
         // The ring's text is newer than the text in flash.
         std::optional<uint32_t> newest = newest_ring_boot();
+        bool failed = false;
         // The first read wants no text, so it reads only the newest sector that holds text.
         for (size_t want = 0; !newest;) {
             s_stamps.reset();
@@ -1046,7 +1056,9 @@ take_boot(std::optional<uint32_t> given, const flash_log& log, size_t sector_siz
                 s_stamps.add(piece, at_line);
             });
             if (!read) {
-                return read;
+                warn_boot_count_failed(read.error());
+                failed = true;
+                break;
             }
             newest = s_stamps.newest();
             if (want >= size) {
@@ -1054,12 +1066,16 @@ take_boot(std::optional<uint32_t> given, const flash_log& log, size_t sector_siz
             }
             want = want == 0 ? sector_size : std::min(want * 2, size);
         }
-        s_boot = newest ? *newest + 1 : 1;
+        if (failed) {
+            // The count isn't known. It is kept below, so that later starts in this boot use it.
+            s_boot = 0;
+        } else {
+            s_boot = newest ? *newest + 1 : 1;
+        }
     }
     s_rtc.wake.has_boot = 1;
     s_rtc.wake.boot = s_boot;
     internal::seal(s_rtc.wake);
-    return {};
 }
 
 // Opens the stores, the log and the fault store, and takes the store from @p cfg. Call it with
@@ -1123,10 +1139,8 @@ take_boot(std::optional<uint32_t> given, const flash_log& log, size_t sector_siz
     recover_flush(*opened, sector_size, log_bytes);
     // The boot count may come from the newest entry that an earlier boot kept, so it is taken
     // before anything is appended to the log. A flush that has waited for the lock stamps lines
-    // with it.
-    if (auto boot = take_boot(cfg.boot_count, *opened, sector_size, log_bytes); !boot) {
-        return boot;
-    }
+    // with it. If a read of the log fails, start still keeps the log, with the count 0.
+    take_boot(cfg.boot_count, *opened, sector_size, log_bytes);
     if (cfg.faults) {
         if (auto faults = open_faults(cfg.faults->slot_size, log_sectors, fault_sectors); !faults) {
             return faults;
@@ -1437,12 +1451,15 @@ idfxx::result<void> record_fault_locked(
         .build = this_build(),
     };
     const fault_stamp& st = stamp != nullptr ? *stamp : own;
+    // The boot count 0 means that the count isn't known. The fault then keeps neither count, as
+    // for a reset fault whose boot isn't known.
+    const bool boot_known = st.boot.value_or(0) != 0;
     const fault_input f{
         .kind = kind,
         .detail = what,
         .version = st.build.version,
-        .boot = st.boot,
-        .wake = st.wake,
+        .boot = boot_known ? st.boot : std::nullopt,
+        .wake = boot_known ? st.wake : std::nullopt,
         .wall = st.wall,
         .uptime = st.uptime,
         .caused_reset = st.caused_reset,

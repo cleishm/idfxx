@@ -728,7 +728,8 @@ struct config {
     std::variant<std::string, std::unique_ptr<sector_store>> storage = std::string("log");
     /// The boot count for each line's stamp, or `std::nullopt` for the log to count the boots
     /// itself (see @ref start). A later start in the same boot, or after a wake from deep sleep,
-    /// uses this start's count when it gives no count of its own.
+    /// uses this start's count when it gives no count of its own. The count 0 means that the count
+    /// isn't known. When the log counts the boots, it skips entries with the count 0.
     std::optional<uint32_t> boot_count = std::nullopt;
     /// Returns the wall-clock time for each line's stamp, or `std::nullopt` while the time isn't
     /// known. If this function is empty, the log uses the system clock, and treats the clock as
@@ -800,7 +801,11 @@ public:
     /** @brief Returns true when the entry starts with a complete, valid stamp. */
     [[nodiscard]] bool stamped() const noexcept { return _stamp_size > 0; }
 
-    /** @brief Returns the boot count in the entry's stamp, or 0 when the entry isn't stamped. */
+    /**
+     * @brief Returns the boot count in the entry's stamp, or 0 when the entry isn't stamped.
+     *
+     * A stamped entry has the count 0 when its boot's count isn't known (see @ref start).
+     */
     [[nodiscard]] uint32_t boot() const noexcept { return _boot; }
 
     /**
@@ -1317,10 +1322,10 @@ private:
  * count, this function finds it:
  * - After a wake from deep sleep, and at a later start in the same boot, the count is the count
  *   that the boot already has.
- * - Otherwise, the count is one more than the boot count of the newest stamped entry in the log,
- *   or 1 when the log holds no stamped entry. This function looks for that entry first in RTC
- *   memory, and then in flash. In flash, it reads back from the end of the log until it finds a
- *   stamped entry.
+ * - Otherwise, the count is one more than the boot count of the newest stamped entry in the log
+ *   whose count isn't 0, or 1 when the log holds no such entry. This function looks for that entry
+ *   first in RTC memory, and then in flash. In flash, it reads back from the end of the log until
+ *   it finds such an entry.
  *
  * A boot whose entries are all lost does not advance the count. For example, when a boot loses
  * power before a flush writes its lines to flash, the next boot has the same count. After
@@ -1328,9 +1333,11 @@ private:
  * an entry that was logged after the clear. A count that @p cfg gives is kept in the same way as a
  * count that this function finds.
  *
- * If a read of flash fails while this function looks for the newest stamped entry, the start
- * fails with the flash error. An app that needs the log to start anyway can call this function
- * again with a count in @ref config::boot_count.
+ * If a read of flash fails while this function looks for the newest stamped entry, the boot count
+ * is 0, which means that the count isn't known. This function logs a warning, and the log starts.
+ * The entries of the boot have the count 0, also after a wake from deep sleep. The faults of the
+ * boot have no boot count or wake count. The next boot that isn't a wake from deep sleep skips the
+ * entries with the count 0 when it finds its count.
  *
  * Lines that were still in RTC memory at the reset are written at the next flush. After a firmware
  * update that changes `CONFIG_IDFXX_PERSISTENT_LOG_RTC_RING_SIZE`, this function discards those
@@ -1436,10 +1443,10 @@ void start(config cfg = {});
  * count, this function finds it:
  * - After a wake from deep sleep, and at a later start in the same boot, the count is the count
  *   that the boot already has.
- * - Otherwise, the count is one more than the boot count of the newest stamped entry in the log,
- *   or 1 when the log holds no stamped entry. This function looks for that entry first in RTC
- *   memory, and then in flash. In flash, it reads back from the end of the log until it finds a
- *   stamped entry.
+ * - Otherwise, the count is one more than the boot count of the newest stamped entry in the log
+ *   whose count isn't 0, or 1 when the log holds no such entry. This function looks for that entry
+ *   first in RTC memory, and then in flash. In flash, it reads back from the end of the log until
+ *   it finds such an entry.
  *
  * A boot whose entries are all lost does not advance the count. For example, when a boot loses
  * power before a flush writes its lines to flash, the next boot has the same count. After
@@ -1447,9 +1454,11 @@ void start(config cfg = {});
  * an entry that was logged after the clear. A count that @p cfg gives is kept in the same way as a
  * count that this function finds.
  *
- * If a read of flash fails while this function looks for the newest stamped entry, the start
- * fails with the flash error. An app that needs the log to start anyway can call this function
- * again with a count in @ref config::boot_count.
+ * If a read of flash fails while this function looks for the newest stamped entry, the boot count
+ * is 0, which means that the count isn't known. This function logs a warning, and the log starts.
+ * The entries of the boot have the count 0, also after a wake from deep sleep. The faults of the
+ * boot have no boot count or wake count. The next boot that isn't a wake from deep sleep skips the
+ * entries with the count 0 when it finds its count.
  *
  * Lines that were still in RTC memory at the reset are written at the next flush. After a firmware
  * update that changes `CONFIG_IDFXX_PERSISTENT_LOG_RTC_RING_SIZE`, this function discards those
@@ -2049,10 +2058,10 @@ public:
      *
      * For a fault that caused a reset (see @ref caused_reset), it is the boot count of the boot
      * that crashed. It is not known when RTC memory was lost, or when the boot that crashed did
-     * not start the log.
+     * not start the log. For any fault, it is not known when the boot's count is 0, which means
+     * that the count isn't known (see @ref start).
      *
-     * @return The boot count, or `std::nullopt` when it is not known. It is known for every fault
-     *         that did not cause a reset.
+     * @return The boot count, or `std::nullopt` when it is not known.
      */
     [[nodiscard]] std::optional<uint32_t> boot() const noexcept { return _f.boot; }
 
@@ -3041,7 +3050,8 @@ void clear_faults();
  */
 struct log_status {
     /// The boot count of the start: the count that @ref config::boot_count gave, or the count that
-    /// @ref start found.
+    /// @ref start found. The count 0 means that the count isn't known. It is 0 when the config gave
+    /// 0, or when @ref start didn't find the count because a read of flash failed.
     uint32_t boot = 0;
     /// The number of wakes from deep sleep since the last reset of another kind.
     uint32_t wake = 0;
