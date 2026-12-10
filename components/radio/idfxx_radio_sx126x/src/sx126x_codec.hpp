@@ -276,4 +276,78 @@ struct rf_switch_state {
     }
 }
 
+// =============================================================================
+// IRQ masks and reception state (SetDioIrqParams, DS §13.3.1; IRQ register,
+// §13.3.3, table 13-29)
+// =============================================================================
+
+// IRQ-register bits that the reception state follows. They match the
+// sx126x_irq_flag values, which sx126x.cpp checks with static_asserts.
+inline constexpr uint16_t irq_bit_rx_done = 1u << 1;
+inline constexpr uint16_t irq_bit_preamble_detected = 1u << 2;
+inline constexpr uint16_t irq_bit_header_valid = 1u << 4;
+inline constexpr uint16_t irq_bit_header_err = 1u << 5;
+inline constexpr uint16_t irq_bit_crc_err = 1u << 6;
+inline constexpr uint16_t irq_bit_timeout = 1u << 9;
+
+/// IRQ bits that end a packet: it was received, or it failed its header or
+/// payload CRC, or the receive timed out.
+inline constexpr uint16_t irq_bits_packet_end =
+    irq_bit_rx_done | irq_bit_header_err | irq_bit_crc_err | irq_bit_timeout;
+
+/// Returns the reception state after the IRQ bits in `irq_bits` are seen in
+/// state `current`. The chip keeps a bit set until it is cleared, so one read
+/// can hold the start and the end of a packet. When a read holds a bit that
+/// ends a packet, the state is none, whatever start bits the read also holds.
+///
+/// The bits do not tell which packet a preamble belongs to. If one read holds
+/// the end of a packet and the preamble of the next packet, the state misses
+/// that preamble. The worker reads within a few ms of the DIO1 edge that ends
+/// a packet, and the chip needs several symbols to detect a preamble. As a
+/// result, this happens only when the next packet starts with no gap, or when
+/// the IRQ that ends a packet is not on DIO1. A later read that holds the
+/// valid header of the next packet moves the state to `header`.
+///
+/// A valid header moves the state to `header`. A preamble moves it to
+/// `preamble`, but not back from `header`, because a packet with a valid
+/// header is already past its preamble.
+[[nodiscard]] constexpr reception next_reception(reception current, uint16_t irq_bits) noexcept {
+    if ((irq_bits & irq_bits_packet_end) != 0) {
+        return reception::none;
+    }
+    if ((irq_bits & irq_bit_header_valid) != 0) {
+        return reception::header;
+    }
+    if ((irq_bits & irq_bit_preamble_detected) != 0 && current != reception::header) {
+        return reception::preamble;
+    }
+    return current;
+}
+
+/// Whether a status byte (GetStatus, §13.5.1, table 13-76) reports that the
+/// chip is receiving. The chip mode is in bits 6:4, and 0x5 is RX.
+[[nodiscard]] constexpr bool status_is_rx(uint8_t status) noexcept {
+    return ((status >> 4) & 0x7) == 0x5;
+}
+
+/// Packs the eight SetDioIrqParams bytes (§13.3.1, table 13-25): IrqMask,
+/// DIO1Mask, DIO2Mask and DIO3Mask, each MSB first. DIO2 and DIO3 raise no
+/// IRQs. The chip raises DIO1 only for an IRQ that it also records
+/// (§13.3.2.1), so IrqMask is `recorded` plus `dio1_mask`. DIO1Mask is
+/// `dio1_mask`.
+[[nodiscard]] constexpr std::array<uint8_t, 8>
+pack_dio_irq_params(uint16_t recorded, uint16_t dio1_mask) noexcept {
+    const uint16_t irq_mask = recorded | dio1_mask;
+    return {
+        static_cast<uint8_t>(irq_mask >> 8),
+        static_cast<uint8_t>(irq_mask),
+        static_cast<uint8_t>(dio1_mask >> 8),
+        static_cast<uint8_t>(dio1_mask),
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    };
+}
+
 } // namespace idfxx::radio::sx126x_internal

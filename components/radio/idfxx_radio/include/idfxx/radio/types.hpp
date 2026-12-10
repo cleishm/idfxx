@@ -45,6 +45,21 @@ enum class chip_mode : uint8_t {
 
 /**
  * @headerfile <idfxx/radio/types>
+ * @brief How far the reception of an arriving packet has progressed.
+ *
+ * @ref lora_transceiver::reception_state returns this value. A packet passes through the
+ * stages in order: `preamble`, then `header`, then back to `none` when it ends. A packet with a
+ * fixed-length header (@ref header_type::fixed) has no header stage, so it goes from `preamble`
+ * to `none`.
+ */
+enum class reception : uint8_t {
+    none,     ///< No packet is arriving.
+    preamble, ///< The radio detected a preamble and no valid header yet.
+    header,   ///< The radio received a valid header and the payload is arriving.
+};
+
+/**
+ * @headerfile <idfxx/radio/types>
  * @brief LoRa spreading factor.
  *
  * Values are the LoRa spec spreading-factor numbers. Each driver maps these
@@ -281,6 +296,26 @@ namespace idfxx {
     }
 }
 
+/**
+ * @headerfile <idfxx/radio/types>
+ * @brief Returns a string representation of a reception stage.
+ *
+ * @param r The reception stage to convert.
+ * @return The enumerator name (e.g. "preamble"), or "unknown(N)" for unrecognized values.
+ */
+[[nodiscard]] inline std::string to_string(radio::reception r) {
+    switch (r) {
+    case radio::reception::none:
+        return "none";
+    case radio::reception::preamble:
+        return "preamble";
+    case radio::reception::header:
+        return "header";
+    default:
+        return "unknown(" + std::to_string(std::to_underlying(r)) + ')';
+    }
+}
+
 } // namespace idfxx
 
 #ifdef CONFIG_IDFXX_STD_FORMAT
@@ -294,6 +329,17 @@ struct formatter<idfxx::radio::chip_mode> {
 
     template<typename FormatContext>
     auto format(idfxx::radio::chip_mode v, FormatContext& ctx) const {
+        auto s = idfxx::to_string(v);
+        return std::copy(s.begin(), s.end(), ctx.out());
+    }
+};
+
+template<>
+struct formatter<idfxx::radio::reception> {
+    constexpr auto parse(format_parse_context& ctx) { return ctx.begin(); }
+
+    template<typename FormatContext>
+    auto format(idfxx::radio::reception v, FormatContext& ctx) const {
         auto s = idfxx::to_string(v);
         return std::copy(s.begin(), s.end(), ctx.out());
     }

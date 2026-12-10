@@ -187,7 +187,18 @@ Each example assumes Heltec WiFi LoRa 32 V3 / LilyGo T3 pin layout and a TCXO on
   (max +22 dBm, PA tuned for 410–810 MHz).
 - `variant()` returns the configured variant.
 
-**Inherited radio interface:** see `idfxx_radio`.
+**Inherited radio interface:** see `idfxx_radio`. On the SX126x, `reception_state()` follows the
+chip's `preamble_detected` and `header_valid` IRQs. The call waits at most 0.5 ms for the chip to
+finish an internal step. It can also wait while the driver reads a received packet from the chip. A
+chip that stays busy longer is not receiving: it is in a sleep window of a duty-cycled listen,
+starting its TCXO, or processing a command. The call then returns the state that the driver already
+tracks, and it sends nothing to the chip. A frame that reaches the chip in a sleep window gets no
+valid reply, and the driver discards such a reply. The chip gives no signal when a detected preamble
+is noise and no packet follows:
+- In continuous receive, the state stays at `preamble` until the next packet ends or the radio
+  starts a new receive.
+- In a duty-cycled listen, the chip goes back to sleep when its listen timer ends. The state
+  returns to `none` at the next worker poll (once a second) that finds the chip asleep.
 
 **SX126x-specific API:**
 - `standby(standby_clock::xosc)` — standby with the crystal oscillator running (faster TX/RX
@@ -198,7 +209,8 @@ Each example assumes Heltec WiFi LoRa 32 V3 / LilyGo T3 pin layout and a TCXO on
 - `set_sync_word(uint16_t)` — raw sync-word register value for non-standard networks (the inherited
   overload selects `lora_network` semantically).
 - `irq_flag`, `irq_status()`, `clear_irq_status(mask)` — direct access to the chip's IRQ register,
-  for advanced/diagnostic use.
+  for advanced/diagnostic use. The register holds every IRQ that the chip records, including IRQs
+  that are not in `config::dio1_mask`.
 - `write_command(opcode, params)` / `read_command(opcode, response)` /
   `write_register(addr, data)` / `read_register(addr, buffer)` / `write_buffer(offset, data)` /
   `read_buffer(offset, buffer)` — low-level opcode primitives. Writes take an `idfxx::byte_view`
@@ -227,7 +239,7 @@ Each example assumes Heltec WiFi LoRa 32 V3 / LilyGo T3 pin layout and a TCXO on
 | `regulator`            | `regulator::ldo`                 | Universal safe choice. DC-DC requires board support.                                   |
 | `rx_boost`             | `false`                          | Boosted-RX gain: better sensitivity, but higher receive current.                       |
 | `busy_timeout`         | `100 ms`                         | Chip worst-case post-sleep wake is ~3.5 ms.                                            |
-| `dio1_mask`            | `std::nullopt`                   | IRQ flags latched and routed to DIO1. Unset = driver default (tx/rx done, preamble, CRC, CAD). |
+| `dio1_mask`            | `std::nullopt`                   | IRQ flags that raise DIO1. Unset = driver default (tx/rx done, preamble, CRC, CAD). The chip records every IRQ that the driver handles in either case. |
 | `warm_start`           | `false`                          | Attach to an already configured chip: no reset pulse, no configuration commands.       |
 | `loop`                 | `nullptr`                        | Event loop to post radio events on. `nullptr` disables event posting.                  |
 | `worker_priority`      | `18`                             | High enough to keep up with PHY events. Must be below `configMAX_PRIORITIES`.          |
@@ -303,7 +315,17 @@ Uses `idfxx::result<T>` / `idfxx::errc` from `idfxx_core`:
      standby clears latched IRQs.
 
   In this design, set `config::dio1_mask` without `preamble_detected`. Otherwise the host wakes on
-  every preamble symbol instead of once per completed packet.
+  every preamble symbol instead of once per completed packet. The chip still records the preamble
+  IRQ, so `reception_state()` reports a packet that is arriving while the host is awake. The driver
+  posts the `preamble_detected` event only when `preamble_detected` is in `config::dio1_mask`. It
+  posts the `crc_error` event for a header or CRC error without `rx_done` only when that error is in
+  `config::dio1_mask`.
+
+  A warm-started driver does not know whether the chip is listening, so `reception_state()` reports
+  `reception::none` until the driver starts a receive. A warm-started driver also writes no IRQ
+  masks, so the chip keeps the masks of the cold start. A chip that a 3.x driver configured records
+  only the IRQs in its DIO1 mask and never `header_valid`. Until a cold start configures the chip
+  again, `reception_state()` can then miss the preamble and header stages of a packet.
 
   The external `rxen`/`txen` pins need no extra steps. The driver holds them through the deep
   sleep, and the warm-started driver keeps their levels until its first mode change.

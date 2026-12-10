@@ -1,4 +1,4 @@
-version: "3.0.1"
+version: "4.0.0"
 description: "Abstract LoRa radio transceiver interface and shared types"
 url: "https://github.com/cleishm/idfxx/tree/main/components/radio/idfxx_radio"
 repository: "https://github.com/cleishm/idfxx.git"

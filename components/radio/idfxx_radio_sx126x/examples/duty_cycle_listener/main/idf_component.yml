@@ -1,9 +1,9 @@
 dependencies:
   cleishm/idfxx_radio_sx126x:
-    version: "^3.0.1"
+    version: "^4.0.0"
     override_path: ../../..
   cleishm/idfxx_radio:
-    version: "^3.0.1"
+    version: "^4.0.0"
     override_path: ../../../../../radio/idfxx_radio
   cleishm/idfxx_spi:
     version: "^3.0.1"

@@ -249,11 +249,23 @@ public:
         bool rx_boost = false;
         /// Max wait for BUSY to go low.
         std::chrono::milliseconds busy_timeout{100};
-        /// IRQ flags latched by the chip and routed to DIO1. Leave unset for
-        /// the driver default (tx_done, rx_done, preamble_detected, crc_err,
-        /// header_err, cad_done, cad_detected). Wake-on-radio designs that sleep the host
-        /// while the chip listens typically leave out preamble_detected, so
-        /// that DIO1 only rises once a packet has fully arrived.
+        /// IRQ flags that raise DIO1. Leave unset for the driver default
+        /// (tx_done, rx_done, preamble_detected, crc_err, header_err, cad_done,
+        /// cad_detected).
+        ///
+        /// The chip records every IRQ that the driver handles, whether or not
+        /// it is in this mask. An IRQ that is not in the mask raises no DIO1
+        /// edge. The driver finds it at the next DIO1 edge or at its poll,
+        /// which runs once a second. As a result, the driver can report
+        /// @ref lora_transceiver::reception_state and complete operations with
+        /// any mask. The driver posts the preamble_detected event only when
+        /// preamble_detected is in this mask. It posts the crc_error event for
+        /// a header or CRC error without rx_done only when that error is in
+        /// this mask.
+        ///
+        /// Wake-on-radio designs that sleep the host while the chip listens
+        /// typically leave out preamble_detected, so that DIO1 only rises once
+        /// a packet has fully arrived.
         std::optional<flags<sx126x_irq_flag>> dio1_mask = std::nullopt;
         /// Attach to an already configured chip instead of resetting and
         /// reconfiguring it. No reset pulse and no configuration command is
@@ -265,6 +277,15 @@ public:
         /// driver was running. The rxen and txen pins keep the levels that the
         /// previous driver held through the deep sleep until the first mode
         /// change.
+        ///
+        /// A warm-started driver does not know whether the chip is listening,
+        /// so @ref lora_transceiver::reception_state reports `reception::none`
+        /// until the driver starts a receive. A warm-started driver also writes
+        /// no IRQ masks, so the chip keeps the masks of the cold start. A chip
+        /// that a 3.x driver configured records only the IRQs in its DIO1 mask
+        /// and never header_valid. Until a cold start configures the chip
+        /// again, @ref lora_transceiver::reception_state can then miss the
+        /// preamble and header stages of a packet.
         bool warm_start = false;
         /// Event loop to post radio events on. nullptr disables posting.
         event_loop* loop = nullptr;
@@ -456,6 +477,10 @@ public:
 
     /**
      * @brief Returns the current IRQ-register status.
+     *
+     * The register holds every IRQ that the chip records, including IRQs that are not in
+     * `config::dio1_mask`. The driver's worker clears the register as it handles the IRQs.
+     *
      * @return Bitfield of pending IRQs.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error on failure.
@@ -505,6 +530,10 @@ public:
 
     /**
      * @brief Returns the current IRQ-register status.
+     *
+     * The register holds every IRQ that the chip records, including IRQs that are not in
+     * `config::dio1_mask`. The driver's worker clears the register as it handles the IRQs.
+     *
      * @return Bitfield of pending IRQs, or an error.
      */
     [[nodiscard]] result<flags<irq_flag>> try_irq_status();
@@ -879,6 +908,7 @@ private:
     [[nodiscard]] result<void> do_probe() override;
     [[nodiscard]] result<packet_status> do_last_packet_status() override;
     [[nodiscard]] result<quanta::electro::centi_dbm> do_current_rssi() override;
+    [[nodiscard]] result<reception> do_reception_state() override;
     [[nodiscard]] std::chrono::microseconds do_rx_duty_cycle_min_sleep() const noexcept override;
 
     std::unique_ptr<state> _state;

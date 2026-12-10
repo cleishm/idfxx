@@ -191,10 +191,11 @@ public:
      * The radio runs continuously, posting `rx_done` (and on errors,
      * `crc_error`) events as packets arrive. Use @ref read_received to
      * extract the payload from inside the event handler. Call @ref standby
-     * to stop receiving.
+     * to stop receiving. A call while the radio listens restarts the listen.
      *
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
-     * @throws std::system_error on failure.
+     * @throws std::system_error on failure, including `errc::invalid_state` when
+     *         a transmit, channel scan or single-shot receive is in progress.
      */
     void start_listening() { unwrap(try_start_listening()); }
 
@@ -211,7 +212,8 @@ public:
      * @param sleep_period Time to sleep in each cycle.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error on failure, including `errc::invalid_arg` for a
-     *         non-positive @p rx_period or @p sleep_period.
+     *         non-positive @p rx_period or @p sleep_period, and `errc::invalid_state`
+     *         when a transmit, channel scan or single-shot receive is in progress.
      */
     void
     start_listening(std::chrono::microseconds rx_period, std::chrono::microseconds sleep_period) {
@@ -228,7 +230,8 @@ public:
      * @param cycle Listen/sleep windows for each cycle.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error on failure, including `errc::invalid_arg` for a
-     *         non-positive listen or sleep window.
+     *         non-positive listen or sleep window, and `errc::invalid_state` when
+     *         a transmit, channel scan or single-shot receive is in progress.
      */
     void start_listening(rx_duty_cycle cycle) { unwrap(try_start_listening(cycle)); }
 
@@ -243,7 +246,8 @@ public:
      *
      * @param cycle Listen/sleep windows, or `std::nullopt` for continuous receive.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
-     * @throws std::system_error on failure.
+     * @throws std::system_error on failure, including `errc::invalid_state` when
+     *         a transmit, channel scan or single-shot receive is in progress.
      *
      * @code
      * radio.start_listening(idfxx::radio::rx_duty_cycle_for(mod, pkt.preamble_length));
@@ -334,9 +338,10 @@ public:
      *
      * Packets are reported through `rx_done` (and `crc_error`) events. Use
      * @ref try_read_received to extract the payload. Call @ref try_standby
-     * to stop receiving.
+     * to stop receiving. A call while the radio listens restarts the listen.
      *
      * @return Success, or an error.
+     * @retval invalid_state A transmit, channel scan or single-shot receive is in progress.
      */
     [[nodiscard]] result<void> try_start_listening() { return do_start_listening(); }
 
@@ -346,6 +351,7 @@ public:
      * @param sleep_period Time to sleep in each cycle.
      * @return Success, or an error.
      * @retval invalid_arg @p rx_period or @p sleep_period is not positive.
+     * @retval invalid_state A transmit, channel scan or single-shot receive is in progress.
      * @retval not_supported The driver has no hardware duty-cycled listening.
      */
     [[nodiscard]] result<void> try_start_listening(
@@ -367,6 +373,7 @@ public:
      * @param cycle Listen/sleep windows for each cycle.
      * @return Success, or an error.
      * @retval invalid_arg The listen or sleep window is not positive.
+     * @retval invalid_state A transmit, channel scan or single-shot receive is in progress.
      * @retval not_supported The driver has no hardware duty-cycled listening.
      */
     [[nodiscard]] result<void> try_start_listening(rx_duty_cycle cycle) {
@@ -382,6 +389,7 @@ public:
      *
      * @param cycle Listen/sleep windows, or `std::nullopt` for continuous receive.
      * @return Success, or an error.
+     * @retval invalid_state A transmit, channel scan or single-shot receive is in progress.
      */
     [[nodiscard]] result<void> try_start_listening(const std::optional<rx_duty_cycle>& cycle) {
         return cycle ? try_start_listening(*cycle) : try_start_listening();
@@ -956,6 +964,41 @@ public:
      * @throws std::system_error on failure.
      */
     [[nodiscard]] quanta::electro::centi_dbm current_rssi() { return unwrap(try_current_rssi()); }
+
+    /**
+     * @brief Returns how far the reception of an arriving packet has progressed.
+     *
+     * Check it before standby, sleep, retuning or transmit, so that the call does not interrupt a
+     * packet that is arriving.
+     *
+     * - The result is @ref reception::none unless the radio is receiving: listening, or in a
+     *   single-shot receive.
+     * - The call does not wake a sleeping chip and does not end a duty-cycled listen. A chip that
+     *   is in a sleep window of a duty-cycled listen is not receiving a packet. The result is then
+     *   @ref reception::none, or for a short time a preamble that the chip detected before the
+     *   sleep window.
+     * - Some chips (for example the SX126x) give no signal when a detected preamble is noise and
+     *   no packet follows. In continuous receive, the result can then stay at
+     *   @ref reception::preamble until the next packet ends or the radio starts a new receive.
+     *   Limit how long you wait on @ref reception::preamble.
+     * - A packet with a fixed-length header (@ref header_type::fixed) goes from
+     *   @ref reception::preamble to @ref reception::none, with no @ref reception::header stage.
+     *
+     * @return The reception stage.
+     * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
+     * @throws std::system_error on failure.
+     *
+     * @code
+     * // Let an arriving packet finish before the radio sleeps, for at most 2 s.
+     * auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+     * while (radio.reception_state() != idfxx::radio::reception::none &&
+     *        std::chrono::steady_clock::now() < deadline) {
+     *     idfxx::delay(std::chrono::milliseconds(10));
+     * }
+     * radio.sleep();
+     * @endcode
+     */
+    [[nodiscard]] reception reception_state() { return unwrap(try_reception_state()); }
 #endif
 
     /**
@@ -985,6 +1028,29 @@ public:
     [[nodiscard]] result<quanta::electro::centi_dbm> try_current_rssi() {
         return do_current_rssi();
     }
+
+    /**
+     * @brief Returns how far the reception of an arriving packet has progressed.
+     *
+     * Check it before standby, sleep, retuning or transmit, so that the call does not interrupt a
+     * packet that is arriving.
+     *
+     * - The result is @ref reception::none unless the radio is receiving: listening, or in a
+     *   single-shot receive.
+     * - The call does not wake a sleeping chip and does not end a duty-cycled listen. A chip that
+     *   is in a sleep window of a duty-cycled listen is not receiving a packet. The result is then
+     *   @ref reception::none, or for a short time a preamble that the chip detected before the
+     *   sleep window.
+     * - Some chips (for example the SX126x) give no signal when a detected preamble is noise and
+     *   no packet follows. In continuous receive, the result can then stay at
+     *   @ref reception::preamble until the next packet ends or the radio starts a new receive.
+     *   Limit how long you wait on @ref reception::preamble.
+     * - A packet with a fixed-length header (@ref header_type::fixed) goes from
+     *   @ref reception::preamble to @ref reception::none, with no @ref reception::header stage.
+     *
+     * @return The reception stage, or an error.
+     */
+    [[nodiscard]] result<reception> try_reception_state() { return do_reception_state(); }
 
     /// Maximum LoRa payload length in bytes.
     static constexpr size_t max_payload_length = 255;
@@ -1084,6 +1150,12 @@ protected:
     [[nodiscard]] virtual result<packet_status> do_last_packet_status() = 0;
     /// Hook for @ref try_current_rssi.
     [[nodiscard]] virtual result<quanta::electro::centi_dbm> do_current_rssi() = 0;
+    /// Hook for @ref try_reception_state. Report @ref reception::none unless the chip is
+    /// receiving. Never wake a sleeping chip or end a duty-cycled listen to answer: report
+    /// @ref reception::none for a chip in a sleep window. Return to @ref reception::none when a
+    /// packet ends (received, or failed its header or payload CRC) and when a new operation
+    /// starts.
+    [[nodiscard]] virtual result<reception> do_reception_state() = 0;
 
     /// Hook for @ref rx_duty_cycle_for. Returns the shortest sleep window worth
     /// duty-cycling for on this chip. Drivers add any oscillator start-up time
