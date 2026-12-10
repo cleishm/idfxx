@@ -270,6 +270,11 @@ struct sx126x::state {
     // wait_busy_waking().
     std::atomic<uint32_t> duty_sleep_us{0};
 
+    // Whether the connected RF-switch pins support pad hold. Set once by make()
+    // before the worker starts. When it is false, sx126x_set_rf_switch() only
+    // drives the levels.
+    bool rf_hold = false;
+
     // Most-recent packet params written via set_packet_params. Transmit
     // re-issues these with an updated payload length, so it never overwrites
     // the caller's header/CRC/IQ choices.
@@ -375,8 +380,9 @@ struct sx126x::state {
 // External-linkage helper shared by the public API (sx126x.cpp) and the worker
 // (sx126x_isr.cpp), following the sx126x_worker_fn/sx126x_dio1_isr_thunk
 // precedent. Drives the external RF-switch GPIOs (config rxen/txen) to match the
-// requested chip mode: tx asserts txen, rx/cad assert rxen, and every other
-// mode drives both low. Defined once in sx126x.cpp. No-op on unconnected pins.
+// requested chip mode, as sx126x_internal::rf_switch_for() describes, and
+// holds or releases them. Defined once in sx126x.cpp. No-op on unconnected
+// pins.
 void sx126x_set_rf_switch(sx126x::state& s, chip_mode mode) noexcept;
 
 } // namespace idfxx::radio

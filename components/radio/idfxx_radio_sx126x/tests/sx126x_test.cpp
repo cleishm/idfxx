@@ -310,6 +310,25 @@ TEST_CASE("pack_rx_duty_cycle lays out rx then sleep, MSB first", "[idfxx][radio
     TEST_ASSERT_EQUAL_UINT8_ARRAY(expected.data(), p.data(), expected.size());
 }
 
+TEST_CASE("rf_switch_for drives and holds the RF-switch pins for each mode", "[idfxx][radio][sx126x]") {
+    constexpr auto tx = codec::rf_switch_for(chip_mode::tx);
+    TEST_ASSERT_FALSE(tx.rxen);
+    TEST_ASSERT_TRUE(tx.txen);
+    TEST_ASSERT_FALSE(tx.hold);
+    for (auto mode : {chip_mode::rx, chip_mode::cad}) {
+        auto sw = codec::rf_switch_for(mode);
+        TEST_ASSERT_TRUE(sw.rxen);
+        TEST_ASSERT_FALSE(sw.txen);
+        TEST_ASSERT_TRUE(sw.hold);
+    }
+    for (auto mode : {chip_mode::stdby, chip_mode::sleep}) {
+        auto sw = codec::rf_switch_for(mode);
+        TEST_ASSERT_FALSE(sw.rxen);
+        TEST_ASSERT_FALSE(sw.txen);
+        TEST_ASSERT_TRUE(sw.hold);
+    }
+}
+
 // =============================================================================
 // Hardware-dependent tests: chip presence with nothing attached
 //
@@ -480,4 +499,57 @@ TEST_CASE("sx126x buffer access is limited to the 256-byte data buffer", "[idfxx
     TEST_ASSERT_FALSE(!wf.has_value() && wf.error() == idfxx::errc::invalid_arg);
     auto rf = radio->try_read_buffer(0x80, full);
     TEST_ASSERT_FALSE(!rf.has_value() && rf.error() == idfxx::errc::invalid_arg);
+}
+
+namespace {
+
+// No other test drives these pins. GPIO 6 is an RTC pad on esp32s3 and a digital pad on esp32c3.
+// On esp32s3, txen is GPIO 44, a digital pad, because digital pads use a different hold path.
+constexpr idfxx::gpio test_rxen = idfxx::gpio_6;
+#if CONFIG_IDF_TARGET_ESP32S3
+constexpr idfxx::gpio test_txen = idfxx::gpio_44;
+#else
+constexpr idfxx::gpio test_txen = idfxx::gpio_7;
+#endif
+
+void release_test_rf_pins() {
+    for (idfxx::gpio pin : {test_rxen, test_txen}) {
+        (void)pin.try_hold_disable();
+        (void)pin.try_set_direction(idfxx::gpio::mode::disable);
+    }
+}
+
+} // namespace
+
+TEST_CASE("sx126x holds the RF-switch pins and releases them when destroyed", "[idfxx][radio][sx126x][hw]") {
+    isr_service_guard isr;
+    idfxx::test::run_after_each_test(&release_test_rf_pins);
+    auto& bus = make_unpopulated_bus();
+    const std::array<idfxx::gpio, 2> pins{test_rxen, test_txen};
+    for (auto pin : pins) {
+        pin.set_level(idfxx::gpio::level::low);
+    }
+    // A warm start issues no SPI traffic, so construction succeeds without a chip.
+    auto cfg = no_chip_config();
+    cfg.warm_start = true;
+    cfg.rxen = test_rxen;
+    cfg.txen = test_txen;
+    auto& radio = held_radio().emplace(sx126x::make(bus, cfg));
+    TEST_ASSERT_TRUE(radio.has_value());
+
+    // A held pad keeps its configuration and its level. Its input stays disabled, so the pin
+    // reads low although its output is now set high.
+    for (auto pin : pins) {
+        TEST_ASSERT_TRUE(pin.try_set_direction(idfxx::gpio::mode::input_output).has_value());
+        pin.set_level(idfxx::gpio::level::high);
+        TEST_ASSERT_TRUE(pin.get_level() == idfxx::gpio::level::low);
+    }
+
+    // The destructor releases the pins, so that the input-output mode set above takes effect.
+    held_radio().reset();
+    for (auto pin : pins) {
+        TEST_ASSERT_TRUE(pin.get_level() == idfxx::gpio::level::low);
+        pin.set_level(idfxx::gpio::level::high);
+        TEST_ASSERT_TRUE(pin.get_level() == idfxx::gpio::level::high);
+    }
 }

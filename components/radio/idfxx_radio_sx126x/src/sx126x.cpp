@@ -335,17 +335,53 @@ result<void> setup_busy_pin(sx126x::state& s) {
     return busy.try_set_direction(gpio::mode::input);
 }
 
-// Configures any connected external RF-switch control pins as outputs driven
-// low (antenna parked). Unconnected (nc()) pins are skipped.
+// Configures any connected external RF-switch control pins as outputs and
+// holds them. Unconnected (nc()) pins are skipped. A cold start parks the
+// switch (both pins low). A warm start does not change the pad levels. A pin
+// that the previous driver held through a deep sleep keeps its level until the
+// first mode change, so that a chip that still listens keeps its RF path.
 result<void> setup_rf_switch_pins(sx126x::state& s) {
+    if (!s.cfg.rxen.is_connected() && !s.cfg.txen.is_connected()) {
+        return {};
+    }
+    // Set before the pins are held, so that ~state releases them if make()
+    // fails.
+    s.rf_hold = true;
+    bool hold = true;
     for (auto pin : {s.cfg.rxen, s.cfg.txen}) {
         if (!pin.is_connected()) {
             continue;
         }
+        // A held pad keeps its level while its configuration changes.
         if (auto e = pin.try_set_direction(gpio::mode::output); !e) {
             return e;
         }
-        pin.set_level(gpio::level::low);
+        // For a pad that is already held, this changes nothing. Otherwise it
+        // holds the level that the pad drives now.
+        if (!pin.try_hold_enable()) {
+            hold = false;
+        }
+    }
+    if (hold) {
+        // On these targets, a digital pad keeps its hold through a deep sleep
+        // only when the deep-sleep hold of digital pads is also enabled. It
+        // applies only to pads that are held.
+#if !SOC_GPIO_SUPPORT_HOLD_SINGLE_IO_IN_DSLP && !CONFIG_IDF_TARGET_ESP32P4
+        gpio::deep_sleep_hold_enable();
+#endif
+    } else {
+        ESP_LOGW(
+            TAG, "RF-switch pins do not support hold, so they lose their levels in deep sleep"
+        );
+        for (auto pin : {s.cfg.rxen, s.cfg.txen}) {
+            if (pin.is_connected()) {
+                (void)pin.try_hold_disable();
+            }
+        }
+        s.rf_hold = false;
+    }
+    if (!s.cfg.warm_start) {
+        sx126x_set_rf_switch(s, chip_mode::stdby);
     }
     return {};
 }
@@ -450,28 +486,27 @@ idfxx::future<T> make_op_future(std::shared_ptr<internal::op_latch> latch, Extra
 
 // External-linkage RF-switch helper declared in sx126x_internal.hpp. The worker
 // in sx126x_isr.cpp calls it too. Drives the configured external RF-switch pins
-// to match the chip mode: tx asserts txen, rx/cad assert rxen, and every other
-// mode drives both low. A no-op on any pin left unconnected (nc()).
+// to match the chip mode, and holds or releases them, as
+// internal::rf_switch_for() describes. A no-op on any pin left unconnected
+// (nc()).
 void sx126x_set_rf_switch(sx126x::state& s, chip_mode mode) noexcept {
-    bool rx_on = false;
-    bool tx_on = false;
-    switch (mode) {
-    case chip_mode::tx:
-        tx_on = true;
-        break;
-    case chip_mode::rx:
-    case chip_mode::cad:
-        rx_on = true;
-        break;
-    default:
-        break; // sleep / stdby -> both low (antenna parked)
-    }
-    if (s.cfg.rxen.is_connected()) {
-        s.cfg.rxen.set_level(rx_on ? gpio::level::high : gpio::level::low);
-    }
-    if (s.cfg.txen.is_connected()) {
-        s.cfg.txen.set_level(tx_on ? gpio::level::high : gpio::level::low);
-    }
+    const auto sw = internal::rf_switch_for(mode);
+    auto drive = [&](gpio pin, bool on) {
+        if (!pin.is_connected()) {
+            return;
+        }
+        // The level is written first. A held pad keeps its old level until the
+        // hold is released, and then goes straight to the new level.
+        pin.set_level(on ? gpio::level::high : gpio::level::low);
+        if (s.rf_hold) {
+            (void)pin.try_hold_disable();
+            if (sw.hold) {
+                (void)pin.try_hold_enable();
+            }
+        }
+    };
+    drive(s.cfg.rxen, sw.rxen);
+    drive(s.cfg.txen, sw.txen);
 }
 
 // =============================================================================
@@ -751,6 +786,16 @@ sx126x::state::~state() {
         cancel_active_op(*this, errc::not_finished);
     }
     (void)command1(internal::op_set_sleep, internal::sleep_warm_start); // SetSleep, §13.1.1
+    // Park the RF switch and release the pins. The driver no longer controls
+    // them, so it must not leave them held.
+    sx126x_set_rf_switch(*this, chip_mode::sleep);
+    if (rf_hold) {
+        for (auto pin : {cfg.rxen, cfg.txen}) {
+            if (pin.is_connected()) {
+                (void)pin.try_hold_disable();
+            }
+        }
+    }
 }
 
 // =============================================================================

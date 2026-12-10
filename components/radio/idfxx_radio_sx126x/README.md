@@ -222,7 +222,7 @@ Each example assumes Heltec WiFi LoRa 32 V3 / LilyGo T3 pin layout and a TCXO on
 | `nreset`               | `gpio::nc()`                     | Active-low reset. Strongly recommended. `nc()` skips the hardware reset at construction. |
 | `clock_speed`          | `10 MHz`                         | Datasheet maximum is 16 MHz.                                                           |
 | `dio2_as_rf_switch`    | `true`                           | Matches most modules (Heltec, LilyGo, RAK).                                            |
-| `rxen`, `txen`         | `gpio::nc()`                     | Optional external RF-switch control pins, driven to match TX / RX / idle. `nc()` if unused. |
+| `rxen`, `txen`         | `gpio::nc()`                     | Optional external RF-switch control pins, driven to match TX / RX / idle and held through deep sleep. `nc()` if unused. |
 | `tcxo`                 | `std::nullopt`                   | When set, DIO3 powers the TCXO (default 1.7 V, 5 ms startup) and the chip is calibrated. |
 | `regulator`            | `regulator::ldo`                 | Universal safe choice. DC-DC requires board support.                                   |
 | `rx_boost`             | `false`                          | Boosted-RX gain: better sensitivity, but higher receive current.                       |
@@ -304,6 +304,17 @@ Uses `idfxx::result<T>` / `idfxx::errc` from `idfxx_core`:
 
   In this design, set `config::dio1_mask` without `preamble_detected`. Otherwise the host wakes on
   every preamble symbol instead of once per completed packet.
+
+  The external `rxen`/`txen` pins need no extra steps. The driver holds them through the deep
+  sleep, and the warm-started driver keeps their levels until its first mode change.
+- **External RF-switch pins are held**: the driver holds `rxen` and `txen` at their levels in every
+  mode except transmit, so that they keep their levels when the host enters deep sleep. To change
+  a level, the driver writes the new level, releases the pin, and holds it again. On esp32,
+  esp32s2, esp32s3 and esp32c3, the driver also calls `gpio::deep_sleep_hold_enable()` and does
+  not disable it. That setting applies only to pads that are held. The destructor parks the switch
+  and releases the pins. A hold stays in effect after a reset (a panic, `esp_restart()` or a wake
+  from deep sleep). The pins keep their levels until a new driver is constructed, or until the
+  application calls `hold_disable()` on them.
 
 ## License
 
