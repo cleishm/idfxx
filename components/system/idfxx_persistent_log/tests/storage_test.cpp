@@ -1191,15 +1191,32 @@ TEST_CASE(
     TEST_ASSERT_TRUE(pl::try_clear().has_value());
     const auto expected = padded_texts("pl rc", 100);
     append_padded("pl rc", 100);
+    // The first entry whose text starts after the bytes that the reader's buffer holds.
+    const std::string all = read_all();
+    size_t unread = 0;
+    while (all.find(expected[unread]) <= pl::entry_buffer_size) {
+        ++unread;
+    }
     auto r = pl::try_read();
     TEST_ASSERT_TRUE(r.has_value());
-    // The first call fills the reader's buffer. The entries written next recycle the oldest
-    // sectors, including the one that the reader has read up to, but not the head sector that
-    // the reader ends in.
+    // The first call fills the reader's buffer. New entries are then written, ten at a time,
+    // until the sector that holds the unread entry is recycled. As a result, the new entries
+    // recycle the sector that the reader has read up to. Each stamp holds the time since boot, so
+    // the number of new entries that this takes depends on when the test runs.
     pl::entry e;
     TEST_ASSERT_TRUE(r->try_next(e).value_or(false));
     std::vector<copied> got{{e.stamped(), std::string(e.text())}};
-    append_padded("pl new", 100);
+    const auto added = padded_texts("pl new", 200);
+    size_t next = 0;
+    while (read_all().find(expected[unread]) != std::string::npos) {
+        TEST_ASSERT_TRUE(next < added.size());
+        for (size_t i = 0; i < 10; ++i) {
+            pl::append(added[next++]);
+        }
+        TEST_ASSERT_TRUE(pl::try_flush().has_value());
+    }
+    // The new entries don't reach the head sector that the reader ends in.
+    TEST_ASSERT_TRUE(read_all().find(expected.back()) != std::string::npos);
     for (const auto& c : copy_entries(*r)) {
         got.push_back(c);
     }
