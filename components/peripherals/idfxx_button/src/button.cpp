@@ -177,7 +177,10 @@ result<button> button::make(config cfg) {
             return error(sr.error());
         }
     } else {
-        ctx->cfg.pin->set_intr_type(gpio::intr_type::anyedge);
+        // Adding the ISR handler enables the pin interrupt. The interrupt type stays `disable`
+        // until the interrupt is disabled again, so that no edge starts the timer before the
+        // first poll below.
+        ctx->cfg.pin->set_intr_type(gpio::intr_type::disable);
 
         auto ih = ctx->cfg.pin->try_isr_handler_add(&button_isr_handler, ctx);
         if (!ih) {
@@ -188,7 +191,19 @@ result<button> button::make(config cfg) {
         }
         ctx->isr_handle = gpio::unique_isr_handle(std::move(*ih));
 
-        ctx->cfg.pin->intr_enable();
+        ctx->cfg.pin->intr_disable();
+        ctx->cfg.pin->set_intr_type(gpio::intr_type::anyedge);
+
+        // Poll once now, so that a pin that is already at the pressed level reports `pressed`.
+        // The timer callback enables the interrupt when the pin is released, or monitors the
+        // press until the release.
+        auto sr = ctx->tmr->try_start_once(std::chrono::microseconds{0});
+        if (!sr) {
+            auto msg = sr.error().message();
+            ESP_LOGD(TAG, "Failed to start timer: %s", msg.c_str());
+            delete ctx;
+            return error(sr.error());
+        }
     }
 
     return button(ctx);
