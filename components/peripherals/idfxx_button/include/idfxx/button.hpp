@@ -47,6 +47,10 @@ public:
      * Interrupt mode requires the GPIO ISR service to be installed first. If it is
      * installed with `intr_flag::iram`, enable CONFIG_GPIO_CTRL_FUNC_IN_IRAM so the
      * button's interrupt handler stays IRAM-safe.
+     *
+     * In both modes, the button reads the pin when it is made. If the pin is already at
+     * `pressed_level`, the button reports `pressed` and then the other events of the press.
+     * The callback can receive `pressed` before `make()` or the constructor returns.
      */
     enum class mode : int {
         poll = 0,      ///< Periodic timer polling (default)

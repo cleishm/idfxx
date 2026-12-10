@@ -144,12 +144,16 @@ Error codes from `idfxx::errc`:
 - **Callback context**: Callbacks are invoked from a timer task context. They must not block or call
   back into the button API.
 - **Exceptions in callbacks**: With exceptions enabled, an exception thrown by the callback is
-  logged and otherwise ignored. The button keeps tracking its state and reporting later events
+  logged and otherwise ignored. The button keeps tracking its state and reporting later events.
 - **Autorepeat vs long press**: These modes are mutually exclusive. When autorepeat is enabled, long
   and extended press detection are disabled.
 - **Extended press**: A press held beyond `extended_press_time` reports
   `pressed -> long_press -> extended_press -> released`. A press released between the two thresholds
   reports `pressed -> long_press -> released`. Neither reports `clicked`.
+- **Pressed at creation**: In both modes, the button reads the pin when it is made. If the pin is
+  already at `pressed_level`, the button reports `pressed` and then the other events of the press,
+  as for a press that starts later. The callback can receive `pressed` before `make()` or the
+  constructor returns.
 - **Interrupt mode**: When using `mode::interrupt`, the GPIO ISR service must be installed before
   creating the button (via `idfxx::gpio::install_isr_service()`). If it is installed with
   `intr_flag::iram`, enable `CONFIG_GPIO_CTRL_FUNC_IN_IRAM` so the button's interrupt handler stays

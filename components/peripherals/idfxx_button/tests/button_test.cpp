@@ -4,9 +4,16 @@
 // Unit tests for idfxx button
 // Uses ESP-IDF Unity test framework with compile-time static_asserts
 
+#include "test_cleanup.hpp"
 #include <idfxx/button>
 #include <unity.h>
 
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <type_traits>
 
 using namespace idfxx;
@@ -150,6 +157,139 @@ TEST_CASE("button destructor cleanup", "[idfxx][button][hw]") {
         // Button goes out of scope here and should be cleaned up
     }
     // If the destructor didn't work properly, we'd likely see issues in subsequent tests
+}
+
+// =============================================================================
+// Pin already at the pressed level when the button is made
+// =============================================================================
+
+namespace {
+
+// Records the events that a button reports, in order. The button calls the callback from the
+// timer task, and the test reads the events from its own task.
+struct event_log {
+    std::array<button::event_type, 8> events{};
+    std::atomic<size_t> count{0};
+
+    void add(button::event_type event) {
+        auto i = count.load();
+        if (i < events.size()) {
+            events[i] = event;
+        }
+        count.store(i + 1);
+    }
+};
+
+// A failed assertion longjmps out of the test, and the test's own uninstall does not run.
+// release_isr_service() runs after every test that installs the service.
+bool& isr_service_installed() {
+    static bool installed = false;
+    return installed;
+}
+
+void release_isr_service() {
+    if (isr_service_installed()) {
+        isr_service_installed() = false;
+        gpio::uninstall_isr_service();
+    }
+}
+
+void install_isr_service() {
+    idfxx::test::run_after_each_test(&release_isr_service);
+    TEST_ASSERT_TRUE(gpio::try_install_isr_service().has_value());
+    isr_service_installed() = true;
+}
+
+// Makes a button on a pin that its pulldown holds low, and records the events that the button
+// reports in the first 300 ms. The button's long press time is 100 ms. With `pressed_level` low,
+// the pin is pressed when the button is made. With `pressed_level` high, it is released.
+void record_events_on_low_pin(button::mode mode, gpio::level pressed_level, event_log& log) {
+    gpio pin = gpio_4;
+    TEST_ASSERT_TRUE(pin.try_set_direction(gpio::mode::input).has_value());
+    TEST_ASSERT_TRUE(pin.try_set_pull_mode(gpio::pull_mode::pulldown).has_value());
+    vTaskDelay(pdMS_TO_TICKS(10));
+    TEST_ASSERT_EQUAL(gpio::level::low, pin.get_level());
+
+    auto btn = button::make({
+        .pin = pin,
+        .mode = mode,
+        .pressed_level = pressed_level,
+        .enable_pull = false,
+        .long_press_time = std::chrono::milliseconds{100},
+        .callback = [&log](button::event_type event) { log.add(event); },
+    });
+    TEST_ASSERT_TRUE(btn.has_value());
+    vTaskDelay(pdMS_TO_TICKS(300));
+}
+
+void assert_pressed_then_long_press(const event_log& log) {
+    TEST_ASSERT_EQUAL(2, log.count.load());
+    TEST_ASSERT_EQUAL(button::event_type::pressed, log.events[0]);
+    TEST_ASSERT_EQUAL(button::event_type::long_press, log.events[1]);
+}
+
+} // namespace
+
+TEST_CASE("button in poll mode reports a press held when it is made", "[idfxx][button]") {
+    event_log log;
+    record_events_on_low_pin(button::mode::poll, gpio::level::low, log);
+    assert_pressed_then_long_press(log);
+}
+
+TEST_CASE("button in interrupt mode reports a press held when it is made", "[idfxx][button]") {
+    install_isr_service();
+    event_log log;
+    record_events_on_low_pin(button::mode::interrupt, gpio::level::low, log);
+    assert_pressed_then_long_press(log);
+}
+
+TEST_CASE("button in interrupt mode reports nothing for a released pin", "[idfxx][button]") {
+    install_isr_service();
+    event_log log;
+    record_events_on_low_pin(button::mode::interrupt, gpio::level::high, log);
+    TEST_ASSERT_EQUAL(0, log.count.load());
+}
+
+// QEMU does not read back the level that a pin drives, so this test needs hardware.
+TEST_CASE("button in interrupt mode made released reports a later press", "[idfxx][button][hw]") {
+    install_isr_service();
+    event_log log;
+    gpio pin = gpio_4;
+    TEST_ASSERT_TRUE(pin.try_set_direction(gpio::mode::input).has_value());
+    TEST_ASSERT_TRUE(pin.try_set_pull_mode(gpio::pull_mode::pulldown).has_value());
+    vTaskDelay(pdMS_TO_TICKS(10));
+
+    // An assertion longjmps past destructors, so the test asserts only after the button is gone.
+    bool made = false;
+    size_t count_before_press = 0;
+    {
+        auto btn = button::make({
+            .pin = pin,
+            .mode = button::mode::interrupt,
+            .pressed_level = gpio::level::high,
+            .enable_pull = false,
+            .callback = [&log](button::event_type event) { log.add(event); },
+        });
+        made = btn.has_value();
+        vTaskDelay(pdMS_TO_TICKS(50));
+        count_before_press = log.count.load();
+
+        // Drive the pin from its own output to press and release the button.
+        pin.set_level(gpio::level::low);
+        (void)pin.try_set_direction(gpio::mode::input_output);
+        pin.set_level(gpio::level::high);
+        vTaskDelay(pdMS_TO_TICKS(150));
+        pin.set_level(gpio::level::low);
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    TEST_ASSERT_TRUE(pin.try_set_direction(gpio::mode::input).has_value());
+
+    TEST_ASSERT_TRUE(made);
+    TEST_ASSERT_EQUAL(0, count_before_press);
+    TEST_ASSERT_EQUAL(3, log.count.load());
+    TEST_ASSERT_EQUAL(button::event_type::pressed, log.events[0]);
+    TEST_ASSERT_EQUAL(button::event_type::released, log.events[1]);
+    TEST_ASSERT_EQUAL(button::event_type::clicked, log.events[2]);
 }
 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
