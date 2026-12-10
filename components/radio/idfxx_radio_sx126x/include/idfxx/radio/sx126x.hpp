@@ -223,9 +223,23 @@ public:
         quanta::frequency::hertz clock_speed{10'000'000};
         /// Use DIO2 as the antenna T/R switch.
         bool dio2_as_rf_switch = true;
-        /// Optional external RF-switch RX-enable pin, or nc() if unused.
+        /// Optional external RF-switch RX-enable pin, or nc() if unused. The
+        /// driver drives it high while the chip receives or scans, and low
+        /// otherwise. See @ref txen for how the driver holds the pin.
         idfxx::gpio rxen = gpio::nc();
-        /// Optional external RF-switch TX-enable pin, or nc() if unused.
+        /// Optional external RF-switch TX-enable pin, or nc() if unused. The
+        /// driver drives it high while the chip transmits, and low otherwise.
+        ///
+        /// The driver holds the rxen and txen pins at their levels in every
+        /// mode except transmit. As a result, the pins keep their levels when
+        /// the host enters deep sleep. For example, a chip that listens with
+        /// @ref lora_transceiver::start_listening keeps its RF path while the
+        /// host sleeps. On targets where a digital pad keeps its hold through
+        /// deep sleep only with the deep-sleep hold of digital pads enabled
+        /// (esp32, esp32s2, esp32s3, esp32c3), the driver calls
+        /// gpio::deep_sleep_hold_enable() and does not disable it. That
+        /// setting applies only to pads that are held. The destructor parks
+        /// the switch and releases the pins.
         idfxx::gpio txen = gpio::nc();
         /// Optional TCXO. Leave unset for a crystal.
         std::optional<tcxo_config> tcxo = std::nullopt;
@@ -248,7 +262,9 @@ public:
         /// applied. For example, the chip may have been duty-cycle listening
         /// while the host was in deep sleep. Use @ref try_adopt_pending after
         /// construction to recover a packet that the chip received while no
-        /// driver was running.
+        /// driver was running. The rxen and txen pins keep the levels that the
+        /// previous driver held through the deep sleep until the first mode
+        /// change.
         bool warm_start = false;
         /// Event loop to post radio events on. nullptr disables posting.
         event_loop* loop = nullptr;

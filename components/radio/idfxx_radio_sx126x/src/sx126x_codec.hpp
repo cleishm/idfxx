@@ -246,4 +246,34 @@ struct image_cal_band {
     return {0xE1, 0xE9}; // 902–928 MHz
 }
 
+// =============================================================================
+// External RF switch
+// =============================================================================
+
+/// The levels of the external RF-switch pins (config rxen/txen) for one chip
+/// mode, and whether the driver holds the pins at those levels.
+struct rf_switch_state {
+    bool rxen; ///< rxen is driven high.
+    bool txen; ///< txen is driven high.
+    bool hold; ///< The pins are held, so that they keep their levels through a deep sleep.
+};
+
+/// Returns the RF-switch pin state for `mode`. tx asserts txen. rx and cad
+/// assert rxen. Every other mode drives both pins low (antenna parked). The
+/// pins are held in every mode except tx. A chip that receives on its own
+/// while the host is in deep sleep then keeps its RF path, and a parked switch
+/// stays parked. A transmit is never held, so that a reset during a transmit
+/// does not leave txen asserted.
+[[nodiscard]] constexpr rf_switch_state rf_switch_for(chip_mode mode) noexcept {
+    switch (mode) {
+    case chip_mode::tx:
+        return {.rxen = false, .txen = true, .hold = false};
+    case chip_mode::rx:
+    case chip_mode::cad:
+        return {.rxen = true, .txen = false, .hold = true};
+    default:
+        return {.rxen = false, .txen = false, .hold = true};
+    }
+}
+
 } // namespace idfxx::radio::sx126x_internal
