@@ -192,6 +192,11 @@ idfxx::result<void> send_this_boot() {
     if (!status) {
         return idfxx::error(status.error());
     }
+    // The count 0 means that the count isn't known. Entries with the count 0 can come from other
+    // boots.
+    if (status->boot == 0) {
+        return {};
+    }
     auto reader = idfxx::persistent_log::try_read();
     if (!reader) {
         return idfxx::error(reader.error());
@@ -238,7 +243,7 @@ idfxx::result<void> send_this_boot() {
 | `read_faults()` → `fault_reader` | Steps through the stored faults, oldest first: each fault's header, then its context, either one entry at a time or as text. `for (const auto& f : faults)` or `next(f)` reads the faults. `for (const auto& e : faults.context())` or `next_context(e)` reads a context's entries, and `next_context_text(out)` reads it as text. |
 | `clear_faults()`, `fault_count()` | `clear_faults()` forgets the stored faults and the suppressed kinds. `fault_count()` returns the number of stored faults, which the log keeps in memory. |
 | `status()` → `log_status` | Returns the boot and wake counts, the sizes of the log, the fault slots and the RTC ring, the bytes waiting in RTC memory, the number of stored faults, and the counts of bytes written to flash, bytes lost and failed writes. |
-| `fault` | A fault read from storage: `sequence()`, `kind()`, `caused_reset()`, `detail()`, `boot()`, `wake()`, `wall_time()`, `uptime()`, `version()`, `elf_sha256()`, `task()`, `exception_pc()`, `frames()`, `damaged()`, `context_size()`. `boot()`, `wake()` and `uptime()` return `std::optional`, which is empty only for a reset fault whose value isn't known. |
+| `fault` | A fault read from storage: `sequence()`, `kind()`, `caused_reset()`, `detail()`, `boot()`, `wake()`, `wall_time()`, `uptime()`, `version()`, `elf_sha256()`, `task()`, `exception_pc()`, `frames()`, `damaged()`, `context_size()`. `boot()`, `wake()` and `uptime()` return `std::optional`, which is empty when the value isn't known. |
 | `std::format("{}", f)` | A `fault` as one line, at most `max_fault_line_size` characters. |
 | `config` | Storage, boot count (by default, the log counts the boots itself), wall clock, writer, capture and fault slots. |
 | `writer_config` | The writer task's interval, wake threshold, stack and priority. |
@@ -291,14 +296,19 @@ as it was written is listed with `damaged()` set.
   ```
 
 - **The log counts the boots.** Without `config::boot_count`, the boot count is one more than the
-  boot count of the newest stamped entry in the log, or 1 when the log holds no stamped entry.
-  `start()` looks for that entry first in RTC memory, and then in flash. A wake from deep sleep
-  and a later start in the same boot keep the count. A boot whose entries are all lost does not
-  advance the count. For example, when a boot loses power before a flush writes its lines to
-  flash, the next boot has the same count. After `clear()`, the next boot that isn't a wake from
-  deep sleep has the count 1, unless the log keeps an entry that was logged after the clear. For a
-  count that never repeats, the app passes its own count in `config::boot_count`, for example from
-  NVS.
+  boot count of the newest stamped entry in the log whose count isn't 0, or 1 when the log holds
+  no such entry. `start()` looks for that entry first in RTC memory, and then in flash. A wake
+  from deep sleep and a later start in the same boot keep the count. A boot whose entries are all
+  lost does not advance the count. For example, when a boot loses power before a flush writes its
+  lines to flash, the next boot has the same count. After `clear()`, the next boot that isn't a
+  wake from deep sleep has the count 1, unless the log keeps an entry that was logged after the
+  clear. For a count that never repeats, the app passes its own count in `config::boot_count`, for
+  example from NVS.
+- **The boot count 0 means that the count isn't known.** If a read of flash fails while `start()`
+  looks for the newest stamped entry, `start()` logs a warning and starts the log with the count
+  0. `status().boot` is then 0. The count stays 0 until a reset that isn't a wake from deep sleep.
+  The faults of the boot have no boot count or wake count. The next boot skips the entries with
+  the count 0 when it finds its count.
 - **Don't log secrets.** The log stores text exactly as it receives it, unless the capture filter
   (`capture_config::filter`) drops or changes it. Don't pass passwords, keys or other secrets to
   `append()`, because the filter does not receive its text. If a captured line may hold a secret,

@@ -2376,7 +2376,7 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "persistent_log start fails when a read fails while it finds the boot count",
+    "persistent_log start counts 0 when a read fails while it finds the boot count",
     "[persistent_log]"
 ) {
     use_fake();
@@ -2387,18 +2387,53 @@ TEST_CASE(
     }
     auto ram = ram_with(text, 16);
     lose_rtc();
-    s_fake.reason = reset_reason::power_on;
-    internal::rearm_reset();
+    start_after(reset_reason::power_on, failing_count_config(ram));
+    TEST_ASSERT_EQUAL_UINT32(0, status_now().boot);
+    pl::append("pl before the wake");
+    // A wake from deep sleep keeps the count 0. Flash now reads, so a start that found the count
+    // again would take 6.
+    start_after(reset_reason::deep_sleep, found_count_config(ram));
+    TEST_ASSERT_EQUAL_UINT32(0, status_now().boot);
+    TEST_ASSERT_EQUAL_UINT32(1, status_now().wake);
+    pl::append("pl after the wake");
+    // A later reset that isn't a wake from deep sleep skips the entries with the count 0, and
+    // counts on from the newest count that is known.
+    start_after(reset_reason::software, found_count_config(ram));
+    TEST_ASSERT_EQUAL_UINT32(6, status_now().boot);
+    const std::string all = read_all();
+    TEST_ASSERT_TRUE(line_ending(all, "pl before the wake").starts_with("0.0 "));
+    TEST_ASSERT_TRUE(line_ending(all, "pl after the wake").starts_with("0.1 "));
+    // With a given count, start doesn't read back, and takes the count.
     auto c = failing_count_config(ram);
-    auto started = pl::try_start(std::move(c));
-    TEST_ASSERT_FALSE(started.has_value());
-    TEST_ASSERT_TRUE(started.error() == idfxx::errc::fail);
-    TEST_ASSERT_FALSE(pl::started());
-    // With a given count, start doesn't read back, and the log starts.
-    c = failing_count_config(ram);
     c.boot_count = 9;
-    TEST_ASSERT_TRUE(pl::try_start(std::move(c)).has_value());
+    start_after(reset_reason::software, std::move(c));
     TEST_ASSERT_EQUAL_UINT32(9, status_now().boot);
+}
+
+TEST_CASE("persistent_log start skips entries with the boot count 0", "[persistent_log]") {
+    use_fake();
+    // The ring's newest stamped entry has the count 0, so the count comes from flash.
+    lose_rtc("0.0 +1 - pl count not known in the ring\n");
+    auto ram = ram_with("5.0 +1 - pl in flash\n0.0 +1 - pl count not known in flash\n");
+    start_after(reset_reason::software, found_count_config(ram));
+    TEST_ASSERT_EQUAL_UINT32(6, status_now().boot);
+}
+
+TEST_CASE(
+    "persistent_log records no boot count for a fault when the count is 0",
+    "[persistent_log]"
+) {
+    start_clean();
+    auto ram = std::make_shared<pl::ram_sector_store>(8, 1024);
+    auto c = reset_config();
+    c.storage = std::make_unique<shared_store>(ram);
+    c.faults = pl::fault_config{.slot_size = 1024, .slot_count = 2};
+    c.boot_count = 0;
+    start_after(reset_reason::deep_sleep, std::move(c));
+    TEST_ASSERT_TRUE(pl::try_record_fault("pl_k").value_or(false));
+    const pl::fault f = only_fault("pl_k");
+    TEST_ASSERT_FALSE(f.boot().has_value());
+    TEST_ASSERT_FALSE(f.wake().has_value());
 }
 
 TEST_CASE(
@@ -2407,7 +2442,8 @@ TEST_CASE(
 ) {
     use_fake();
     // The newest entry is stamped, and the head is several sectors after the first. Reads of the
-    // first sector fail, so the start succeeds only if it reads back no further than the end.
+    // first sector fail, so the start finds the count only if it reads back no further than the
+    // end.
     // The sectors that it reads don't begin at the log's start, so they begin partway through a
     // line.
     std::string text = "5.0 +1 - pl oldest\n";
@@ -2427,7 +2463,7 @@ TEST_CASE(
 ) {
     use_fake();
     // The newest entry is stamped and is wholly in the head sector. Reads of every sector before
-    // the head sector fail, so the start succeeds only if it reads no sector but the newest.
+    // the head sector fail, so the start finds the count only if it reads no sector but the newest.
     auto ram = std::make_shared<pl::ram_sector_store>(16, 1024);
     uint32_t head = 0;
     {

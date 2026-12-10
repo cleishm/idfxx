@@ -615,10 +615,12 @@ valid, it sets `wake`, `has_boot` and `boot` to 0. Then each start finds the boo
 
 - When the app passes a boot count, the device uses it.
 - Otherwise, when `has_boot` is 1, the device uses `boot`.
-- Otherwise, the device finds the newest stamped entry, first in the ring and then in the log
-  region, and uses its boot count plus 1. When neither holds a stamped entry, the count is 1. The
-  device does this right after it handles the flush record, before it appends anything to the log
-  region.
+- Otherwise, the device finds the newest stamped entry whose boot count isn't 0, first in the ring
+  and then in the log region, and uses its boot count plus 1. When neither holds such an entry,
+  the count is 1. When a read of the log region fails, the count is 0. The device does this right
+  after it handles the flush record, before it appends anything to the log region.
+
+The boot count 0 means that the count isn't known.
 
 The device then sets `has_boot` to 1 and `boot` to the count. As a result, a later start in the
 same boot, and a start after a wake from deep sleep, use the same count.
