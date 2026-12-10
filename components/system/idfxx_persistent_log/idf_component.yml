@@ -1,4 +1,4 @@
-version: "0.1.0"
+version: "0.2.0"
 description: "A log in flash that keeps ESP-IDF's warnings and errors, the app's lines and its faults across resets"
 url: "https://github.com/cleishm/idfxx/tree/main/components/system/idfxx_persistent_log"
 repository: "https://github.com/cleishm/idfxx.git"

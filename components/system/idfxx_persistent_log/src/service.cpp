@@ -233,7 +233,8 @@ std::optional<fault_store> s_faults;
 // Incremented at each stop, so that readers created before the stop can't read any more.
 uint32_t s_generation = 0;
 // Where a flush copies the ring. It is in internal RAM, because flash writes run with the cache
-// off.
+// off. Before the log is published, start also copies the ring's entries into it to find the boot
+// count (see newest_ring_boot()).
 char s_flush_buffer[ring_size];
 // Where a flush formats the line that counts the bytes lost before the flush. It is in internal RAM
 // for the same reason. The line is never formatted in s_flush_buffer, which has room only for the
@@ -927,6 +928,140 @@ void register_sleep_hook() {
     disarm_flush();
 }
 
+// Returns the boot count in the stamp at the start of @p line, or std::nullopt when the line
+// doesn't start with a stamp. Only the first max_prefix_size bytes of the line are read. It is
+// never inlined, so that the entry that it parses is not in its callers' frames.
+[[gnu::noinline]] std::optional<uint32_t> stamped_boot(std::string_view line) noexcept {
+    const entry e =
+        detail::entry_access::parsed(line.substr(0, std::min(line.find('\n'), max_prefix_size)));
+    if (!e.stamped()) {
+        return std::nullopt;
+    }
+    return e.boot();
+}
+
+// Takes the start of each line from text that is passed in pieces, and keeps the boot count of the
+// last line that starts with a stamp. An entry's first line starts with its stamp, and its other
+// lines start with a tab, so this is the boot count of the last stamped entry. The start of a line
+// may span pieces, so its first max_prefix_size bytes are collected in a buffer of its own.
+class stamp_finder {
+public:
+    // Starts again, before text that may begin partway through a line. The fields are set one by
+    // one, because an assignment from a new object can make a temporary on the stack.
+    void reset() noexcept {
+        _size = 0;
+        _taking = false;
+        _boot.reset();
+    }
+
+    // Passes the next piece of the text. @p at_line is true when the piece's first byte begins a
+    // line.
+    void add(std::string_view piece, bool at_line) noexcept {
+        if (at_line) {
+            _start_line();
+        }
+        for (const char c : piece) {
+            if (c == '\n') {
+                _start_line();
+            } else if (_taking && _size < max_prefix_size) {
+                _prefix[_size++] = c;
+            }
+        }
+    }
+
+    // Ends the text, and returns the boot count of the last stamped entry, or std::nullopt when no
+    // entry was stamped.
+    [[nodiscard]] std::optional<uint32_t> newest() noexcept {
+        if (_taking) {
+            _check();
+        }
+        return _boot;
+    }
+
+private:
+    // Checks the line that is being taken, if any, and starts to take the next line.
+    void _start_line() noexcept {
+        if (_taking) {
+            _check();
+        }
+        _taking = true;
+        _size = 0;
+    }
+
+    // Parses the start of the line that is being taken.
+    void _check() noexcept {
+        if (const auto boot = stamped_boot({_prefix, _size})) {
+            _boot = boot;
+        }
+    }
+
+    char _prefix[max_prefix_size];
+    size_t _size = 0;
+    // A line's start was seen, so the bytes collected begin the line.
+    bool _taking = false;
+    std::optional<uint32_t> _boot;
+};
+
+// It is static rather than on the stack, because start's stack is small and the finder holds the
+// start of a line. Use it with s_flash held.
+stamp_finder s_stamps;
+
+// Returns the boot count of the newest stamped entry in the ring, or std::nullopt when the ring
+// holds none. It copies the ring's whole entries into s_flush_buffer, and passes them to s_stamps.
+// Call it with s_flash held, before the log is published. It is never inlined, so that its locals
+// are not in open_flash's frame.
+[[gnu::noinline]] std::optional<uint32_t> newest_ring_boot() noexcept {
+    // The text begins at the start of an entry.
+    const std::string_view text = copy_newest_in_memory(s_flush_buffer);
+    s_stamps.reset();
+    s_stamps.add(text, true);
+    return s_stamps.newest();
+}
+
+// Sets s_boot to the boot count of this start, and keeps the count in the wake record. The count
+// is @p given, when it holds one. Otherwise, it is the count that the wake record holds: the count
+// of an earlier start in this boot, or in the boot before a wake from deep sleep. Otherwise, it is
+// one more than the boot count of the newest stamped entry, in the ring and then in @p log, or 1
+// when neither holds one. In @p log, it first reads the newest sector that holds text. When that
+// sector holds no stamped entry, it reads the sectors at the end that hold a sector's worth of
+// text. Each time that it finds no stamped entry, it reads back twice as far, until it has read the
+// whole log. @p sector_size and @p size are the geometry of the log's range. It reads through
+// flash_log::try_visit_back(), which uses less stack than flash_log::try_read_tail(), because
+// start's stack is small and these reads run on it. Call it with s_flash held, after
+// recover_flush() and before anything is appended to the log. It is never inlined, so that its
+// locals are not in open_flash's frame.
+[[gnu::noinline]] idfxx::result<void>
+take_boot(std::optional<uint32_t> given, const flash_log& log, size_t sector_size, size_t size) {
+    if (given) {
+        s_boot = *given;
+    } else if (s_rtc.wake.has_boot != 0) {
+        s_boot = s_rtc.wake.boot;
+    } else {
+        // The ring's text is newer than the text in flash.
+        std::optional<uint32_t> newest = newest_ring_boot();
+        // The first read wants no text, so it reads only the newest sector that holds text.
+        for (size_t want = 0; !newest;) {
+            s_stamps.reset();
+            auto read = log.try_visit_back(want, [](std::string_view piece, bool at_line) {
+                s_stamps.add(piece, at_line);
+            });
+            if (!read) {
+                return read;
+            }
+            newest = s_stamps.newest();
+            if (want >= size) {
+                break;
+            }
+            want = want == 0 ? sector_size : std::min(want * 2, size);
+        }
+        s_boot = newest ? *newest + 1 : 1;
+    }
+    s_rtc.wake.has_boot = 1;
+    s_rtc.wake.boot = s_boot;
+    internal::seal(s_rtc.wake);
+    return {};
+}
+
 // Opens the stores, the log and the fault store, and takes the store from @p cfg. Call it with
 // s_lifecycle held and start_undo armed. If this function fails, start_undo closes what it left
 // open.
@@ -986,6 +1121,12 @@ void register_sleep_hook() {
     // This counts the text at the log's end, so it comes before anything is appended to the log.
     // The newline below that ends a line left open is such an append.
     recover_flush(*opened, sector_size, log_bytes);
+    // The boot count may come from the newest entry that an earlier boot kept, so it is taken
+    // before anything is appended to the log. A flush that has waited for the lock stamps lines
+    // with it.
+    if (auto boot = take_boot(cfg.boot_count, *opened, sector_size, log_bytes); !boot) {
+        return boot;
+    }
     if (cfg.faults) {
         if (auto faults = open_faults(cfg.faults->slot_size, log_sectors, fault_sectors); !faults) {
             return faults;
@@ -1002,7 +1143,6 @@ void register_sleep_hook() {
     }
     // These are set before the log is published, because a flush that has waited for the lock
     // stamps lines with them.
-    s_boot = cfg.boot_count;
     s_wake = s_rtc.wake.wake;
     s_wall_clock = cfg.wall_clock;
     s_log.emplace(std::move(*opened));
@@ -2088,6 +2228,11 @@ void internal::check_rtc(bool deep_sleep_wake) noexcept {
     (void)keep_or_reset(s_rtc.flush);
     const bool woke = keep_or_reset(s_rtc.wake) && deep_sleep_wake;
     s_rtc.wake.wake = woke ? s_rtc.wake.wake + 1 : 0;
+    // The boot count is kept only through deep sleep. After any other reset, start finds it again.
+    if (!woke) {
+        s_rtc.wake.has_boot = 0;
+        s_rtc.wake.boot = 0;
+    }
     internal::seal(s_rtc.wake);
     // The counts cover the same boot as the wake count, so they are cleared with it. The ring is
     // kept, so this boot's counts include the lines and the loss that a reset leaves in it.

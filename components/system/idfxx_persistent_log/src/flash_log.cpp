@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <string_view>
+#include <utility>
 
 namespace idfxx::persistent_log {
 
@@ -312,6 +314,51 @@ idfxx::result<bool> find_ends_in_line(
         return idfxx::error(walked.error());
     }
     return open;
+}
+
+// Passes the text of a sector's good records to @p visit, in pieces, through @p scratch. Each
+// record's CRC is checked before any of its text is passed. The first piece is passed with
+// @p at_line, which is then cleared. The others are passed with false. A bad record ends the
+// sector's records, and sets @p at_line, because a reader takes the record after it to begin a
+// line.
+idfxx::result<void> visit_sector(
+    const sector_store& store,
+    size_t sector,
+    std::span<std::byte> scratch,
+    bool& at_line,
+    idfxx::detail::function_ref<void(std::string_view, bool)> visit
+) {
+    const size_t sector_size = store.sector_size();
+    for (size_t offset = sector_header_size; offset < sector_size;) {
+        auto rec = check_record(store, sector, offset, scratch);
+        if (!rec) {
+            return idfxx::error(rec.error());
+        }
+        if (rec->kind != record_kind::good) {
+            at_line = at_line || rec->kind == record_kind::bad;
+            return {};
+        }
+        // The record is read again from its start, in pieces of the scratch buffer's size. Each
+        // piece starts at a whole block, because that size is a whole number of blocks. The
+        // record's header is left out of the first piece.
+        size_t at = sector * sector_size + offset;
+        size_t skip = record_header_size;
+        for (size_t left = record_header_size + rec->length; left > 0;) {
+            const size_t n = std::min(left, scratch.size());
+            if (auto r = store.try_read(at, scratch.first(n)); !r) {
+                return idfxx::error(r.error());
+            }
+            visit(
+                std::string_view(reinterpret_cast<const char*>(scratch.data()) + skip, n - skip),
+                std::exchange(at_line, false)
+            );
+            skip = 0;
+            at += n;
+            left -= n;
+        }
+        offset += record_span(rec->length);
+    }
+    return {};
 }
 
 } // namespace
@@ -675,29 +722,36 @@ idfxx::result<flash_log::reader> flash_log::try_read() const {
 
 idfxx::result<flash_log::chain> flash_log::_tail_chain(size_t want) const {
     // Walk back from the head, as read() does, until the sectors hold more than the bytes wanted.
+    // The walk is the one that walk_chain() makes, written out, because start finds its boot count
+    // through here (see try_visit_back()). Start's stack is small, and walk_chain() and its
+    // visitor would add two frames to it.
     chain c{.first = _head, .first_seq = _seq};
     size_t total = 0;
-    auto walked = walk_chain(
-        *_store,
-        _head,
-        _seq,
-        walk::back,
-        [&](uint32_t sector, const sector_header& h) -> idfxx::result<bool> {
-            auto scanned = scan_sector(*_store, sector, false, _scan_buffer());
-            if (!scanned) {
-                return idfxx::error(scanned.error());
-            }
-            c.first = sector;
-            c.first_seq = h.seq;
-            total += scanned->text;
-            c.starts = (h.flags & flag_start) != 0;
-            return !c.starts && total <= want;
+    uint32_t sector = _head;
+    uint32_t seq = _seq;
+    while (c.sectors < _sectors) {
+        auto h = read_header(*_store, sector);
+        if (!h) {
+            return idfxx::error(h.error());
         }
-    );
-    if (!walked) {
-        return idfxx::error(walked.error());
+        if (!h->valid || h->seq != seq) {
+            break;
+        }
+        auto scanned = scan_sector(*_store, sector, false, _scan_buffer());
+        if (!scanned) {
+            return idfxx::error(scanned.error());
+        }
+        c.first = sector;
+        c.first_seq = seq;
+        ++c.sectors;
+        total += scanned->text;
+        c.starts = (h->flags & flag_start) != 0;
+        if (c.starts || total > want) {
+            break;
+        }
+        sector = static_cast<uint32_t>((sector + _sectors - 1) % _sectors);
+        --seq;
     }
-    c.sectors = *walked;
     return c;
 }
 
@@ -848,6 +902,30 @@ flash_log::try_read_newest(size_t count, size_t largest, std::span<char> scratch
         r._recheck = true;
         return r;
     }
+}
+
+idfxx::result<void> flash_log::try_visit_back(
+    size_t want,
+    idfxx::detail::function_ref<void(std::string_view, bool)> visit
+) const {
+    if (!_has_head) {
+        return {};
+    }
+    auto c = _tail_chain(want);
+    if (!c) {
+        return idfxx::error(c.error());
+    }
+    // As in try_read(), only a start that clear() made (or the first sector ever written) is known
+    // to begin an entry. The sectors run forward from the first to the head. _tail_chain() read
+    // their headers, and the log can't change during the call, so the headers aren't read again.
+    bool at_line = c->starts;
+    for (size_t i = 0; i < c->sectors; ++i) {
+        const auto sector = static_cast<uint32_t>((c->first + i) % _sectors);
+        if (auto r = visit_sector(*_store, sector, _scan_buffer(), at_line, visit); !r) {
+            return idfxx::error(r.error());
+        }
+    }
+    return {};
 }
 
 idfxx::result<size_t> flash_log::try_tail(std::span<char> out) const {

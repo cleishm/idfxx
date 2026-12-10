@@ -32,6 +32,8 @@ don't fill the slots.
 - **Stamped entries:** each entry records the boot count and wake count when it was logged, the
   time since that boot or wake, and the wall-clock time if the clock is set. The later lines of a
   multi-line message stay in the same entry
+- **Boot count:** the log counts the boots itself, from the newest entry that it kept. The app can
+  pass its own count instead
 - **Power-cut safe flash format:** a power cut loses at most the record being written, and a read
   never returns a partly written line
 - **Faults stored separately:** `record_fault()` stores a fault (kind, detail, firmware version and
@@ -98,8 +100,8 @@ Or add `idfxx_persistent_log` to the `REQUIRES` list in your component's `CMakeL
 #include <format>
 
 extern "C" void app_main() {
-    // Start early, with a boot count that the app keeps (for example, in NVS).
-    idfxx::persistent_log::start({.boot_count = boot_count});
+    // Start early. The log counts the boots itself.
+    idfxx::persistent_log::start();
 
     ESP_LOGW("app", "battery low");                             // captured by default
     idfxx::persistent_log::append("wake reason=timer");         // the app's own line
@@ -165,9 +167,8 @@ is `std::nullopt`, and its `text()` is `"E app: config rejected\n\tssid=home"`.
 ```cpp
 #include <idfxx/persistent_log>
 
-idfxx::result<void> start_log(uint32_t boot_count) {
+idfxx::result<void> start_log() {
     auto started = idfxx::persistent_log::try_start({
-        .boot_count = boot_count,
         // No writer task: lines reach flash only when the app flushes. This suits a device that
         // wakes only briefly.
         .writer = std::nullopt,
@@ -186,7 +187,11 @@ idfxx::result<void> start_log(uint32_t boot_count) {
 }
 
 // Sends the text of the entries that this boot logged, oldest first.
-idfxx::result<void> send_this_boot(uint32_t boot_count) {
+idfxx::result<void> send_this_boot() {
+    auto status = idfxx::persistent_log::try_status();
+    if (!status) {
+        return idfxx::error(status.error());
+    }
     auto reader = idfxx::persistent_log::try_read();
     if (!reader) {
         return idfxx::error(reader.error());
@@ -200,7 +205,7 @@ idfxx::result<void> send_this_boot(uint32_t boot_count) {
         if (!*more) {
             return {};
         }
-        if (e.stamped() && e.boot() == boot_count) {
+        if (e.stamped() && e.boot() == status->boot) {
             send(e.text());
         }
     }
@@ -235,7 +240,7 @@ idfxx::result<void> send_this_boot(uint32_t boot_count) {
 | `status()` → `log_status` | Returns the boot and wake counts, the sizes of the log, the fault slots and the RTC ring, the bytes waiting in RTC memory, the number of stored faults, and the counts of bytes written to flash, bytes lost and failed writes. |
 | `fault` | A fault read from storage: `sequence()`, `kind()`, `caused_reset()`, `detail()`, `boot()`, `wake()`, `wall_time()`, `uptime()`, `version()`, `elf_sha256()`, `task()`, `exception_pc()`, `frames()`, `damaged()`, `context_size()`. `boot()`, `wake()` and `uptime()` return `std::optional`, which is empty only for a reset fault whose value isn't known. |
 | `std::format("{}", f)` | A `fault` as one line, at most `max_fault_line_size` characters. |
-| `config` | Storage, boot count, wall clock, writer, capture and fault slots. |
+| `config` | Storage, boot count (by default, the log counts the boots itself), wall clock, writer, capture and fault slots. |
 | `writer_config` | The writer task's interval, wake threshold, stack and priority. |
 | `capture_config` | The capture level, levels per tag, and the capture filter, which can drop or change each captured line. |
 | `fault_config` | The size and number of fault slots, which use the end of the storage. |
@@ -285,6 +290,15 @@ as it was written is listed with `damaged()` set.
   log,      data, undefined, ,       128K,
   ```
 
+- **The log counts the boots.** Without `config::boot_count`, the boot count is one more than the
+  boot count of the newest stamped entry in the log, or 1 when the log holds no stamped entry.
+  `start()` looks for that entry first in RTC memory, and then in flash. A wake from deep sleep
+  and a later start in the same boot keep the count. A boot whose entries are all lost does not
+  advance the count. For example, when a boot loses power before a flush writes its lines to
+  flash, the next boot has the same count. After `clear()`, the next boot that isn't a wake from
+  deep sleep has the count 1, unless the log keeps an entry that was logged after the clear. For a
+  count that never repeats, the app passes its own count in `config::boot_count`, for example from
+  NVS.
 - **Don't log secrets.** The log stores text exactly as it receives it, unless the capture filter
   (`capture_config::filter`) drops or changes it. Don't pass passwords, keys or other secrets to
   `append()`, because the filter does not receive its text. If a captured line may hold a secret,
@@ -346,7 +360,7 @@ as it was written is listed with `damaged()` set.
   stack in ESP-IDF's default debug build (`-Og`), or 3.1 KiB when built for size (`-Os`), measured
   on esp32s3. ESP-IDF's main task has 3584 bytes by default (`CONFIG_ESP_MAIN_TASK_STACK_SIZE`).
   That is too little at `-Og` and leaves little to spare at `-Os`, so give a task that records
-  faults a larger stack. `start()` uses up to about 3 KiB (`-Og`) or 2.3 KiB (`-Os`), which fits
+  faults a larger stack. `start()` uses up to about 3.1 KiB (`-Og`) or 2.4 KiB (`-Os`), which fits
   in the default. When `start()` finds a reset fault after the scheduler has started, it records
   the fault on a separate short-lived task with a 7 KiB stack, and waits for that task. Recording
   the fault therefore adds nothing to the caller's stack use. If memory for that task can't be

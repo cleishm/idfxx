@@ -5,10 +5,11 @@ then logs a few temperature readings.
 
 ## What it demonstrates
 
-- Starting the log with `idfxx::persistent_log::start()`, with a boot count kept in NVS (in
-  `main/boot_count.hpp`), with capture of log lines at info level, and without fault slots
+- Starting the log with `idfxx::persistent_log::start()`, with capture of log lines at info level,
+  and without fault slots. The log counts the boots itself
 - Printing the log's newest entries with `read_newest()`, a range-based `for` loop and
   `std::println`. `read_newest()` writes the lines that are still in RTC memory to flash first
+- Reading this boot's count with `status()`
 - Logging with an `idfxx::log::logger`. Capture stores these lines in the log
 - Adding a formatted line with `append()`, which stores the line in the log without printing it on
   the console

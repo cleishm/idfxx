@@ -282,7 +282,7 @@ A log entry is a stamp, the entry's text, and a newline:
 
 | Stamp field | Form | Meaning |
 | ----------- | ---- | ------- |
-| `<boot>` | Decimal, u32 | The boot count that the app passes in `config::boot` |
+| `<boot>` | Decimal, u32 | The boot count: the count that the app passes in `config::boot_count`, or the count that the device finds (see the wake record in [RTC memory](#rtc-memory)) |
 | `<wake>` | Decimal, u32 | The number of wakes from deep sleep since the last reset of another kind |
 | `<uptime_ms>` | Decimal, after `+` | Milliseconds since the boot or the deep-sleep wake |
 | `<wall>` | `YYYY-MM-DDTHH:MM:SSZ`, or `-` | The wall-clock time in UTC, to the second. `-` when the clock isn't set or the year is outside 0 to 9999. |
@@ -568,7 +568,7 @@ identity and time records are handled at each boot instead, as described below.
 | RTC record | Magic | Fields, in order |
 | ------ | ----- | ---------------- |
 | Hint | `0x31484C50` (`PLH1`) | `magic`, `has_head` (0 or 1), `sector_size`, `size` (the log region's size in bytes), `sector`, `offset`, `seq`, `crc` |
-| Wake | `0x31574C50` (`PLW1`) | `magic`, `wake` (the wake count), `crc` |
+| Wake | `0x32574C50` (`PLW2`) | `magic`, `wake` (the wake count), `has_boot` (0 or 1), `boot` (the boot count), `crc` |
 | Fault | `0x31464C50` (`PLF1`) | `magic`, `has_core_dump_crc` (0 or 1), `core_dump_crc`, `recording` (0 or 1), `reset_kinds`, the suppressed fault kinds, `crc` |
 | Counter | `0x31434C50` (`PLC1`) | `magic`, `bytes_written_low`, `bytes_written_high`, `dropped_low`, `dropped_high`, `write_failures`, `crc` |
 | Identity | `0x31494C50` (`PLI1`) | `magic`, `boot`, `wake`, `version` (8 words), `elf_sha256` (2 words), `crc` |
@@ -607,6 +607,21 @@ sector size or size, when the sector where the text begins no longer carries `se
 fails. The device then moves nothing, and it counts as lost in `dropped` the bytes of the text
 before `flushed`. It also sets the record to zeros when it resets the ring, and when a clear
 empties the ring. It sets the record to zeros before it resets the ring.
+
+The wake record holds the wake count, and the boot count of the boot. `has_boot` is 1 when `boot`
+holds the boot count, and 0 otherwise. At start, after a wake from deep sleep, the device adds 1 to
+the wake count and keeps `has_boot` and `boot`. After any other reset, or when the record isn't
+valid, it sets `wake`, `has_boot` and `boot` to 0. Then each start finds the boot count:
+
+- When the app passes a boot count, the device uses it.
+- Otherwise, when `has_boot` is 1, the device uses `boot`.
+- Otherwise, the device finds the newest stamped entry, first in the ring and then in the log
+  region, and uses its boot count plus 1. When neither holds a stamped entry, the count is 1. The
+  device does this right after it handles the flush record, before it appends anything to the log
+  region.
+
+The device then sets `has_boot` to 1 and `boot` to the count. As a result, a later start in the
+same boot, and a start after a wake from deep sleep, use the same count.
 
 `recording` is 1 while the device records a fault, and 0 otherwise. `reset_kinds` holds the
 suppressed kinds of the reset faults, one bit for each kind: bit 0 is `panic`, then

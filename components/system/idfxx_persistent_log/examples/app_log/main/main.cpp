@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-#include "boot_count.hpp"
-
 #include <idfxx/log>
 #include <idfxx/persistent_log>
 
@@ -30,10 +28,6 @@ static void print_stored_log() {
 }
 
 extern "C" void app_main() {
-    // Each line in the log has a stamp with the boot count, which shows the boot that logged the
-    // line. The app keeps the count. This example keeps it in NVS.
-    const uint32_t boot = boot_count::next();
-
     // By default, the log stores only warnings and errors. This example sets the capture level to
     // info, so that the log also stores the example's info lines.
     //
@@ -44,11 +38,15 @@ extern "C" void app_main() {
     // The example records no faults, so it starts the log without fault slots (std::nullopt). The
     // log then uses the whole `log` partition for its lines.
     pl::start({
-        .boot_count = boot,
         .capture = pl::capture_config{.level = idfxx::log::level::info},
         .faults = std::nullopt,
     });
     print_stored_log();
+
+    // Each line in the log has a stamp with the boot count, which shows the boot that logged the
+    // line. The log counts the boots itself. The count is 1 on the first boot after the flash is
+    // erased.
+    const uint32_t boot = pl::status().boot;
 
     // The log stores these lines, and the console also prints them.
     logger.info("started on boot {}", boot);

@@ -1,6 +1,6 @@
 dependencies:
   cleishm/idfxx_persistent_log:
-    version: "^0.1.0"
+    version: "^0.2.0"
     override_path: ../../..
   cleishm/idfxx_core:
     version: "^1.4.0"
@@ -8,6 +8,3 @@ dependencies:
   cleishm/idfxx_log:
     version: "^1.1.0"
     override_path: ../../../../../core/idfxx_log
-  cleishm/idfxx_nvs:
-    version: "^2.1.0"
-    override_path: ../../../../../storage/idfxx_nvs

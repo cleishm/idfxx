@@ -45,6 +45,7 @@
 #include "sdkconfig.h"
 #include "sector_store.hpp"
 
+#include <idfxx/detail/function_ref.hpp>
 #include <idfxx/error>
 
 #include <array>
@@ -573,6 +574,62 @@ public:
     [[nodiscard]] idfxx::result<reader>
     try_read_newest(size_t count, size_t largest, std::span<char> scratch) const;
 
+#ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
+    /**
+     * @brief Passes the text at the end of the log to @p visit, oldest first, in pieces.
+     *
+     * It walks back from the head until the sectors hold more than @p want bytes of text, or until
+     * it reaches the log's start, as @ref read_tail does. It then reads these sectors forward, and
+     * passes the text of each good record to @p visit. It checks a record's CRC before it passes
+     * any of the record's text. A record that is torn or fails its CRC ends its sector's records,
+     * as for a @ref reader. Unlike a reader, it ends no line and leaves out no text. Instead, it
+     * tells @p visit where a reader takes a line to begin. It reads through the log's own buffer,
+     * so it uses less stack than @ref read_tail. The log must not be appended to or cleared during
+     * the call.
+     *
+     * @param want  The number of bytes of text to read back from the head, at least.
+     * @param visit Called with each piece of text, which is valid only during the call. Its second
+     *              argument is true when a reader takes the piece's first byte to begin a line.
+     *              That is the first piece when the sectors begin at a start that @ref clear made
+     *              (or the first sector ever written), and the first piece after a torn record.
+     *              Otherwise, it is false, and the first piece may begin partway through a line.
+     *
+     * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
+     * @throws std::system_error with the store's error if a read fails.
+     */
+    void
+    visit_back(size_t want, idfxx::detail::function_ref<void(std::string_view, bool)> visit) const {
+        unwrap(try_visit_back(want, visit));
+    }
+#endif
+
+    /**
+     * @brief Passes the text at the end of the log to @p visit, oldest first, in pieces.
+     *
+     * It walks back from the head until the sectors hold more than @p want bytes of text, or until
+     * it reaches the log's start, as @ref try_read_tail does. It then reads these sectors forward,
+     * and passes the text of each good record to @p visit. It checks a record's CRC before it
+     * passes any of the record's text. A record that is torn or fails its CRC ends its sector's
+     * records, as for a @ref reader. Unlike a reader, it ends no line and leaves out no text.
+     * Instead, it tells @p visit where a reader takes a line to begin. It reads through the log's
+     * own buffer, so it uses less stack than @ref try_read_tail. The log must not be appended to
+     * or cleared during the call.
+     *
+     * @param want  The number of bytes of text to read back from the head, at least.
+     * @param visit Called with each piece of text, which is valid only during the call. Its second
+     *              argument is true when a reader takes the piece's first byte to begin a line.
+     *              That is the first piece when the sectors begin at a start that @ref try_clear
+     *              made (or the first sector ever written), and the first piece after a torn
+     *              record. Otherwise, it is false, and the first piece may begin partway through a
+     *              line.
+     *
+     * @return Success, or the store's error.
+     */
+    [[nodiscard]] idfxx::result<void> try_visit_back(
+        size_t want,
+        idfxx::detail::function_ref<void(std::string_view, bool)> visit
+    ) const;
+
 private:
     struct chain;
 
@@ -613,8 +670,8 @@ private:
     // head.
     std::optional<bool> _ends_in_line;
     // The buffer through which a scan of a sector reads its records. It is on the heap rather than
-    // on the stack of the function that scans, because opening the log scans a sector at the
-    // deepest point of persistent_log::start(). Only one call into the log may run at a time (see
+    // on the stack of the function that scans, because persistent_log::start() opens and reads
+    // the log, and start's stack is small. Only one call into the log may run at a time (see
     // the class description), so the calls never use the buffer at the same time. This includes
     // the const calls, which scan sectors too.
     std::unique_ptr<std::byte[]> _scratch;
