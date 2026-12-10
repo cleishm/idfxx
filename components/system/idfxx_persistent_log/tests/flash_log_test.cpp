@@ -2202,3 +2202,92 @@ TEST_CASE("flash_log reads nothing when the head sector's header is gone", "[per
     TEST_ASSERT_TRUE(read_all(flash).empty());
     TEST_ASSERT_TRUE(tail_of(flash, 10).empty());
 }
+
+namespace {
+
+// What visit_back passes: the text, and the offsets in it where a reader takes a line to begin.
+struct visited {
+    std::string text;
+    std::vector<size_t> line_starts;
+};
+
+visited visit_back_of(const flash_log& flash, size_t want) {
+    visited v;
+    auto r = flash.try_visit_back(want, [&v](std::string_view piece, bool at_line) {
+        if (at_line) {
+            v.line_starts.push_back(v.text.size());
+        }
+        v.text.append(piece);
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+    return v;
+}
+
+} // namespace
+
+TEST_CASE("flash_log visit_back passes the text of the sectors at the end", "[persistent_log]") {
+    ram_sector_store store(8, small_sector);
+    auto flash = open_log(store);
+    TEST_ASSERT_TRUE(visit_back_of(flash, 100).text.empty());
+    const std::string text = lines(0, 50);
+    append_lines(flash, 0, 50);
+
+    // The whole log begins at the first sector ever written, which begins a line.
+    visited all = visit_back_of(flash, 10000);
+    assert_same(text, all.text);
+    TEST_ASSERT_EQUAL_size_t(1, all.line_starts.size());
+    TEST_ASSERT_EQUAL_size_t(0, all.line_starts[0]);
+
+    // Fewer bytes take whole sectors back from the head, with more than the bytes wanted. Their
+    // first byte isn't known to begin a line.
+    visited end = visit_back_of(flash, 22);
+    TEST_ASSERT_GREATER_THAN_size_t(22, end.text.size());
+    TEST_ASSERT_LESS_THAN_size_t(text.size(), end.text.size());
+    TEST_ASSERT_TRUE(text.ends_with(end.text));
+    TEST_ASSERT_TRUE(end.line_starts.empty());
+}
+
+TEST_CASE(
+    "flash_log visit_back of a wrapped ring runs back to its oldest sector",
+    "[persistent_log]"
+) {
+    ram_sector_store store(8, small_sector);
+    auto flash = open_log(store);
+    append(flash, lines(0, 300));
+    const std::string all = read_all(flash);
+
+    // No sector of a wrapped ring is marked as a start. The oldest sector left is the log's start,
+    // but it may begin partway through a line, so visit_back marks no line start in it. visit_back
+    // also passes the oldest sector's first line, which read leaves out.
+    visited whole = visit_back_of(flash, 100000);
+    TEST_ASSERT_TRUE(whole.line_starts.empty());
+    TEST_ASSERT_TRUE(lines(0, 300).ends_with(whole.text));
+    TEST_ASSERT_TRUE(whole.text.ends_with(all));
+    TEST_ASSERT_GREATER_THAN_size_t(all.size(), whole.text.size());
+
+    // Fewer bytes stop short of the oldest sector.
+    visited end = visit_back_of(flash, 22);
+    TEST_ASSERT_LESS_THAN_size_t(whole.text.size(), end.text.size());
+    TEST_ASSERT_TRUE(whole.text.ends_with(end.text));
+}
+
+TEST_CASE("flash_log visit_back marks the record after a torn one", "[persistent_log]") {
+    ram_sector_store store(8, small_sector);
+    auto flash = open_log(store);
+    append(flash, "e00000\n\tmore\n");
+    append(flash, "e00001 cut");
+    store.cut_after(record_header_size + 3);
+    TEST_ASSERT_FALSE(flash.try_append(" short\n").has_value());
+    store.restore_power();
+
+    // The next record goes in a new sector. A reader takes it to begin a line. visit_back passes
+    // the text as it is stored, and leaves out nothing.
+    auto reopened = open_log(store);
+    append(reopened, "\tcont\ne00002\n");
+    visited v = visit_back_of(reopened, 10000);
+    const std::string before = "e00000\n\tmore\ne00001 cut";
+    assert_same(before + "\tcont\ne00002\n", v.text);
+    TEST_ASSERT_EQUAL_size_t(2, v.line_starts.size());
+    TEST_ASSERT_EQUAL_size_t(0, v.line_starts[0]);
+    TEST_ASSERT_EQUAL_size_t(before.size(), v.line_starts[1]);
+}

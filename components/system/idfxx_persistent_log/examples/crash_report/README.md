@@ -6,12 +6,13 @@ crashes.
 
 ## What it demonstrates
 
-- Starting the log with `idfxx::persistent_log::start()`, with a boot count kept in NVS (in
-  `main/boot_count.hpp`) and capture of log lines at info level for the example's tag
+- Starting the log with `idfxx::persistent_log::start()`, with capture of log lines at info level
+  for the example's tag. The log counts the boots itself
 - Reading the stored faults with `read_faults()`, and printing each fault and the entries of its
   context (`context()`) with range-based `for` loops and `std::println`
 - Printing the log's newest entries with `read_newest()`, a range-based `for` loop and
   `std::println`. `read_newest()` writes the lines that are still in RTC memory to flash first
+- Reading this boot's count with `status()`. The simulated sensor depends on it
 - Logging with an `idfxx::log::logger`. Capture stores these lines in the log
 - Handling a fault that keeps happening. `record_fault()` with the `suppress_repeats` tag records
   the sensor's first failure and only logs its repeats, even across a reset. `lift_suppression()`

@@ -39,7 +39,7 @@
  * @ref idfxx::persistent_log::config::storage).
  *
  * @code
- * idfxx::persistent_log::start({.boot_count = boot_count});
+ * idfxx::persistent_log::start();
  * idfxx::persistent_log::append("wake reason=timer");
  *
  * // Before deep sleep
@@ -726,8 +726,10 @@ struct config {
     /// until @ref stop destroys it, after the log is closed. If start fails, it destroys the store
     /// before returning. The fault slots, if any, use the end of the partition or store.
     std::variant<std::string, std::unique_ptr<sector_store>> storage = std::string("log");
-    /// The boot count for each line's stamp. The app maintains the count, for example in NVS.
-    uint32_t boot_count = 0;
+    /// The boot count for each line's stamp, or `std::nullopt` for the log to count the boots
+    /// itself (see @ref start). A later start in the same boot, or after a wake from deep sleep,
+    /// uses this start's count when it gives no count of its own.
+    std::optional<uint32_t> boot_count = std::nullopt;
     /// Returns the wall-clock time for each line's stamp, or `std::nullopt` while the time isn't
     /// known. If this function is empty, the log uses the system clock, and treats the clock as
     /// unset while it reads a time before 2020. The function is called from any task that logs,
@@ -1311,6 +1313,25 @@ private:
  * After a wake from deep sleep, the wake count is one more than its last value in this boot. After
  * any other reset, the wake count starts at 0.
  *
+ * The boot count is the count that @p cfg gives (@ref config::boot_count). When @p cfg gives no
+ * count, this function finds it:
+ * - After a wake from deep sleep, and at a later start in the same boot, the count is the count
+ *   that the boot already has.
+ * - Otherwise, the count is one more than the boot count of the newest stamped entry in the log,
+ *   or 1 when the log holds no stamped entry. This function looks for that entry first in RTC
+ *   memory, and then in flash. In flash, it reads back from the end of the log until it finds a
+ *   stamped entry.
+ *
+ * A boot whose entries are all lost does not advance the count. For example, when a boot loses
+ * power before a flush writes its lines to flash, the next boot has the same count. After
+ * @ref clear, the next boot that isn't a wake from deep sleep has the count 1, unless the log keeps
+ * an entry that was logged after the clear. A count that @p cfg gives is kept in the same way as a
+ * count that this function finds.
+ *
+ * If a read of flash fails while this function looks for the newest stamped entry, the start
+ * fails with the flash error. An app that needs the log to start anyway can call this function
+ * again with a count in @ref config::boot_count.
+ *
  * Lines that were still in RTC memory at the reset are written at the next flush. After a firmware
  * update that changes `CONFIG_IDFXX_PERSISTENT_LOG_RTC_RING_SIZE`, this function discards those
  * lines instead. If the reset interrupted the last of these lines, this function ends that line.
@@ -1371,10 +1392,10 @@ private:
  * caller's priority, and waits for that task, so that recording the fault doesn't use the calling
  * task's stack. If memory for that task can't be allocated, this function throws `std::bad_alloc`,
  * or aborts when exceptions are disabled. Before the scheduler runs, this function records the
- * fault on the calling task's stack. Apart from that case, this function uses up to about 3 KiB
- * of the calling task's stack in ESP-IDF's default debug build (`-Og`), or 2.3 KiB in a build
- * optimized for size (`-Os`), as measured on esp32s3. That fits within ESP-IDF's default main task
- * stack (3584 bytes).
+ * fault on the calling task's stack. Apart from that case, this function uses up to about
+ * 3.1 KiB of the calling task's stack in ESP-IDF's default debug build (`-Og`), or 2.4 KiB in a
+ * build optimized for size (`-Os`), as measured on esp32s3. That fits within ESP-IDF's default
+ * main task stack (3584 bytes).
  *
  * The log takes ownership of a store given in @p cfg. The store is destroyed by @ref stop, or
  * before this function returns if the start fails.
@@ -1410,6 +1431,25 @@ void start(config cfg = {});
  * capturing log lines (see @ref capture_config) and starts the writer task if @p cfg enables them.
  * After a wake from deep sleep, the wake count is one more than its last value in this boot. After
  * any other reset, the wake count starts at 0.
+ *
+ * The boot count is the count that @p cfg gives (@ref config::boot_count). When @p cfg gives no
+ * count, this function finds it:
+ * - After a wake from deep sleep, and at a later start in the same boot, the count is the count
+ *   that the boot already has.
+ * - Otherwise, the count is one more than the boot count of the newest stamped entry in the log,
+ *   or 1 when the log holds no stamped entry. This function looks for that entry first in RTC
+ *   memory, and then in flash. In flash, it reads back from the end of the log until it finds a
+ *   stamped entry.
+ *
+ * A boot whose entries are all lost does not advance the count. For example, when a boot loses
+ * power before a flush writes its lines to flash, the next boot has the same count. After
+ * @ref clear, the next boot that isn't a wake from deep sleep has the count 1, unless the log keeps
+ * an entry that was logged after the clear. A count that @p cfg gives is kept in the same way as a
+ * count that this function finds.
+ *
+ * If a read of flash fails while this function looks for the newest stamped entry, the start
+ * fails with the flash error. An app that needs the log to start anyway can call this function
+ * again with a count in @ref config::boot_count.
  *
  * Lines that were still in RTC memory at the reset are written at the next flush. After a firmware
  * update that changes `CONFIG_IDFXX_PERSISTENT_LOG_RTC_RING_SIZE`, this function discards those
@@ -1471,10 +1511,10 @@ void start(config cfg = {});
  * caller's priority, and waits for that task, so that recording the fault doesn't use the calling
  * task's stack. If memory for that task can't be allocated, this function throws `std::bad_alloc`,
  * or aborts when exceptions are disabled. Before the scheduler runs, this function records the
- * fault on the calling task's stack. Apart from that case, this function uses up to about 3 KiB
- * of the calling task's stack in ESP-IDF's default debug build (`-Og`), or 2.3 KiB in a build
- * optimized for size (`-Os`), as measured on esp32s3. That fits within ESP-IDF's default main task
- * stack (3584 bytes).
+ * fault on the calling task's stack. Apart from that case, this function uses up to about
+ * 3.1 KiB of the calling task's stack in ESP-IDF's default debug build (`-Og`), or 2.4 KiB in a
+ * build optimized for size (`-Os`), as measured on esp32s3. That fits within ESP-IDF's default
+ * main task stack (3584 bytes).
  *
  * The log takes ownership of a store given in @p cfg. The store is destroyed by @ref stop, or
  * before this function returns if the start fails.
@@ -3000,7 +3040,8 @@ void clear_faults();
  * counts after a reset can include lines and losses from before it.
  */
 struct log_status {
-    /// The boot count that @ref start was given (@ref config::boot_count).
+    /// The boot count of the start: the count that @ref config::boot_count gave, or the count that
+    /// @ref start found.
     uint32_t boot = 0;
     /// The number of wakes from deep sleep since the last reset of another kind.
     uint32_t wake = 0;

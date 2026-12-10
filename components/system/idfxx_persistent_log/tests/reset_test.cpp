@@ -617,24 +617,50 @@ TEST_CASE("persistent_log start takes a dump's task, PC, backtrace and cause", "
 
 namespace {
 
+// Stops the log, and loses the boot count that RTC memory holds and the ring's lines, as a
+// power-on does. Then the ring holds `ring`.
+void lose_rtc(std::string_view ring = {}) {
+    (void)pl::try_stop();
+    internal::check_rtc(false);
+    internal::rtc_ring().reset();
+    internal::rtc_ring().append(ring);
+}
+
 // For measuring the stack that start uses after a reset of `s_stack_reason`, on a task of its own.
+// Start is given the boot count `s_stack_boot`, or finds the count when it is std::nullopt.
 reset_reason s_stack_reason = reset_reason::deep_sleep;
+std::optional<uint32_t> s_stack_boot;
 size_t s_stack_free = 0;
 TaskHandle_t s_stack_waiter = nullptr;
+
+// The config of reset_config(), with the boot count `s_stack_boot`. start_on_task() passes it to
+// start directly, so that only one config is on the task's stack.
+pl::config stack_config() {
+    auto c = reset_config();
+    c.boot_count = s_stack_boot;
+    return c;
+}
 
 void start_on_task(void*) {
     s_fake.reason = s_stack_reason;
     internal::rearm_reset();
-    TEST_ASSERT_TRUE(pl::try_start(reset_config()).has_value());
+    TEST_ASSERT_TRUE(pl::try_start(stack_config()).has_value());
     s_stack_free = uxTaskGetStackHighWaterMark(nullptr) * sizeof(StackType_t);
     xTaskNotifyGive(s_stack_waiter);
     vTaskSuspend(nullptr);
 }
 
-size_t start_stack(reset_reason reason) {
+// Returns the stack that start uses after a reset of `reason`, given the boot count `boot`. Without
+// a count, RTC memory holds no count and the ring holds no entry, so that start reads flash to find
+// the count.
+size_t start_stack(reset_reason reason, std::optional<uint32_t> boot) {
     (void)pl::try_stop();
+    if (!boot) {
+        lose_rtc();
+    }
     constexpr uint32_t stack = 8192;
     s_stack_reason = reason;
+    s_stack_boot = boot;
     s_stack_waiter = xTaskGetCurrentTaskHandle();
     TaskHandle_t task = nullptr;
     TEST_ASSERT_EQUAL(
@@ -653,14 +679,23 @@ TEST_CASE(
     "[persistent_log]"
 ) {
     start_clean();
-    const size_t plain = start_stack(reset_reason::deep_sleep);
+    const size_t empty = start_stack(reset_reason::deep_sleep, 3);
+    // The reset's entry is stamped. Start finds the boot count from it once it is in flash.
+    start_after(reset_reason::power_on);
+    TEST_ASSERT_TRUE(pl::try_stop().has_value());
+    const size_t given = start_stack(reset_reason::deep_sleep, 3);
+    const size_t plain = start_stack(reset_reason::deep_sleep, std::nullopt);
     xtensa_dump(160);
-    const size_t recording = start_stack(reset_reason::panic);
+    const size_t recording = start_stack(reset_reason::panic, std::nullopt);
     std::printf(
-        "start takes %u bytes of stack, %u when it records a panic\n",
+        "start takes %u bytes of stack with a given boot count and an empty log, %u with a given "
+        "boot count, %u when it finds the count in flash, %u when it also records a panic\n",
+        unsigned(empty),
+        unsigned(given),
         unsigned(plain),
         unsigned(recording)
     );
+    TEST_ASSERT_EQUAL_UINT32(4, pl::try_status()->boot);
     TEST_ASSERT_LESS_OR_EQUAL_size_t(plain + 512, recording);
     // The fault is recorded as usual.
     const pl::fault f = only_fault("panic");
@@ -2178,4 +2213,348 @@ TEST_CASE(
     TEST_ASSERT_EQUAL_size_t(0, loss_lines(all));
     assert_each_once(all, false);
     TEST_ASSERT_TRUE(counted_dropped() == s_reset.rtc.counters.dropped.value());
+}
+
+// =============================================================================
+// The boot count
+// =============================================================================
+
+namespace {
+
+// The config of reset_config(), with the log in `ram`, no fault slots, and no boot count, so that
+// start finds the count.
+pl::config found_count_config(std::shared_ptr<pl::ram_sector_store> ram) {
+    auto c = reset_config();
+    c.storage = std::make_unique<shared_store>(std::move(ram));
+    c.boot_count = std::nullopt;
+    c.faults = std::nullopt;
+    return c;
+}
+
+// A RAM store of `sectors` sectors of 1 KiB, with `text` in its log.
+std::shared_ptr<pl::ram_sector_store> ram_with(std::string_view text, size_t sectors = 8) {
+    auto ram = std::make_shared<pl::ram_sector_store>(sectors, 1024);
+    if (!text.empty()) {
+        auto flash = pl::flash_log::try_open(*ram);
+        TEST_ASSERT_TRUE(flash.has_value());
+        TEST_ASSERT_TRUE(flash->try_append(text).has_value());
+    }
+    return ram;
+}
+
+pl::log_status status_now() {
+    auto st = pl::try_status();
+    TEST_ASSERT_TRUE(st.has_value());
+    return *st;
+}
+
+// Returns the line of `text` that ends with `marker`.
+std::string line_ending(std::string_view text, std::string_view marker) {
+    const size_t at = text.find(std::string(marker) + "\n");
+    TEST_ASSERT_TRUE(at != std::string_view::npos);
+    const size_t begin = text.rfind('\n', at);
+    const size_t from = begin == std::string_view::npos ? 0 : begin + 1;
+    return std::string(text.substr(from, at + marker.size() - from));
+}
+
+// A store that passes each call on to a RAM store that the test keeps. Each read of a sector before
+// sector `readable` fails after the sector's header, so that the log opens but a read back to those
+// sectors fails.
+class early_sectors_failing_store final : public pl::sector_store {
+public:
+    early_sectors_failing_store(std::shared_ptr<pl::ram_sector_store> ram, size_t readable = 1)
+        : sector_store(ram->size(), ram->sector_size(), ram->write_size())
+        , _ram(std::move(ram))
+        , _readable(readable) {}
+
+private:
+    [[nodiscard]] bool _fails(size_t offset) const {
+        return offset % _ram->sector_size() >= pl::sector_header_size &&
+            offset / _ram->sector_size() < _readable;
+    }
+    idfxx::result<void> do_read(size_t offset, idfxx::byte_span dst) const override {
+        if (_fails(offset)) {
+            return idfxx::error(idfxx::errc::fail);
+        }
+        return _ram->try_read(offset, dst);
+    }
+    idfxx::result<void> do_read_raw(size_t offset, idfxx::byte_span dst) const override {
+        if (_fails(offset)) {
+            return idfxx::error(idfxx::errc::fail);
+        }
+        return _ram->try_read_raw(offset, dst);
+    }
+    idfxx::result<void> do_write(size_t offset, idfxx::byte_view src) override {
+        return _ram->try_write(offset, src);
+    }
+    idfxx::result<void> do_erase_sector(size_t index) override {
+        return _ram->try_erase_sector(index);
+    }
+
+    std::shared_ptr<pl::ram_sector_store> _ram;
+    size_t _readable;
+};
+
+// The config of found_count_config(), with the log in an early_sectors_failing_store over `ram`
+// whose reads fail before sector `readable`. RTC memory then holds no hint, so that opening the log
+// reads only the sectors' headers and the head sector.
+pl::config
+failing_count_config(std::shared_ptr<pl::ram_sector_store> ram, size_t readable = 1) {
+    internal::rtc().hint.magic = 0;
+    auto c = found_count_config(ram);
+    c.storage = std::make_unique<early_sectors_failing_store>(std::move(ram), readable);
+    return c;
+}
+
+// The wake record as it was before it held the boot count.
+struct old_wake_record {
+    static constexpr uint32_t record_magic = 0x31574c50; // "PLW1"
+
+    uint32_t magic;
+    uint32_t wake;
+    uint32_t crc;
+};
+static_assert(sizeof(old_wake_record) < sizeof(internal::wake_record));
+
+} // namespace
+
+TEST_CASE("persistent_log start counts the first boot of an empty log as 1", "[persistent_log]") {
+    use_fake();
+    lose_rtc();
+    auto ram = ram_with({});
+    start_after(reset_reason::power_on, found_count_config(ram));
+    TEST_ASSERT_EQUAL_UINT32(1, status_now().boot);
+    TEST_ASSERT_EQUAL_UINT32(0, status_now().wake);
+    // The reset's entry has the count.
+    TEST_ASSERT_TRUE(read_all().starts_with("1.0 "));
+}
+
+TEST_CASE(
+    "persistent_log start counts one more than the newest stamped entry in flash",
+    "[persistent_log]"
+) {
+    use_fake();
+    lose_rtc();
+    auto ram = ram_with("4.0 +1 - pl older\n5.2 +9 - pl newest\n\tsecond line\n");
+    start_after(reset_reason::power_on, found_count_config(ram));
+    TEST_ASSERT_EQUAL_UINT32(6, status_now().boot);
+    pl::append("pl after start");
+    TEST_ASSERT_TRUE(line_ending(read_all(), "pl after start").starts_with("6.0 "));
+}
+
+TEST_CASE(
+    "persistent_log start takes the boot count from the ring before flash",
+    "[persistent_log]"
+) {
+    use_fake();
+    // The ring's text is newer than the text in flash, so its count is taken, even though it is
+    // lower. The ring's newest entry isn't stamped, so the entry before it gives the count.
+    lose_rtc("3.1 +1 - pl in the ring\n\tsecond line\npl not stamped\n");
+    auto ram = ram_with("5.0 +1 - pl in flash\n");
+    start_after(reset_reason::software, found_count_config(ram));
+    TEST_ASSERT_EQUAL_UINT32(4, status_now().boot);
+}
+
+TEST_CASE(
+    "persistent_log start reads back past entries in flash that aren't stamped",
+    "[persistent_log]"
+) {
+    use_fake();
+    // The only stamped entry is the oldest. The entries after it fill most of the log, so that
+    // start reads back from the end until it has read the whole log. The newest entry starts with
+    // a stamp that isn't complete, and an empty line comes before a line that starts with a tab.
+    std::string text = "5.0 +1 - pl stamped\n";
+    while (text.size() < 10 * 1024) {
+        text += "pl not stamped\n\tsecond line\n";
+    }
+    text += "\n\tpl after an empty line\n7.0 +1 pl stamp without a wall-clock field\n";
+    auto ram = ram_with(text, 16);
+    // The ring holds no stamped entry, so the count comes from flash.
+    lose_rtc("pl not stamped in the ring\n");
+    start_after(reset_reason::software, found_count_config(ram));
+    TEST_ASSERT_EQUAL_UINT32(6, status_now().boot);
+}
+
+TEST_CASE(
+    "persistent_log start fails when a read fails while it finds the boot count",
+    "[persistent_log]"
+) {
+    use_fake();
+    // The only stamped entry is in the first sector, and the head is in a later sector.
+    std::string text = "5.0 +1 - pl stamped\n";
+    while (text.size() < 4 * 1024) {
+        text += "pl not stamped\n";
+    }
+    auto ram = ram_with(text, 16);
+    lose_rtc();
+    s_fake.reason = reset_reason::power_on;
+    internal::rearm_reset();
+    auto c = failing_count_config(ram);
+    auto started = pl::try_start(std::move(c));
+    TEST_ASSERT_FALSE(started.has_value());
+    TEST_ASSERT_TRUE(started.error() == idfxx::errc::fail);
+    TEST_ASSERT_FALSE(pl::started());
+    // With a given count, start doesn't read back, and the log starts.
+    c = failing_count_config(ram);
+    c.boot_count = 9;
+    TEST_ASSERT_TRUE(pl::try_start(std::move(c)).has_value());
+    TEST_ASSERT_EQUAL_UINT32(9, status_now().boot);
+}
+
+TEST_CASE(
+    "persistent_log start reads only the end of flash when the newest entry is stamped",
+    "[persistent_log]"
+) {
+    use_fake();
+    // The newest entry is stamped, and the head is several sectors after the first. Reads of the
+    // first sector fail, so the start succeeds only if it reads back no further than the end.
+    // The sectors that it reads don't begin at the log's start, so they begin partway through a
+    // line.
+    std::string text = "5.0 +1 - pl oldest\n";
+    while (text.size() < 4 * 1024) {
+        text += "pl not stamped\n";
+    }
+    text += "9.0 +1 - pl newest\n";
+    auto ram = ram_with(text, 16);
+    lose_rtc();
+    start_after(reset_reason::power_on, failing_count_config(ram));
+    TEST_ASSERT_EQUAL_UINT32(10, status_now().boot);
+}
+
+TEST_CASE(
+    "persistent_log start reads only the newest sector when it holds a stamped entry",
+    "[persistent_log]"
+) {
+    use_fake();
+    // The newest entry is stamped and is wholly in the head sector. Reads of every sector before
+    // the head sector fail, so the start succeeds only if it reads no sector but the newest.
+    auto ram = std::make_shared<pl::ram_sector_store>(16, 1024);
+    uint32_t head = 0;
+    {
+        auto flash = pl::flash_log::try_open(*ram);
+        TEST_ASSERT_TRUE(flash.has_value());
+        std::string text = "5.0 +1 - pl oldest\n";
+        while (text.size() < 3 * 1024) {
+            text += "8.0 +1 - pl older\n";
+        }
+        TEST_ASSERT_TRUE(flash->try_append(text).has_value());
+        head = flash->head()->sector;
+        TEST_ASSERT_TRUE(flash->try_append("9.0 +1 - pl newest\n").has_value());
+        TEST_ASSERT_EQUAL_UINT32(head, flash->head()->sector);
+    }
+    TEST_ASSERT_GREATER_THAN_UINT32(1, head);
+    lose_rtc();
+    start_after(reset_reason::power_on, failing_count_config(ram, head));
+    TEST_ASSERT_EQUAL_UINT32(10, status_now().boot);
+}
+
+TEST_CASE("persistent_log start keeps the boot count through deep sleep", "[persistent_log]") {
+    use_fake();
+    lose_rtc();
+    auto ram = ram_with("5.0 +1 - pl in flash\n");
+    start_after(reset_reason::power_on, found_count_config(ram));
+    TEST_ASSERT_EQUAL_UINT32(6, status_now().boot);
+    pl::append("pl before sleep");
+    TEST_ASSERT_TRUE(pl::try_stop().has_value());
+    // The newest entry has the count 6. A start that found the count again would take 7.
+    start_after(reset_reason::deep_sleep, found_count_config(ram));
+    TEST_ASSERT_EQUAL_UINT32(6, status_now().boot);
+    TEST_ASSERT_EQUAL_UINT32(1, status_now().wake);
+    // A later reset that isn't a wake from deep sleep counts a new boot.
+    start_after(reset_reason::software, found_count_config(ram));
+    TEST_ASSERT_EQUAL_UINT32(7, status_now().boot);
+    TEST_ASSERT_EQUAL_UINT32(0, status_now().wake);
+}
+
+TEST_CASE("persistent_log start keeps the boot count for a later start", "[persistent_log]") {
+    use_fake();
+    lose_rtc();
+    auto ram = ram_with("5.0 +1 - pl in flash\n");
+    start_after(reset_reason::power_on, found_count_config(ram));
+    TEST_ASSERT_EQUAL_UINT32(6, status_now().boot);
+    TEST_ASSERT_TRUE(pl::try_stop().has_value());
+    // A second start in the same boot.
+    TEST_ASSERT_TRUE(pl::try_start(found_count_config(ram)).has_value());
+    TEST_ASSERT_EQUAL_UINT32(6, status_now().boot);
+    TEST_ASSERT_EQUAL_UINT32(0, status_now().wake);
+}
+
+TEST_CASE("persistent_log start keeps a given boot count", "[persistent_log]") {
+    use_fake();
+    lose_rtc();
+    auto ram = ram_with("5.0 +1 - pl in flash\n");
+    auto c = found_count_config(ram);
+    c.boot_count = 42;
+    start_after(reset_reason::power_on, std::move(c));
+    TEST_ASSERT_EQUAL_UINT32(42, status_now().boot);
+    // A start after a wake from deep sleep that gives no count uses the given count.
+    start_after(reset_reason::deep_sleep, found_count_config(ram));
+    TEST_ASSERT_EQUAL_UINT32(42, status_now().boot);
+    TEST_ASSERT_EQUAL_UINT32(1, status_now().wake);
+    // A later reset that isn't a wake from deep sleep counts on from the given count.
+    start_after(reset_reason::software, found_count_config(ram));
+    TEST_ASSERT_EQUAL_UINT32(43, status_now().boot);
+    // A given count replaces the kept count.
+    c = found_count_config(ram);
+    c.boot_count = 7;
+    start_after(reset_reason::deep_sleep, std::move(c));
+    TEST_ASSERT_EQUAL_UINT32(7, status_now().boot);
+}
+
+TEST_CASE("persistent_log start counts from 1 again after a clear", "[persistent_log]") {
+    use_fake();
+    lose_rtc();
+    auto ram = ram_with("5.0 +1 - pl in flash\n");
+    start_after(reset_reason::power_on, found_count_config(ram));
+    TEST_ASSERT_EQUAL_UINT32(6, status_now().boot);
+    TEST_ASSERT_TRUE(pl::try_clear().has_value());
+    lose_rtc();
+    start_after(reset_reason::power_on, found_count_config(ram));
+    TEST_ASSERT_EQUAL_UINT32(1, status_now().boot);
+}
+
+TEST_CASE(
+    "persistent_log start finds the boot count when the wake record is damaged",
+    "[persistent_log]"
+) {
+    use_fake();
+    lose_rtc();
+    auto ram = ram_with("5.0 +1 - pl in flash\n");
+    auto c = found_count_config(ram);
+    c.boot_count = 42;
+    start_after(reset_reason::power_on, std::move(c));
+    TEST_ASSERT_TRUE(pl::try_stop().has_value());
+    // A reset in the middle of a change leaves the record's CRC wrong. The start after a wake then
+    // takes the boot as a new one, and finds the count from the ring's newest entry.
+    internal::rtc().wake.boot ^= 1;
+    start_after(reset_reason::deep_sleep, found_count_config(ram));
+    TEST_ASSERT_EQUAL_UINT32(43, status_now().boot);
+    TEST_ASSERT_EQUAL_UINT32(0, status_now().wake);
+
+    // A record with a flag greater than 1 is not valid, even when it is sealed.
+    internal::wake_record r{};
+    r.has_boot = 2;
+    r.boot = 9;
+    internal::seal(r);
+    TEST_ASSERT_TRUE(internal::sealed(r));
+    TEST_ASSERT_FALSE(internal::valid(r));
+}
+
+TEST_CASE("persistent_log start rejects a wake record of an older layout", "[persistent_log]") {
+    use_fake();
+    lose_rtc();
+    old_wake_record old{};
+    old.wake = 3;
+    internal::seal(old);
+    TEST_ASSERT_TRUE(internal::sealed(old));
+    auto& record = internal::rtc().wake;
+    std::memset(&record, 0, sizeof record);
+    std::memcpy(&record, &old, sizeof old);
+    TEST_ASSERT_FALSE(internal::valid(record));
+
+    // A start after a wake takes neither the wake count nor a boot count from the old record.
+    auto ram = ram_with("5.0 +1 - pl in flash\n");
+    start_after(reset_reason::deep_sleep, found_count_config(ram));
+    TEST_ASSERT_EQUAL_UINT32(6, status_now().boot);
+    TEST_ASSERT_EQUAL_UINT32(0, status_now().wake);
 }

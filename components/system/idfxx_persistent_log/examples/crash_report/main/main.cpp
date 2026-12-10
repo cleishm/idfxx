@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-#include "boot_count.hpp"
 #include "sensor.hpp"
 
 #include <idfxx/log>
@@ -41,19 +40,19 @@ static void print_report() {
 }
 
 extern "C" void app_main() {
-    // Each line in the log has a stamp with the boot count, which shows the boot that logged the
-    // line. The app keeps the count. This example keeps it in NVS.
-    const uint32_t boot = boot_count::next();
-
     // The log captures ESP-IDF's warnings and errors, and also this example's info lines. If a
     // panic caused this boot, start() records it here as a fault, with the lines that led up to
     // it. If a panic was already recorded, start() logs this one but does not record it. That
     // continues until a reset that is not caused by a fault.
     pl::start({
-        .boot_count = boot,
         .capture = pl::capture_config{.tag_levels = {{logger.tag(), idfxx::log::level::info}}},
     });
     print_report();
+
+    // Each line in the log has a stamp with the boot count, which shows the boot that logged the
+    // line. The log counts the boots itself. The count is 1 on the first boot after the flash is
+    // erased.
+    const uint32_t boot = pl::status().boot;
 
     logger.info("started; reading the sensor once a second");
     // A sensor that stays down would fill the fault slots with copies of the same fault, one for

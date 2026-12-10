@@ -58,13 +58,20 @@ struct hint_record {
     uint32_t crc;
 };
 
-/// The wake count.
+/// The wake count, and the boot count of the boot. check_rtc keeps the boot count through deep
+/// sleep, and clears it whenever it clears the wake count. Each start sets it to the count that the
+/// start uses. A later start in the boot, and a start after a wake from deep sleep, use that count
+/// when their config gives none.
 struct wake_record {
-    static constexpr uint32_t record_magic = 0x31574c50; // "PLW1"
+    static constexpr uint32_t record_magic = 0x32574c50; // "PLW2"
 
     uint32_t magic;
     // The number of wakes from deep sleep since the last reset of another kind.
     uint32_t wake;
+    // 1 when `boot` holds the boot count, and 0 when no start has set it since the wake count was
+    // last cleared.
+    uint32_t has_boot;
+    uint32_t boot;
     // The CRC of the words before it.
     uint32_t crc;
 };
@@ -244,7 +251,7 @@ inline bool valid(const hint_record& r) noexcept {
 }
 
 inline bool valid(const wake_record& r) noexcept {
-    return sealed(r);
+    return sealed(r) && r.has_boot <= 1;
 }
 
 inline bool valid(const counter_record& r) noexcept {
@@ -273,9 +280,10 @@ rtc_state& rtc() noexcept;
 
 /// Checks each record other than the identity record and the time record separately, and zeroes
 /// and seals any of them that isn't valid. A zeroed flush record is disarmed. Then it counts the
-/// wake. After a wake from deep sleep, the count is one more than before. Otherwise, it is 0, and
-/// the counts in the counter record are cleared too. Start runs it once per boot, and the tests run
-/// it as a boot would.
+/// wake. After a wake from deep sleep, the count is one more than before, and the wake record keeps
+/// the boot count. Otherwise, the count is 0, the wake record's boot count is cleared, and the
+/// counts in the counter record are cleared too. Start runs it once per boot, and the tests run it
+/// as a boot would.
 ///
 /// @param deep_sleep_wake Whether the boot is a wake from deep sleep.
 void check_rtc(bool deep_sleep_wake) noexcept;
