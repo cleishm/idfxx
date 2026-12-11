@@ -117,7 +117,7 @@ result<std::shared_ptr<internal::op_latch>> claim_data_path(
 // reading the old IRQs after the reset.
 result<void> reset_reception(sx126x::state& s) {
     std::lock_guard g(s.mu);
-    s.rx_progress = reception::none;
+    s.rx_progress = {};
     return s.clear_irq_status(internal::irq_bit_preamble_detected | internal::irq_bit_header_valid);
 }
 
@@ -921,8 +921,23 @@ sx126x::state::observe_irqs(uint16_t clear_mask, std::chrono::microseconds limit
     uncleared = (uncleared & seen.bits & ~clear_mask) | (handled & ~cleared);
     seen.clear_pending = uncleared != 0;
     spi.unlock();
-    rx_progress = internal::next_reception(rx_progress, seen.bits);
+    const auto now = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()
+    );
+    rx_progress =
+        internal::next_reception_progress(rx_progress, seen.bits, cleared, now, preamble_window);
     return std::optional<irq_observation>{seen};
+}
+
+void sx126x::state::update_preamble_window() {
+    std::optional<std::chrono::microseconds> window;
+    if (last_modulation) {
+        window = internal::preamble_window(
+            *last_modulation, last_packet_params, cfg.longest_preamble.value_or(0)
+        );
+    }
+    std::lock_guard g(mu);
+    preamble_window = window;
 }
 
 bool sx126x::state::chip_listening() {
@@ -1289,6 +1304,10 @@ result<void> sx126x::do_set_modulation(lora_modulation mod) {
     if (auto e = _state->write_command(internal::op_set_mod_params, params); !e) {
         return e;
     }
+    // The chip uses the modulation from here on, even if the errata step
+    // below fails.
+    _state->last_modulation = mod;
+    _state->update_preamble_window();
     // Errata §15.1: bit 2 of reg_tx_modulation must be cleared for 500 kHz LoRa
     // bandwidth and set for every other bandwidth to meet the modulation-quality
     // spec. Applies to all SX126x variants.
@@ -1313,6 +1332,11 @@ result<void> sx126x::do_set_packet_params(lora_packet_params params) {
     if (auto e = _state->write_command(internal::op_set_packet_params, packed); !e) {
         return e;
     }
+    // Cache the params so that transmit can re-issue them with an updated
+    // payload length without overwriting the caller's header/CRC/IQ choices.
+    // The chip uses them from here on, even if the errata step below fails.
+    _state->last_packet_params = params;
+    _state->update_preamble_window();
     // Errata §15.4: bit 2 of reg_iq_polarity must be cleared for inverted IQ
     // and set for standard IQ, or longer inverted-IQ packets suffer losses.
     // (The chip's reset value has it set, so standard IQ is correct by default.)
@@ -1325,13 +1349,7 @@ result<void> sx126x::do_set_packet_params(lora_packet_params params) {
     } else {
         iq[0] |= internal::iq_polarity_bit;
     }
-    if (auto e = _state->write_register(internal::reg_iq_polarity, iq); !e) {
-        return e;
-    }
-    // Cache the params so that transmit can re-issue them with an updated
-    // payload length without overwriting the caller's header/CRC/IQ choices.
-    _state->last_packet_params = params;
-    return {};
+    return _state->write_register(internal::reg_iq_polarity, iq);
 }
 
 result<void> sx126x::do_set_sync_word(lora_network network) {
@@ -1385,6 +1403,16 @@ result<idfxx::future<rx_info>> sx126x::do_start_receive(byte_span buffer) {
     }
 
     if (auto e = apply_rx_boost(s); !e) {
+        reset_idle(s);
+        return error(e.error());
+    }
+    // Receive with the caller's packet params, as a stream receive does. A
+    // transmit leaves its own payload length in the chip, and a fixed-length
+    // header receives exactly that length.
+    if (auto e = s.write_command(
+            internal::op_set_packet_params, internal::pack_packet_params(s.last_packet_params)
+        );
+        !e) {
         reset_idle(s);
         return error(e.error());
     }
@@ -1507,7 +1535,7 @@ result<reception> sx126x::do_reception_state() {
         return reception::none;
     }
     if (!awake) {
-        return s.rx_progress;
+        return s.rx_progress.stage;
     }
     // The worker clears the IRQs and posts their events. Clear here only the
     // preamble and header IRQs that are not routed to DIO1: the worker posts no
@@ -1525,7 +1553,7 @@ result<reception> sx126x::do_reception_state() {
     if (auto r = s.observe_irqs(stale, internal::observe_busy_limit); !r) {
         return error(r.error());
     }
-    return s.rx_progress;
+    return s.rx_progress.stage;
 }
 
 // =============================================================================
@@ -1633,11 +1661,22 @@ result<void> sx126x::try_clear_irq_status(flags<irq_flag> mask) {
         s.uncleared &= ~bits;
         were_set = *read & bits;
     }
-    // A packet whose end IRQ this call cleared never reaches the worker, so
-    // the reception state follows the clear.
+    // A packet whose end or header IRQ this call cleared never reaches the
+    // worker or reception_state(), so the reception state follows the clear,
+    // as it follows a read.
+    const auto now = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()
+    );
     std::lock_guard g(s.mu);
-    s.rx_progress =
-        internal::next_reception(s.rx_progress, were_set & internal::irq_bits_packet_end);
+    s.rx_progress = internal::next_reception_progress(
+        s.rx_progress,
+        were_set &
+            (internal::irq_bits_packet_end | internal::irq_bit_preamble_detected |
+             internal::irq_bit_header_valid),
+        bits,
+        now,
+        s.preamble_window
+    );
     return {};
 }
 

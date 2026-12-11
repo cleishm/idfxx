@@ -978,9 +978,10 @@ public:
      *   @ref reception::none, or for a short time a preamble that the chip detected before the
      *   sleep window.
      * - Some chips (for example the SX126x) give no signal when a detected preamble is noise and
-     *   no packet follows. In continuous receive, the result can then stay at
-     *   @ref reception::preamble until the next packet ends or the radio starts a new receive.
-     *   Limit how long you wait on @ref reception::preamble.
+     *   no packet follows. The driver then returns the result to @ref reception::none after a
+     *   time that depends on the packet params: for a variable-length header, the time of the
+     *   preamble and the header. The documentation of each driver gives the time and when it
+     *   applies. Limit how long you wait on @ref reception::preamble.
      * - A packet with a fixed-length header (@ref header_type::fixed) goes from
      *   @ref reception::preamble to @ref reception::none, with no @ref reception::header stage.
      *
@@ -1042,9 +1043,10 @@ public:
      *   @ref reception::none, or for a short time a preamble that the chip detected before the
      *   sleep window.
      * - Some chips (for example the SX126x) give no signal when a detected preamble is noise and
-     *   no packet follows. In continuous receive, the result can then stay at
-     *   @ref reception::preamble until the next packet ends or the radio starts a new receive.
-     *   Limit how long you wait on @ref reception::preamble.
+     *   no packet follows. The driver then returns the result to @ref reception::none after a
+     *   time that depends on the packet params: for a variable-length header, the time of the
+     *   preamble and the header. The documentation of each driver gives the time and when it
+     *   applies. Limit how long you wait on @ref reception::preamble.
      * - A packet with a fixed-length header (@ref header_type::fixed) goes from
      *   @ref reception::preamble to @ref reception::none, with no @ref reception::header stage.
      *
@@ -1154,7 +1156,9 @@ protected:
     /// receiving. Never wake a sleeping chip or end a duty-cycled listen to answer: report
     /// @ref reception::none for a chip in a sleep window. Return to @ref reception::none when a
     /// packet ends (received, or failed its header or payload CRC) and when a new operation
-    /// starts.
+    /// starts. If the chip gives no signal when a detected preamble is noise, return to
+    /// @ref reception::none when no header and no packet end follow the preamble in the time that
+    /// a packet takes to reach them.
     [[nodiscard]] virtual result<reception> do_reception_state() = 0;
 
     /// Hook for @ref rx_duty_cycle_for. Returns the shortest sleep window worth

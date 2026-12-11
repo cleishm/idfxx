@@ -231,7 +231,7 @@ void sx126x_worker_fn(task::self& self, sx126x::state* sp) {
                 s.cfg.busy->get_level() == gpio::level::high &&
                 s.cfg.dio1->get_level() == gpio::level::low) {
                 std::lock_guard g(s.mu);
-                if (s.rx_progress == reception::none) {
+                if (s.rx_progress.stage == reception::none) {
                     continue;
                 }
             }
@@ -250,7 +250,7 @@ void sx126x_worker_fn(task::self& self, sx126x::state* sp) {
                     // without a packet, so any reception that it tracked is
                     // over.
                     std::lock_guard g(s.mu);
-                    s.rx_progress = reception::none;
+                    s.rx_progress = {};
                 }
                 // IRQs that the chip recorded before it went to sleep hold
                 // DIO1 high and raise no new edge. Read them again after the

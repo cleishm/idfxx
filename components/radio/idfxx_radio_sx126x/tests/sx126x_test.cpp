@@ -271,6 +271,7 @@ TEST_CASE("sx126x config defaults", "[idfxx][radio][sx126x]") {
     TEST_ASSERT_EQUAL(sx126x::regulator::ldo, cfg.regulator);
     // Cold start with the driver's standard DIO1 routing unless overridden.
     TEST_ASSERT_FALSE(cfg.dio1_mask.has_value());
+    TEST_ASSERT_FALSE(cfg.longest_preamble.has_value());
     TEST_ASSERT_FALSE(cfg.warm_start);
 }
 
@@ -379,6 +380,86 @@ TEST_CASE("next_reception follows a packet from preamble to its end", "[idfxx][r
             TEST_ASSERT_TRUE(codec::next_reception(r, end | preamble | header) == reception::none);
         }
     }
+}
+
+TEST_CASE("preamble_window covers the preamble and the header", "[idfxx][radio][sx126x]") {
+    using std::chrono::microseconds;
+    // SF7 at 125 kHz: 1024 us symbols. An 8-symbol preamble, 4.25 symbols of sync word and start
+    // of frame, 8 header symbols and a 2-symbol margin are 22.25 symbols.
+    constexpr lora_modulation sf7{};
+    constexpr lora_packet_params variable{};
+    static_assert(codec::preamble_window(sf7, variable, 0) == microseconds{22'784});
+    TEST_ASSERT_TRUE(codec::preamble_window(sf7, variable, 0) == microseconds{22'784});
+
+    // SF11 at 500 kHz: 4096 us symbols. A 400-symbol preamble gives 412.25 + 2 symbols.
+    constexpr lora_modulation sf11{.sf = spreading_factor::sf11, .bw = bandwidth::bw_500};
+    constexpr lora_packet_params long_preamble{.preamble_length = 400};
+    TEST_ASSERT_TRUE(codec::preamble_window(sf11, long_preamble, 0) == microseconds{1'696'768});
+
+    // The longer of the override and the packet params' preamble length applies.
+    TEST_ASSERT_TRUE(codec::preamble_window(sf11, variable, 400) == microseconds{1'696'768});
+    TEST_ASSERT_TRUE(codec::preamble_window(sf11, long_preamble, 8) == microseconds{1'696'768});
+
+    // A fixed-length header has no header IRQ: the window covers the whole packet.
+    constexpr lora_packet_params fixed{.header = header_type::fixed, .payload_length = 32};
+    TEST_ASSERT_TRUE(
+        codec::preamble_window(sf7, fixed, 0) == time_on_air(sf7, fixed, 32) + microseconds{2'048}
+    );
+    constexpr lora_packet_params fixed_long{
+        .preamble_length = 400, .header = header_type::fixed, .payload_length = 32
+    };
+    TEST_ASSERT_TRUE(
+        codec::preamble_window(sf11, fixed, 400) ==
+        time_on_air(sf11, fixed_long, 32) + microseconds{8'192}
+    );
+}
+
+TEST_CASE(
+    "next_reception_progress expires a preamble that no header follows", "[idfxx][radio][sx126x]"
+) {
+    using std::chrono::microseconds;
+    using progress = codec::reception_progress;
+    constexpr uint16_t preamble = codec::irq_bit_preamble_detected;
+    constexpr uint16_t header = codec::irq_bit_header_valid;
+    constexpr uint16_t rx_done = codec::irq_bit_rx_done;
+    constexpr std::optional<microseconds> window{microseconds{1'000}};
+
+    // A new preamble starts the deadline at the read.
+    auto p = codec::next_reception_progress({}, preamble, 0, microseconds{5'000}, window);
+    TEST_ASSERT_TRUE(p == (progress{reception::preamble, microseconds{6'000}, true}));
+
+    // Reads that find the same uncleared IRQ keep the deadline, then the stage returns to none.
+    p = codec::next_reception_progress(p, preamble, 0, microseconds{5'999}, window);
+    TEST_ASSERT_TRUE(p == (progress{reception::preamble, microseconds{6'000}, true}));
+    p = codec::next_reception_progress(p, preamble, 0, microseconds{6'000}, window);
+    TEST_ASSERT_TRUE(p.stage == reception::none);
+    // The same IRQ does not bring the stage back.
+    p = codec::next_reception_progress(p, preamble, 0, microseconds{7'000}, window);
+    TEST_ASSERT_TRUE(p.stage == reception::none);
+
+    // An IRQ that the previous read cleared and that is set again is a new detection, and it
+    // starts the deadline again.
+    p = codec::next_reception_progress({}, preamble, preamble, microseconds{0}, window);
+    TEST_ASSERT_TRUE(p == (progress{reception::preamble, microseconds{1'000}, false}));
+    p = codec::next_reception_progress(p, 0, 0, microseconds{500}, window);
+    TEST_ASSERT_TRUE(p == (progress{reception::preamble, microseconds{1'000}, false}));
+    p = codec::next_reception_progress(p, preamble, preamble, microseconds{900}, window);
+    TEST_ASSERT_TRUE(p == (progress{reception::preamble, microseconds{1'900}, false}));
+
+    // A header that a read finds after the deadline wins over the expiry, and the header stage
+    // does not expire.
+    p = codec::next_reception_progress({}, preamble, preamble, microseconds{0}, window);
+    p = codec::next_reception_progress(p, header, header, microseconds{5'000}, window);
+    TEST_ASSERT_TRUE(p.stage == reception::header);
+    p = codec::next_reception_progress(p, 0, 0, microseconds{9'000}, window);
+    TEST_ASSERT_TRUE(p.stage == reception::header);
+    p = codec::next_reception_progress(p, rx_done, rx_done, microseconds{9'500}, window);
+    TEST_ASSERT_TRUE(p.stage == reception::none);
+
+    // Without a window, the driver does not know the modulation, and the stage does not expire.
+    p = codec::next_reception_progress({}, preamble, preamble, microseconds{0}, std::nullopt);
+    p = codec::next_reception_progress(p, 0, 0, microseconds{60'000'000}, std::nullopt);
+    TEST_ASSERT_TRUE(p.stage == reception::preamble);
 }
 
 TEST_CASE("status_is_rx reads the chip mode from a status byte", "[idfxx][radio][sx126x]") {

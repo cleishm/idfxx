@@ -312,7 +312,13 @@ struct sx126x::state {
     // How far the reception of an arriving packet has progressed. Guarded by
     // `mu`. Valid only while `mode` is rx: every start of a receive resets it.
     // observe_irqs() updates it, for the worker and for reception_state().
-    reception rx_progress = reception::none;
+    sx126x_internal::reception_progress rx_progress{};
+
+    // Longest time that a packet stays at the preamble stage, for the
+    // modulation and packet params that the driver last set. Guarded by `mu`.
+    // It is std::nullopt until the driver sets the modulation, and a preamble
+    // stage then does not expire.
+    std::optional<std::chrono::microseconds> preamble_window;
 
     /// IRQs that raise DIO1: config::dio1_mask, or the driver default. The
     /// worker posts the preamble_detected event only when that IRQ is in this
@@ -336,6 +342,15 @@ struct sx126x::state {
     // re-issues these with an updated payload length, so it never overwrites
     // the caller's header/CRC/IQ choices.
     lora_packet_params last_packet_params{};
+
+    // Most-recent modulation written via set_modulation. It is std::nullopt
+    // until then: a cold start does not write the modulation, and a warm
+    // start keeps the modulation that the chip already has.
+    std::optional<lora_modulation> last_modulation;
+
+    /// Sets `preamble_window` from `last_modulation`, `last_packet_params`
+    /// and config::longest_preamble. Takes `mu`.
+    void update_preamble_window();
 
     // Band of the most recent CalibrateImage, so retuning within the same band
     // (e.g. frequency hopping) skips the redundant recalibration. Cleared on
@@ -470,10 +485,11 @@ struct sx126x::state {
     /// returns std::nullopt without a change if BUSY stays high. Otherwise
     /// reads the IRQ register, clears the bits read that are in `clear_mask`
     /// in the same hold of `spi_mu`, and updates `rx_progress` from the bits
-    /// read. The bits in `clear_mask` count as handled by the caller: a bit
-    /// whose clear does not happen goes into `uncleared`. If the read reaches a
-    /// chip that has just gone to sleep in a duty-cycled listen, the reply
-    /// holds no valid bits: the call discards them and returns std::nullopt.
+    /// read. The update can expire a preamble stage. The bits in `clear_mask`
+    /// count as handled by the caller: a bit whose clear does not happen goes
+    /// into `uncleared`. If the read reaches a chip that has just gone to sleep
+    /// in a duty-cycled listen, the reply holds no valid bits: the call
+    /// discards them and returns std::nullopt.
     [[nodiscard]] result<std::optional<irq_observation>>
     observe_irqs(uint16_t clear_mask, std::chrono::microseconds limit);
 
