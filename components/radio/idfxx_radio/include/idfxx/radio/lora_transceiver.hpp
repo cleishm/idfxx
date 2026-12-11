@@ -1134,12 +1134,15 @@ protected:
     /// (standby, sleep, or driver teardown). On CRC failure it completes with
     /// `errc::invalid_crc`. If the packet is larger than the buffer, it
     /// completes with `errc::invalid_size`. Never truncate. The buffer must
-    /// never be written after the future completes.
+    /// never be written after the future completes. Set
+    /// @ref rx_info::received_at as its documentation describes.
     [[nodiscard]] virtual result<idfxx::future<rx_info>> do_start_receive(byte_span buffer) = 0;
     /// Hook for @ref try_read_received. Must pop the oldest queued packet.
     /// Report `errc::not_found` when none is queued. If the packet is larger
     /// than the buffer, pop and discard it and report `errc::invalid_size`.
-    /// Never truncate.
+    /// Never truncate. Report the @ref rx_info that was recorded when the
+    /// packet arrived, with @ref rx_info::received_at as its documentation
+    /// describes.
     [[nodiscard]] virtual result<rx_info> do_read_received(byte_span buffer) = 0;
 
     /// Hook for @ref try_probe. Must exchange data with the chip in a way that

@@ -403,6 +403,57 @@ struct reception_progress {
     return next;
 }
 
+/// Value of a DIO1 edge time that holds no edge.
+inline constexpr int64_t no_edge = -1;
+
+/// Whether a DIO1 edge time is the time at which the packet in an IRQ read
+/// ended.
+///
+/// - `edge_us` is the time of the latest DIO1 rising edge since the last
+///   reset of the IRQs on DIO1, taken before the read, or `no_edge`. An IRQ
+///   that the read holds raised it.
+/// - `bits` are the IRQ bits that the read holds.
+/// - `dio1_mask` holds the IRQs that raise DIO1.
+///
+/// DIO1 rises when the first IRQ on DIO1 is set after a reset. If the read
+/// holds no IRQ on DIO1 apart from rx_done (and crc_err, which the chip sets
+/// with it), rx_done raised the edge. An earlier IRQ on DIO1, such as a
+/// preamble, raises the edge itself, and rx_done then raises none.
+[[nodiscard]] constexpr bool
+edge_ends_packet(int64_t edge_us, uint16_t bits, uint16_t dio1_mask) noexcept {
+    return edge_us != no_edge && (bits & dio1_mask & ~irq_bit_crc_err) == irq_bit_rx_done;
+}
+
+/// Shortest time on air of a packet of `length` bytes that the chip receives
+/// with the spreading factor, bandwidth and low-data-rate optimization of
+/// `mod`. The sender chooses the preamble length, and with an explicit header
+/// also the coding rate and the CRC. The time therefore counts no preamble
+/// symbols, coding rate 4/5, no CRC and an implicit header, which has the
+/// fewest symbols.
+[[nodiscard]] constexpr std::chrono::microseconds
+min_time_on_air(lora_modulation mod, size_t length) noexcept {
+    mod.cr = coding_rate::cr_4_5;
+    return time_on_air(
+        mod,
+        lora_packet_params{.preamble_length = 0, .header = header_type::fixed, .crc_on = false},
+        length
+    );
+}
+
+/// Whether the packet that the driver read at `read_us` is the packet that
+/// ended at the DIO1 edge at `edge_us`, when a packet of its length takes at
+/// least `min_airtime` on air. A later packet starts after the edge, so it
+/// cannot end before `edge_us + min_airtime`. Otherwise a packet that ended
+/// while rx_done of the earlier packet was still set raised no edge, and the
+/// read describes that later packet. All times are esp_timer microseconds.
+[[nodiscard]] constexpr bool edge_is_latest_packet(
+    int64_t edge_us,
+    int64_t read_us,
+    std::chrono::microseconds min_airtime
+) noexcept {
+    return read_us - edge_us < min_airtime.count();
+}
+
 /// Whether a status byte (GetStatus, §13.5.1, table 13-76) reports that the
 /// chip is receiving. The chip mode is in bits 6:4, and 0x5 is RX.
 [[nodiscard]] constexpr bool status_is_rx(uint8_t status) noexcept {

@@ -482,6 +482,67 @@ TEST_CASE("status_is_rx reads the chip mode from a status byte", "[idfxx][radio]
     TEST_ASSERT_FALSE(codec::status_is_rx(0xFF));
 }
 
+TEST_CASE("edge_ends_packet takes an edge only for rx_done alone on DIO1", "[idfxx][radio][sx126x]") {
+    constexpr uint16_t rx_done = codec::irq_bit_rx_done;
+    constexpr uint16_t crc_err = codec::irq_bit_crc_err;
+    constexpr uint16_t preamble = codec::irq_bit_preamble_detected;
+    constexpr uint16_t header = codec::irq_bit_header_valid;
+    constexpr uint16_t on_dio1 = rx_done | crc_err | preamble | header | codec::irq_bit_timeout;
+
+    // rx_done alone raised the edge.
+    TEST_ASSERT_TRUE(codec::edge_ends_packet(200, rx_done, on_dio1));
+    // crc_err comes with rx_done and does not change which IRQ raised the edge.
+    TEST_ASSERT_TRUE(codec::edge_ends_packet(200, rx_done | crc_err, on_dio1));
+    // IRQs that are not on DIO1 raise no edge.
+    TEST_ASSERT_TRUE(codec::edge_ends_packet(200, rx_done | preamble | header, rx_done));
+
+    // No edge since the last reset of the IRQs on DIO1.
+    TEST_ASSERT_FALSE(codec::edge_ends_packet(codec::no_edge, rx_done, on_dio1));
+    // An earlier IRQ on DIO1 in the same read raised the edge.
+    TEST_ASSERT_FALSE(codec::edge_ends_packet(200, rx_done | preamble, on_dio1));
+    TEST_ASSERT_FALSE(codec::edge_ends_packet(200, rx_done | header, on_dio1));
+    // rx_done is not on DIO1, so it raised no edge.
+    TEST_ASSERT_FALSE(codec::edge_ends_packet(200, rx_done, preamble | header));
+    // The read holds no rx_done.
+    TEST_ASSERT_FALSE(codec::edge_ends_packet(200, preamble, on_dio1));
+    TEST_ASSERT_FALSE(codec::edge_ends_packet(200, 0, on_dio1));
+}
+
+TEST_CASE(
+    "edge_is_latest_packet rejects an edge that a later packet could follow",
+    "[idfxx][radio][sx126x]"
+) {
+    using namespace std::chrono_literals;
+    // A later packet ends no sooner than its shortest time on air after the edge.
+    TEST_ASSERT_TRUE(codec::edge_is_latest_packet(1000, 1000, 10ms));
+    TEST_ASSERT_TRUE(codec::edge_is_latest_packet(1000, 10999, 10ms));
+    TEST_ASSERT_FALSE(codec::edge_is_latest_packet(1000, 11000, 10ms));
+    TEST_ASSERT_FALSE(codec::edge_is_latest_packet(1000, 50000, 10ms));
+}
+
+TEST_CASE(
+    "min_time_on_air takes no preamble, CR 4/5, no CRC and an implicit header",
+    "[idfxx][radio][sx126x]"
+) {
+    using namespace idfxx::radio;
+    const lora_modulation mod{
+        .sf = spreading_factor::sf9, .bw = bandwidth::bw_125, .cr = coding_rate::cr_4_8
+    };
+    const lora_packet_params shortest{
+        .preamble_length = 0, .header = header_type::fixed, .crc_on = false
+    };
+    lora_modulation cr45 = mod;
+    cr45.cr = coding_rate::cr_4_5;
+    for (size_t length : {size_t{0}, size_t{1}, size_t{20}, size_t{255}}) {
+        const auto bound = codec::min_time_on_air(mod, length);
+        TEST_ASSERT_TRUE(bound == time_on_air(cr45, shortest, length));
+        // Any packet of the same length that the chip can receive takes at least as long.
+        const lora_packet_params typical{.preamble_length = 6};
+        TEST_ASSERT_TRUE(bound <= time_on_air(mod, typical, length));
+        TEST_ASSERT_TRUE(bound <= time_on_air(mod, shortest, length));
+    }
+}
+
 TEST_CASE(
     "pack_dio_irq_params lays out the IRQ and DIO1 masks, MSB first", "[idfxx][radio][sx126x]"
 ) {

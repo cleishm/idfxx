@@ -216,6 +216,10 @@ behavior.
   packet. Transmit buffers are staged before `start_transmit` returns and need not outlive the call.
 - Dropping a future before its operation completes is safe: the operation continues, and its
   completion is still observable through events when an event loop is configured.
+- `rx_info::received_at` is the time at which the packet ended, on `std::chrono::steady_clock`. The
+  driver records it in its interrupt handler, so it does not include the delays of the driver's task
+  or of the event loop. Use it instead of `steady_clock::now()` in an `rx_done` handler when the
+  timing of a packet matters. It is empty when the driver cannot tell when the packet ended.
 - `reception_state` does not wake a sleeping chip and does not end a duty-cycled listen. Some chips
   (for example the SX126x) give no signal when a detected preamble is noise and no packet follows.
   The driver then returns the state to `none` after a time that depends on the packet params: for a

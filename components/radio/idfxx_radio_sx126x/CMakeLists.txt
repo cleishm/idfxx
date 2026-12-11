@@ -3,6 +3,7 @@ idf_component_register(
         "src/sx126x.cpp"
         "src/sx126x_isr.cpp"
     INCLUDE_DIRS "include"
+    PRIV_REQUIRES esp_timer
 )
 
 target_compile_features(${COMPONENT_LIB} PUBLIC cxx_std_23)

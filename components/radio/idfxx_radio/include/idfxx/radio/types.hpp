@@ -16,6 +16,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <optional>
 #include <quanta/decibel>
 #include <quanta/frequency>
 #include <string>
@@ -231,9 +232,27 @@ struct rx_duty_cycle {
  * @brief Information about a received packet.
  */
 struct rx_info {
-    uint8_t length = 0;                   ///< Number of bytes received into the caller's buffer.
-    quanta::electro::centi_dbm rssi{};    ///< Received-signal-strength indicator.
-    quanta::electro::centidecibels snr{}; ///< Signal-to-noise ratio.
+    /// Number of bytes received into the caller's buffer.
+    uint8_t length = 0;
+    /// Received-signal-strength indicator.
+    quanta::electro::centi_dbm rssi{};
+    /// Signal-to-noise ratio.
+    quanta::electro::centidecibels snr{};
+    /**
+     * @brief Time at which the packet ended, as `std::chrono::steady_clock` reads it.
+     *
+     * The driver records the time when its interrupt handler runs for the interrupt that the
+     * radio raises at the end of the packet. The time does not include the delays of the driver's
+     * task or of the event loop. It is later than the end of the packet by the interrupt latency.
+     * It is later by more when the handler is delayed, for example by a flash write or by a wake
+     * from light sleep.
+     *
+     * The value is empty when the driver cannot tell when the packet ended. For example:
+     * - The driver found the packet without an interrupt for its end.
+     * - The packet arrived before the current boot (`std::chrono::steady_clock` restarts at
+     *   every boot).
+     */
+    std::optional<std::chrono::steady_clock::time_point> received_at{};
 
     /**
      * @brief Compares two received-packet descriptions for equality.

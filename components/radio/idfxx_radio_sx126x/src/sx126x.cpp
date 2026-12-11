@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstddef>
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -28,7 +29,7 @@ namespace internal = sx126x_internal;
 // share.
 void sx126x_worker_fn(task::self& self, sx126x::state* state);
 void sx126x_dio1_isr_thunk(void* arg);
-result<rx_info> sx126x_drain_received(sx126x::state& s, bool crc_failed);
+result<rx_info> sx126x_drain_received(sx126x::state& s, bool crc_failed, int64_t edge_us);
 
 namespace {
 
@@ -844,12 +845,17 @@ result<std::optional<uint16_t>> read_irq_if_awake(sx126x::state& s) {
     };
 }
 
-// ClearIrqStatus (§13.3.4). Requires `spi_mu` held and BUSY low.
+// ClearIrqStatus (§13.3.4). Requires `spi_mu` held and BUSY low. A clear of
+// IRQs that are on DIO1 forgets the DIO1 edge time.
 result<void> clear_irq_ready(sx126x::state& s, uint16_t mask) {
     const std::array<uint8_t, 3> frame{
         internal::op_clear_irq_status, static_cast<uint8_t>(mask >> 8), static_cast<uint8_t>(mask)
     };
-    return s.device.try_polling_transmit(frame);
+    auto r = s.device.try_polling_transmit(frame);
+    if (r && (mask & s.dio1_mask()) != 0) {
+        s.forget_dio1_edge();
+    }
+    return r;
 }
 
 } // namespace
@@ -884,6 +890,9 @@ sx126x::state::observe_irqs(uint16_t clear_mask, std::chrono::microseconds limit
     if (!wait_awake(limit)) {
         return std::optional<irq_observation>{};
     }
+    // Load the edge before the read, so that an IRQ that the read holds raised
+    // it. Every reset of the edge holds `spi_mu`, so none comes between.
+    const int64_t edge_us = dio1_edge_us.load();
     auto first = read_irq_if_awake(*this);
     if (!first) {
         return error(first.error());
@@ -891,7 +900,7 @@ sx126x::state::observe_irqs(uint16_t clear_mask, std::chrono::microseconds limit
     if (!*first) {
         return std::optional<irq_observation>{};
     }
-    irq_observation seen{.bits = **first};
+    irq_observation seen{.bits = **first, .edge_us = edge_us};
 
     // A duty-cycled chip goes to sleep at the end of a receive window without
     // an IRQ. When it does so between the check of BUSY and the frame, the
@@ -1077,6 +1086,13 @@ result<sx126x> sx126x::make(spi::master_bus& bus, config cfg) {
         return error(isr.error());
     }
     s->dio1_isr = std::move(*isr);
+    // Setting up the pin can latch an edge while DIO1 is already high, for
+    // example for a packet that the chip received before a warm start. Forget
+    // it, so that such an edge gives no receive time.
+    {
+        std::lock_guard spi(s->spi_mu);
+        s->forget_dio1_edge();
+    }
 
     return sx126x{std::move(s)};
 }
@@ -1152,6 +1168,13 @@ result<void> sx126x::try_sleep(sleep_mode mode) {
     std::lock_guard mode_lock(_state->mode_mu);
     uint8_t cfg = mode == sleep_mode::warm ? internal::sleep_warm_start : 0x00;
     auto cmd = _state->command1(internal::op_set_sleep, cfg); // SetSleep, §13.1.1
+    // The chip can lose its IRQs in a sleep, without ClearIrqStatus. Forget
+    // the DIO1 edge, as a clear does, so that it gives no receive time to a
+    // later packet.
+    {
+        std::lock_guard spi(_state->spi_mu);
+        _state->forget_dio1_edge();
+    }
     if (mode == sleep_mode::cold) {
         // Cold sleep loses the chip's calibration along with the rest of its
         // configuration. The next set_frequency must recalibrate.
@@ -1305,7 +1328,10 @@ result<void> sx126x::do_set_modulation(lora_modulation mod) {
     }
     // The chip uses the modulation from here on, even if the errata step
     // below fails.
-    _state->last_modulation = mod;
+    {
+        std::lock_guard g(_state->mu);
+        _state->last_modulation = mod;
+    }
     _state->update_preamble_window();
     // Errata §15.1: bit 2 of reg_tx_modulation must be cleared for 500 kHz LoRa
     // bandwidth and set for every other bandwidth to meet the modulation-quality
@@ -1589,7 +1615,8 @@ result<std::optional<rx_info>> sx126x::try_adopt_pending() {
             sx126x_set_rf_switch(s, chip_mode::stdby);
         }
         const bool crc_failed = irqs.contains(irq_flag::crc_err);
-        auto drained = sx126x_drain_received(s, crc_failed);
+        // The packet may have arrived before this boot, so its time is unknown.
+        auto drained = sx126x_drain_received(s, crc_failed, internal::no_edge);
         if (!drained) {
             return error(drained.error());
         }
