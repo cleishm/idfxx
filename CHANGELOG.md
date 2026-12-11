@@ -176,6 +176,13 @@ See [UPGRADING.md](UPGRADING.md#v20261206) for the steps that idfxx_task 3.0.0 n
   destroying a bus while a thread holds its lock is undefined behavior. The idfxx_event_group and
   idfxx_queue examples require idfxx_task `^3.0.0`.
 
+### New components
+
+- `idfxx_mdns` `1.0.0` — advertises the device's hostname and its DNS-SD services, with TXT records,
+  subtypes and delegated hosts. It runs one-shot PTR, SRV, TXT, A and AAAA queries, which block or
+  return a future. A browser follows the instances of a service type. Local lookups return the
+  services that the device advertises.
+
 ## v2026.11.18
 
 Six new components add SD and MMC card access, FAT filesystems on cards and flash, message digests
