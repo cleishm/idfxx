@@ -10,6 +10,7 @@
 
 #include <idfxx/http/server>
 
+#include <cstdint>
 #include <esp_http_server.h>
 #include <utility>
 
@@ -43,7 +44,17 @@ idfxx::result<void> idfxx::http::server::_populate_httpd_config(
     httpd_cfg.ctrl_port = cfg.ctrl_port;
     httpd_cfg.backlog_conn = cfg.backlog_conn;
     httpd_cfg.max_open_sockets = cfg.max_open_sockets;
-    httpd_cfg.max_uri_handlers = cfg.max_uri_handlers;
+#ifdef CONFIG_HTTPD_WS_SUPPORT
+    // Each WebSocket route has its own slot. One more slot routes the other requests.
+    if (cfg.max_ws_routes >= UINT16_MAX) {
+        return idfxx::error(idfxx::errc::invalid_arg);
+    }
+    httpd_cfg.max_uri_handlers = static_cast<uint16_t>(cfg.max_ws_routes + 1);
+    ctx->max_ws_routes = cfg.max_ws_routes;
+#else
+    // One slot routes all requests
+    httpd_cfg.max_uri_handlers = 1;
+#endif
     httpd_cfg.max_resp_headers = cfg.max_resp_headers;
     httpd_cfg.max_req_hdr_len = cfg.max_req_hdr_len;
     httpd_cfg.max_uri_len = cfg.max_uri_len;
@@ -60,10 +71,8 @@ idfxx::result<void> idfxx::http::server::_populate_httpd_config(
         cfg.keep_alive_interval ? static_cast<int>(cfg.keep_alive_interval->count()) : 0;
     httpd_cfg.keep_alive_count = cfg.keep_alive_count.value_or(0);
 
-    if (cfg.wildcard_uri_match) {
-        httpd_cfg.uri_match_fn = httpd_uri_match_wildcard;
-    }
-    // Handler registration reads this to decide which routes have a wildcard
+    // The server matches the routes itself, and httpd matches only its own slots
+    httpd_cfg.uri_match_fn = server::_match_slot;
     ctx->wildcard_uri_match = cfg.wildcard_uri_match;
 
     // ESP-IDF calls free() on global_user_ctx if no free function is set.

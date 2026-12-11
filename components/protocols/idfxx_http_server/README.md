@@ -5,15 +5,16 @@ Type-safe HTTP server for ESP32.
 ## Features
 
 - RAII lifecycle management (start/stop)
-- URI handler registration with `std::move_only_function` handlers
+- Request routing to `std::move_only_function` handlers, with no limit on the number of routes
 - Convenience methods for GET, POST, PUT, PATCH, DELETE, HEAD
 - Wildcard and any-method URI matching
-- Server-wide error handlers for custom error responses (e.g. 404 pages), also callable from URI
+- 404 and 405 responses for requests that no route matches
+- Server-wide error handlers for custom error responses (e.g. 404 pages), also callable from route
   handlers
 - Request header, query string, and body parsing. The body is readable as an `idfxx::byte_source`
 - Chunked and complete response sending
 - Session open/close callbacks
-- WebSocket endpoint support (when `CONFIG_HTTPD_WS_SUPPORT` is enabled)
+- WebSocket route support (when `CONFIG_HTTPD_WS_SUPPORT` is enabled)
 - Reading WebSocket frames larger than the receive buffer in parts (ESP-IDF 6.1+)
 - Binding the server to a single network interface (ESP-IDF 6.1+)
 - Chrono-typed timeouts and keep-alive intervals
@@ -33,7 +34,7 @@ Add to your project's `idf_component.yml`:
 ```yaml
 dependencies:
   idfxx_http_server:
-    version: "^3.0.0"
+    version: "^4.0.0"
 ```
 
 Or add `idfxx_http_server` to the `REQUIRES` list in your component's `CMakeLists.txt`.
@@ -100,7 +101,9 @@ if (!r) {
 ### Custom Error Responses
 
 Register a handler to replace the default response for an HTTP error, whether the server detects it
-itself or a URI handler raises it with `handle_error()`:
+itself or a route handler raises it with `handle_error()`. The server detects `not_found` (404) when
+no route matches the path of a request. It detects `method_not_allowed` (405) when routes match the
+path but none of them is registered for the method of the request:
 
 ```cpp
 using idfxx::http::status_code;
@@ -235,12 +238,16 @@ idfxx::http::server srv({.server_port = 80, .bind_to_device = "st1"});
 - `config::wildcard_uri_match` - Match routes that end with `*` (any trailing characters), `?` (the
   character before it is optional) or `?*` (both). `request::wildcard()` returns the part of the
   path that the `*` matched
+- `config::max_ws_routes` - Number of WebSocket route slots (default 8, CONFIG_HTTPD_WS_SUPPORT)
 
-**Handler Registration:**
-- `on(method, uri, handler)` / `try_on(...)` - Register for specific method
-- `on_any(uri, handler)` / `try_on_any(...)` - Register for any method
+**Route Registration:**
+- `on(method, uri, handler)` / `try_on(...)` - Register a route for a specific method
+- `on_any(uri, handler)` / `try_on_any(...)` - Register a route for any method
 - `on_get` / `on_post` / `on_put` / `on_patch` / `on_delete` / `on_head` + `try_` variants
-- `unregister_handler(method, uri)` / `try_unregister_handler(...)`
+- `unregister_handler(method, uri)` / `try_unregister_handler(...)` - Unregister a route for a
+  specific method
+- `unregister_any(uri)` / `try_unregister_any(...)` - Unregister a route that `on_any()`
+  registered
 
 **Error Handlers:**
 - `on_error(status, handler)` / `try_on_error(...)` - Register a server-wide handler for an HTTP
@@ -249,7 +256,7 @@ idfxx::http::server srv({.server_port = 80, .bind_to_device = "st1"});
   error response
 
 **WebSocket (CONFIG_HTTPD_WS_SUPPORT):**
-- `on_ws(uri, handler[, ws_cfg])` / `try_on_ws(...)` - Register WebSocket endpoint
+- `on_ws(uri, handler[, ws_cfg])` / `try_on_ws(...)` - Register a WebSocket route (uses one slot)
 
 **Session:**
 - `close_session(sockfd)` / `try_close_session(sockfd)` - Close client connection
@@ -257,14 +264,16 @@ idfxx::http::server srv({.server_port = 80, .bind_to_device = "st1"});
 ## Error Handling
 
 - **HTTP server errors**: `server::errc` enum maps to ESP-IDF `ESP_ERR_HTTPD_*` codes
-  - `handlers_full` - All URI handler slots are full
-  - `handler_exists` - Duplicate handler registration
+  - `handlers_full` - All WebSocket route slots are in use (see `config::max_ws_routes`)
+  - `handler_exists` - A route that is already registered for the same method, or with `on_any()`,
+    matches the new URI, or an error handler is already registered for the status
   - `invalid_request` - Invalid or incomplete request, or receiving it failed (including a
     connection that closes before the whole request body arrives)
   - `result_truncated` - Result string truncated
   - `resp_header` - Too many response headers (over `max_resp_headers`), or headers too large
   - `resp_send` - Error sending response
-  - `alloc_mem` - Memory allocation failed
+  - `alloc_mem` - Memory allocation failed. idfxx never returns it: a failed allocation throws
+    `std::bad_alloc`, or aborts when exceptions are disabled
   - `task` - Failed to create server task
 - **Dual API Pattern**: `try_*` methods return `idfxx::result<T>`. Throwing methods raise
   `std::system_error` and require `CONFIG_COMPILER_CXX_EXCEPTIONS`
@@ -286,7 +295,7 @@ idfxx::http::server srv({.server_port = 80, .bind_to_device = "st1"});
   would be unsafe
 - **Request lifetime**: The `request` object is only valid during the handler invocation. Do not
   store references to it
-- **Thread safety**: Registering and unregistering URI handlers and error handlers is safe from
+- **Thread safety**: Registering and unregistering routes and error handlers is safe from
   any task. From a task other than the server task, the call waits until the server task has made
   the change. The server task does this between requests. As a result, the caller must not hold a
   lock or other resource that a running handler waits for. Otherwise the two tasks deadlock
@@ -298,7 +307,26 @@ idfxx::http::server srv({.server_port = 80, .bind_to_device = "st1"});
   can't fail and are always available
 - **Percent-encoding**: `path()`, `wildcard()` and `query_param()` return the text as it is in the
   request URI. They do not percent-decode it
+- **Route matching**: A route matches a request when its URI matches the path of the request and
+  the route is registered for the method of the request or for any method. When several routes
+  match a request, the route that was registered first handles it. When no route matches the path,
+  the server responds with `not_found` (404). When routes match the path but none of them is
+  registered for the method, the server responds with `method_not_allowed` (405). An error handler
+  that is registered with `on_error()` can replace both responses
+- **Duplicate routes**: Registering a route fails with `handler_exists` when a route that is already
+  registered for the same method, or with `on_any()`, matches the new URI as a path. With
+  `wildcard_uri_match`, registering `/items/a` after `/items/*` therefore fails. Registering
+  `/items/*` after `/items/a` succeeds, and `/items/a` then handles its own path
 - **WebSocket**: WebSocket support requires `CONFIG_HTTPD_WS_SUPPORT` to be enabled in menuconfig
+- **WebSocket route slots**: The number of routes has no limit. Each WebSocket route uses one slot.
+  `config::max_ws_routes` sets the number of slots (default 8). When all slots are in use,
+  `on_ws()` fails with `handlers_full`. Unregistering a WebSocket route frees its slot. A
+  WebSocket route is a route for GET requests
+- **ESP-IDF handle**: Register routes and error handlers through the server, not directly with
+  ESP-IDF through `server::idf_handle()`. The server answers every request itself, including a
+  request that no route matches. As a result, `httpd_register_uri_handler()` fails with
+  `ESP_ERR_HTTPD_HANDLER_EXISTS`. ESP-IDF does not call an error handler that is registered with
+  `httpd_register_err_handler()` for a 404 or 405 error
 - **WebSocket frame size**: `ws_recv()` needs the whole payload to fit in the buffer. A larger frame
   fails with `invalid_size`, and its payload is left unread. The server cannot receive further
   frames on a connection with unread payload, so the connection is closed when the handler returns,
@@ -315,7 +343,7 @@ idfxx::http::server srv({.server_port = 80, .bind_to_device = "st1"});
 - **Error handlers and the connection**: An error handler that returns success keeps the connection
   open, except for `internal_server_error`, which always closes it. An error handler that returns an
   error closes it. After `handle_error()`, the response is complete, so send nothing further. The
-  connection is closed once the URI handler returns if the error handler failed, if the status is
+  connection is closed once the route handler returns if the error handler failed, if the status is
   `internal_server_error`, or if no error handler is registered (the default error response is sent
   then). For errors that the server detects while receiving a request (e.g. `bad_request`,
   `request_timeout`, `uri_too_long`, `request_header_fields_too_large`), the handler may be called
