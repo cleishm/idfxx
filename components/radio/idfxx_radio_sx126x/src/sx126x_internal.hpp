@@ -352,6 +352,14 @@ struct sx126x::state {
     /// and config::longest_preamble. Takes `mu`.
     void update_preamble_window();
 
+    /// Updates `rx_progress` after a read of the IRQ register that found the
+    /// bits `bits` set and cleared the bits `cleared`. Requires `mu` held.
+    void advance_reception(uint16_t bits, uint16_t cleared) {
+        rx_progress = sx126x_internal::next_reception_progress(
+            rx_progress, bits, cleared, std::chrono::steady_clock::now(), preamble_window
+        );
+    }
+
     // Band of the most recent CalibrateImage, so retuning within the same band
     // (e.g. frequency hopping) skips the redundant recalibration. Cleared on
     // cold sleep, which loses the chip's calibration.

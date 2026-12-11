@@ -93,17 +93,13 @@ template<
         return std::nullopt;
     }
 
-    // Symbol duration Tsym = 2^SF / BW. Durations are computed as
-    // n·2^SF·6e6 / BW in integer arithmetic, with BW in units of 1/6 Hz. The
-    // sleep window rounds down (wake early) and the listen window rounds up
+    // The sleep window rounds down (wake early) and the listen window rounds up
     // (listen longer).
-    const auto bw = static_cast<int64_t>(detail::channel_bandwidth_sixth_hz(mod.bw));
-    const int64_t sym_x_6e6 = (int64_t{1} << std::to_underlying(mod.sf)) * 6'000'000;
-    const auto symbols_floor = [&](int64_t n) {
-        return std::chrono::microseconds{n * sym_x_6e6 / bw};
+    const auto symbols_floor = [&](uint64_t n) {
+        return detail::symbols_duration(mod, n * 4, detail::rounding::down);
     };
-    const auto symbols_ceil = [&](int64_t n) {
-        return std::chrono::microseconds{(n * sym_x_6e6 + bw - 1) / bw};
+    const auto symbols_ceil = [&](uint64_t n) {
+        return detail::symbols_duration(mod, n * 4, detail::rounding::up);
     };
 
     const auto sleep = symbols_floor(sender_preamble - 2 * min_symbols);

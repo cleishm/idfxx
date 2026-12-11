@@ -427,42 +427,46 @@ TEST_CASE(
     constexpr uint16_t header = codec::irq_bit_header_valid;
     constexpr uint16_t rx_done = codec::irq_bit_rx_done;
     constexpr std::optional<microseconds> window{microseconds{1'000}};
+    // A time point `us` microseconds after the clock's epoch.
+    constexpr auto at = [](int64_t us) {
+        return std::chrono::steady_clock::time_point{microseconds{us}};
+    };
 
     // A new preamble starts the deadline at the read.
-    auto p = codec::next_reception_progress({}, preamble, 0, microseconds{5'000}, window);
-    TEST_ASSERT_TRUE(p == (progress{reception::preamble, microseconds{6'000}, true}));
+    auto p = codec::next_reception_progress({}, preamble, 0, at(5'000), window);
+    TEST_ASSERT_TRUE(p == (progress{reception::preamble, at(6'000), true}));
 
     // Reads that find the same uncleared IRQ keep the deadline, then the stage returns to none.
-    p = codec::next_reception_progress(p, preamble, 0, microseconds{5'999}, window);
-    TEST_ASSERT_TRUE(p == (progress{reception::preamble, microseconds{6'000}, true}));
-    p = codec::next_reception_progress(p, preamble, 0, microseconds{6'000}, window);
+    p = codec::next_reception_progress(p, preamble, 0, at(5'999), window);
+    TEST_ASSERT_TRUE(p == (progress{reception::preamble, at(6'000), true}));
+    p = codec::next_reception_progress(p, preamble, 0, at(6'000), window);
     TEST_ASSERT_TRUE(p.stage == reception::none);
     // The same IRQ does not bring the stage back.
-    p = codec::next_reception_progress(p, preamble, 0, microseconds{7'000}, window);
+    p = codec::next_reception_progress(p, preamble, 0, at(7'000), window);
     TEST_ASSERT_TRUE(p.stage == reception::none);
 
     // An IRQ that the previous read cleared and that is set again is a new detection, and it
     // starts the deadline again.
-    p = codec::next_reception_progress({}, preamble, preamble, microseconds{0}, window);
-    TEST_ASSERT_TRUE(p == (progress{reception::preamble, microseconds{1'000}, false}));
-    p = codec::next_reception_progress(p, 0, 0, microseconds{500}, window);
-    TEST_ASSERT_TRUE(p == (progress{reception::preamble, microseconds{1'000}, false}));
-    p = codec::next_reception_progress(p, preamble, preamble, microseconds{900}, window);
-    TEST_ASSERT_TRUE(p == (progress{reception::preamble, microseconds{1'900}, false}));
+    p = codec::next_reception_progress({}, preamble, preamble, at(0), window);
+    TEST_ASSERT_TRUE(p == (progress{reception::preamble, at(1'000), false}));
+    p = codec::next_reception_progress(p, 0, 0, at(500), window);
+    TEST_ASSERT_TRUE(p == (progress{reception::preamble, at(1'000), false}));
+    p = codec::next_reception_progress(p, preamble, preamble, at(900), window);
+    TEST_ASSERT_TRUE(p == (progress{reception::preamble, at(1'900), false}));
 
     // A header that a read finds after the deadline wins over the expiry, and the header stage
     // does not expire.
-    p = codec::next_reception_progress({}, preamble, preamble, microseconds{0}, window);
-    p = codec::next_reception_progress(p, header, header, microseconds{5'000}, window);
+    p = codec::next_reception_progress({}, preamble, preamble, at(0), window);
+    p = codec::next_reception_progress(p, header, header, at(5'000), window);
     TEST_ASSERT_TRUE(p.stage == reception::header);
-    p = codec::next_reception_progress(p, 0, 0, microseconds{9'000}, window);
+    p = codec::next_reception_progress(p, 0, 0, at(9'000), window);
     TEST_ASSERT_TRUE(p.stage == reception::header);
-    p = codec::next_reception_progress(p, rx_done, rx_done, microseconds{9'500}, window);
+    p = codec::next_reception_progress(p, rx_done, rx_done, at(9'500), window);
     TEST_ASSERT_TRUE(p.stage == reception::none);
 
     // Without a window, the driver does not know the modulation, and the stage does not expire.
-    p = codec::next_reception_progress({}, preamble, preamble, microseconds{0}, std::nullopt);
-    p = codec::next_reception_progress(p, 0, 0, microseconds{60'000'000}, std::nullopt);
+    p = codec::next_reception_progress({}, preamble, preamble, at(0), std::nullopt);
+    p = codec::next_reception_progress(p, 0, 0, at(60'000'000), std::nullopt);
     TEST_ASSERT_TRUE(p.stage == reception::preamble);
 }
 

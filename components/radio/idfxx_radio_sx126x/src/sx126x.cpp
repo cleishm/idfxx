@@ -109,6 +109,18 @@ result<std::shared_ptr<internal::op_latch>> claim_data_path(
     return latch;
 }
 
+// Restores the caller's packet params (SetPacketParams, §13.4.6) before a
+// receive. Transmit re-issues them with payload_length set to that packet's
+// size. Without this step, the chip receives with the payload length of the
+// last transmit. §13.4.6 (table 13-68) defines payload_length as the maximum
+// that the receiver accepts, and a fixed-length header receives exactly that
+// length.
+result<void> write_rx_packet_params(sx126x::state& s) {
+    return s.write_command(
+        internal::op_set_packet_params, internal::pack_packet_params(s.last_packet_params)
+    );
+}
+
 // Clears the preamble and header IRQs and resets the reception state, before
 // a receive command. A previous listen can leave these IRQs set: the chip
 // keeps them across a sleep, and the worker does not clear an IRQ that is not
@@ -168,16 +180,7 @@ result<void> arm_stream_receive(
     if (auto e = apply_rx_boost(s); !e) {
         return fail(e.error());
     }
-    // Restore the caller's packet params (SetPacketParams, §13.4.6). Transmit
-    // re-issues them with payload_length set to that packet's size. Without
-    // this step, the chip enters RX with the payload length of the last
-    // transmit. §13.4.6 (table 13-68) defines payload_length as the maximum
-    // that the receiver accepts. Arm RX with the caller's packet params, not
-    // the values that a transmit left behind.
-    if (auto e = s.write_command(
-            internal::op_set_packet_params, internal::pack_packet_params(s.last_packet_params)
-        );
-        !e) {
+    if (auto e = write_rx_packet_params(s); !e) {
         return fail(e.error());
     }
     // Reset the receive write pointer (SetBufferBaseAddress, §13.4.8). SetRx
@@ -921,11 +924,7 @@ sx126x::state::observe_irqs(uint16_t clear_mask, std::chrono::microseconds limit
     uncleared = (uncleared & seen.bits & ~clear_mask) | (handled & ~cleared);
     seen.clear_pending = uncleared != 0;
     spi.unlock();
-    const auto now = std::chrono::duration_cast<std::chrono::microseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()
-    );
-    rx_progress =
-        internal::next_reception_progress(rx_progress, seen.bits, cleared, now, preamble_window);
+    advance_reception(seen.bits, cleared);
     return std::optional<irq_observation>{seen};
 }
 
@@ -1406,13 +1405,7 @@ result<idfxx::future<rx_info>> sx126x::do_start_receive(byte_span buffer) {
         reset_idle(s);
         return error(e.error());
     }
-    // Receive with the caller's packet params, as a stream receive does. A
-    // transmit leaves its own payload length in the chip, and a fixed-length
-    // header receives exactly that length.
-    if (auto e = s.write_command(
-            internal::op_set_packet_params, internal::pack_packet_params(s.last_packet_params)
-        );
-        !e) {
+    if (auto e = write_rx_packet_params(s); !e) {
         reset_idle(s);
         return error(e.error());
     }
@@ -1642,7 +1635,7 @@ result<void> sx126x::try_clear_irq_status(flags<irq_flag> mask) {
     // Read and clear in one hold of `spi_mu`, so that the call knows which of
     // the bits were set. `mu` is not held, because the wait can last a sleep
     // window of a duty-cycled listen.
-    uint16_t were_set = 0;
+    uint16_t read_bits = 0;
     {
         std::lock_guard spi(s.spi_mu);
         if (auto e = s.wait_busy_waking(); !e) {
@@ -1659,24 +1652,12 @@ result<void> sx126x::try_clear_irq_status(flags<irq_flag> mask) {
             return e;
         }
         s.uncleared &= ~bits;
-        were_set = *read & bits;
+        read_bits = *read;
     }
-    // A packet whose end or header IRQ this call cleared never reaches the
-    // worker or reception_state(), so the reception state follows the clear,
-    // as it follows a read.
-    const auto now = std::chrono::duration_cast<std::chrono::microseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()
-    );
+    // The call takes the IRQs that it clears from the worker and from
+    // reception_state(), so the reception state follows its read and clear.
     std::lock_guard g(s.mu);
-    s.rx_progress = internal::next_reception_progress(
-        s.rx_progress,
-        were_set &
-            (internal::irq_bits_packet_end | internal::irq_bit_preamble_detected |
-             internal::irq_bit_header_valid),
-        bits,
-        now,
-        s.preamble_window
-    );
+    s.advance_reception(read_bits, bits);
     return {};
 }
 

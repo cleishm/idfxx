@@ -92,6 +92,55 @@ namespace detail {
     return 8u + static_cast<uint32_t>(ceil_term) * static_cast<uint32_t>(cr_n + 4);
 }
 
+/// Symbols that every packet sends after its preamble and before its header,
+/// times 4: the 2 symbols of sync word and the 2.25 symbols of start of frame.
+inline constexpr uint64_t sync_and_sfd_symbols_x4 = 17;
+
+/// Symbols of the header block, which carries a variable-length header.
+inline constexpr uint64_t header_block_symbols = 8;
+
+/// How symbols_duration() rounds to a whole microsecond.
+enum class rounding { nearest, down, up };
+
+/// Returns the time of `symbols_x4` / 4 symbols at the modulation `mod`. A
+/// symbol lasts 2^SF / BW. With the bandwidth in 1/6 Hz, the time in µs is
+/// `symbols_x4 · 2^SF · 6e6 / (4 · BW)`, which is exact integer arithmetic.
+[[nodiscard]] constexpr std::chrono::microseconds
+symbols_duration(const lora_modulation& mod, uint64_t symbols_x4, rounding r) noexcept {
+    const uint64_t numerator =
+        symbols_x4 * (uint64_t{1} << std::to_underlying(mod.sf)) * 6'000'000ull;
+    const uint64_t denominator = 4ull * channel_bandwidth_sixth_hz(mod.bw);
+    uint64_t us = 0;
+    switch (r) {
+    case rounding::nearest:
+        us = (numerator + denominator / 2) / denominator;
+        break;
+    case rounding::down:
+        us = numerator / denominator;
+        break;
+    case rounding::up:
+        us = (numerator + denominator - 1) / denominator;
+        break;
+    }
+    return std::chrono::microseconds{static_cast<int64_t>(us)};
+}
+
+/// Returns the longest time that a receiver reports a packet at
+/// `reception::preamble`: from the start of the preamble to the end of the
+/// header. A packet with a fixed-length header has no header stage, so the
+/// time lasts to the end of the packet. Rounds up.
+[[nodiscard]] constexpr std::chrono::microseconds
+preamble_stage_time(const lora_modulation& mod, const lora_packet_params& pkt) noexcept {
+    const uint64_t after_preamble = pkt.header == header_type::fixed
+        ? payload_symbols(
+              mod.sf, mod.cr, pkt.header, pkt.crc_on, mod.low_data_rate_optimize, pkt.payload_length
+          )
+        : header_block_symbols;
+    return symbols_duration(
+        mod, (pkt.preamble_length + after_preamble) * 4 + sync_and_sfd_symbols_x4, rounding::up
+    );
+}
+
 } // namespace detail
 /// @endcond
 
@@ -137,24 +186,15 @@ namespace detail {
     const lora_packet_params& pkt,
     size_t payload_length
 ) noexcept {
-    const uint64_t bw_sixth_hz = detail::channel_bandwidth_sixth_hz(mod.bw);
-    const uint64_t sf = std::to_underlying(mod.sf);
     const uint32_t n_payload = detail::payload_symbols(
         mod.sf, mod.cr, pkt.header, pkt.crc_on, mod.low_data_rate_optimize, payload_length
     );
 
-    // Total symbol count scaled ×4 so the 4.25-symbol preamble offset (×4 = 17)
-    // stays integral.
-    const uint64_t n_symbol_x4 = (static_cast<uint64_t>(pkt.preamble_length) + n_payload) * 4 + 17;
-
-    // T = n_symbol · (2^SF / BW). Fold the ×4 of n_symbol_x4 and the 1/6 Hz
-    // unit of the bandwidth into the divisor and scale by 1e6 µs/s, then round
-    // to the nearest microsecond. All steps use integer arithmetic, so the
-    // result is deterministic and constexpr-evaluable.
-    const uint64_t numerator = n_symbol_x4 * (uint64_t{1} << sf) * 6'000'000ull;
-    const uint64_t denominator = 4ull * bw_sixth_hz;
-    const uint64_t us = (numerator + denominator / 2) / denominator;
-    return std::chrono::microseconds{static_cast<int64_t>(us)};
+    // Total symbol count scaled ×4 so the 4.25-symbol sync word and start of
+    // frame stay integral.
+    const uint64_t n_symbol_x4 = (static_cast<uint64_t>(pkt.preamble_length) + n_payload) * 4 +
+        detail::sync_and_sfd_symbols_x4;
+    return detail::symbols_duration(mod, n_symbol_x4, detail::rounding::nearest);
 }
 
 } // namespace idfxx::radio

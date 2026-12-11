@@ -331,56 +331,30 @@ inline constexpr uint16_t irq_bits_packet_end =
 /// preamble stage, for the time that the chip takes to raise its IRQ.
 inline constexpr uint32_t preamble_window_margin_symbols = 2;
 
-/// Returns the time of `symbols_x4` / 4 symbols at the modulation `mod`,
-/// rounded up to the next microsecond.
-[[nodiscard]] constexpr std::chrono::microseconds
-symbols_time_x4(const lora_modulation& mod, uint64_t symbols_x4) noexcept {
-    const uint64_t numerator =
-        symbols_x4 * (uint64_t{1} << std::to_underlying(mod.sf)) * 6'000'000ull;
-    const uint64_t denominator = 4ull * detail::channel_bandwidth_sixth_hz(mod.bw);
-    return std::chrono::microseconds{
-        static_cast<int64_t>((numerator + denominator - 1) / denominator)
-    };
-}
-
 /// Returns the longest time that a packet stays at the preamble stage after
 /// the chip detects its preamble. The chip can detect a preamble at its first
-/// symbols, so the window covers the whole preamble. The preamble is
-/// `longest_preamble` symbols or the preamble length of `pkt`, whichever is
-/// longer.
-///
-/// - With a variable-length header, the stage ends with the header IRQ: after
-///   the preamble, the 4.25 symbols of sync word and start of frame, and the
-///   8 symbols of the header block.
-/// - With a fixed-length header, the chip raises no header IRQ, and the stage
-///   ends with the end of the packet: the whole packet, at the payload length
-///   of `pkt`.
-///
-/// Both windows add preamble_window_margin_symbols.
+/// symbols, so the window covers the whole preamble stage (see
+/// detail::preamble_stage_time) and preamble_window_margin_symbols. The
+/// preamble is `longest_preamble` symbols or the preamble length of `pkt`,
+/// whichever is longer.
 [[nodiscard]] constexpr std::chrono::microseconds preamble_window(
     const lora_modulation& mod,
     const lora_packet_params& pkt,
     uint16_t longest_preamble
 ) noexcept {
-    const uint64_t preamble = std::max(pkt.preamble_length, longest_preamble);
-    if (pkt.header == header_type::fixed) {
-        lora_packet_params longest = pkt;
-        longest.preamble_length = static_cast<uint16_t>(preamble);
-        return time_on_air(mod, longest, pkt.payload_length) +
-            symbols_time_x4(mod, uint64_t{preamble_window_margin_symbols} * 4);
-    }
-    constexpr uint64_t header_block_symbols = 8;
-    return symbols_time_x4(
-        mod, (preamble + header_block_symbols + preamble_window_margin_symbols) * 4 + 17
-    );
+    lora_packet_params longest = pkt;
+    longest.preamble_length = std::max(pkt.preamble_length, longest_preamble);
+    return detail::preamble_stage_time(mod, longest) +
+        detail::symbols_duration(
+               mod, uint64_t{preamble_window_margin_symbols} * 4, detail::rounding::up
+        );
 }
 
 /// The reception stage, and the time at which a preamble stage ends if no
-/// header or packet end follows it. The time counts from any fixed point,
-/// such as the boot.
+/// header or packet end follows it.
 struct reception_progress {
     reception stage = reception::none;
-    std::chrono::microseconds preamble_deadline{0};
+    std::chrono::steady_clock::time_point preamble_deadline{};
     /// Whether the last read found the preamble IRQ set and left it set. The
     /// next read that finds it set then sees the same detection.
     bool preamble_seen = false;
@@ -409,7 +383,7 @@ struct reception_progress {
     reception_progress current,
     uint16_t irq_bits,
     uint16_t cleared_bits,
-    std::chrono::microseconds now,
+    std::chrono::steady_clock::time_point now,
     std::optional<std::chrono::microseconds> window
 ) noexcept {
     const bool preamble_set = (irq_bits & irq_bit_preamble_detected) != 0;
