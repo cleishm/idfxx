@@ -10,11 +10,14 @@
 // SX1261/2 datasheet (DS_SX1261-2_V2.2); section and table references below
 // are to that revision.
 
+#include <idfxx/radio/airtime.hpp>
 #include <idfxx/radio/types.hpp>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <optional>
 #include <quanta/decibel>
 #include <quanta/electro>
 #include <span>
@@ -322,6 +325,82 @@ inline constexpr uint16_t irq_bits_packet_end =
         return reception::preamble;
     }
     return current;
+}
+
+/// Symbols that the preamble window allows after the event that ends the
+/// preamble stage, for the time that the chip takes to raise its IRQ.
+inline constexpr uint32_t preamble_window_margin_symbols = 2;
+
+/// Returns the longest time that a packet stays at the preamble stage after
+/// the chip detects its preamble. The chip can detect a preamble at its first
+/// symbols, so the window covers the whole preamble stage (see
+/// detail::preamble_stage_time) and preamble_window_margin_symbols. The
+/// preamble is `longest_preamble` symbols or the preamble length of `pkt`,
+/// whichever is longer.
+[[nodiscard]] constexpr std::chrono::microseconds preamble_window(
+    const lora_modulation& mod,
+    const lora_packet_params& pkt,
+    uint16_t longest_preamble
+) noexcept {
+    lora_packet_params longest = pkt;
+    longest.preamble_length = std::max(pkt.preamble_length, longest_preamble);
+    return detail::preamble_stage_time(mod, longest) +
+        detail::symbols_duration(
+               mod, uint64_t{preamble_window_margin_symbols} * 4, detail::rounding::up
+        );
+}
+
+/// The reception stage, and the time at which a preamble stage ends if no
+/// header or packet end follows it.
+struct reception_progress {
+    reception stage = reception::none;
+    std::chrono::steady_clock::time_point preamble_deadline{};
+    /// Whether the last read found the preamble IRQ set and left it set. The
+    /// next read that finds it set then sees the same detection.
+    bool preamble_seen = false;
+
+    [[nodiscard]] constexpr bool operator==(const reception_progress&) const noexcept = default;
+};
+
+/// Returns the reception progress after a read of the IRQ register at time
+/// `now`. The read found the bits `irq_bits` set and then cleared the bits
+/// `cleared_bits`. The stage follows next_reception() with `irq_bits`.
+///
+/// The chip raises no IRQ when a detected preamble is noise, so the stage
+/// could stay at `preamble` until the next packet ends. To prevent this, a
+/// stage of `preamble` returns to `none` at its deadline. A new detection
+/// starts the deadline again at `now` plus `window`. A preamble IRQ is a new
+/// detection when the previous read cleared it or did not find it set. A
+/// reset of the progress forgets the previous read, so the first read after it
+/// counts a set preamble IRQ as new. The first read that finds a detection is
+/// often later than the detection, so the deadline is never early.
+///
+/// The stage leaves `preamble` only by a read, because the chip does not
+/// raise the header IRQ on DIO1. A read that holds the header IRQ moves the
+/// stage to `header` before the deadline applies. Without a `window`, the
+/// driver does not know the modulation, and the stage does not expire.
+[[nodiscard]] constexpr reception_progress next_reception_progress(
+    reception_progress current,
+    uint16_t irq_bits,
+    uint16_t cleared_bits,
+    std::chrono::steady_clock::time_point now,
+    std::optional<std::chrono::microseconds> window
+) noexcept {
+    const bool preamble_set = (irq_bits & irq_bit_preamble_detected) != 0;
+    reception_progress next{
+        .stage = next_reception(current.stage, irq_bits),
+        .preamble_deadline = current.preamble_deadline,
+        .preamble_seen = preamble_set && (cleared_bits & irq_bit_preamble_detected) == 0,
+    };
+    if (next.stage != reception::preamble || !window) {
+        return next;
+    }
+    if (preamble_set && !current.preamble_seen) {
+        next.preamble_deadline = now + *window;
+    } else if (now >= next.preamble_deadline) {
+        next.stage = reception::none;
+    }
+    return next;
 }
 
 /// Whether a status byte (GetStatus, §13.5.1, table 13-76) reports that the

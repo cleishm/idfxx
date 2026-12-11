@@ -195,8 +195,19 @@ starting its TCXO, or processing a command. The call then returns the state that
 tracks, and it sends nothing to the chip. A frame that reaches the chip in a sleep window gets no
 valid reply, and the driver discards such a reply. The chip gives no signal when a detected preamble
 is noise and no packet follows:
-- In continuous receive, the state stays at `preamble` until the next packet ends or the radio
-  starts a new receive.
+- The driver times a detected preamble from the first read that finds it: at a DIO1 edge, at the
+  worker poll (once a second), or in a `reception_state()` call. The state returns to `none` when
+  no header follows within the time of the longest preamble, the 4.25 symbols of sync word and
+  start of frame, the 8 symbols of the header and 2 more symbols. With a fixed-length header, the
+  time is that of the whole packet and 2 more symbols. The state changes at the first read of the
+  chip after that time. A `reception_state()` call that finds the chip busy returns the state that
+  the driver tracks.
+- The longest preamble is the preamble length of the packet params, or `config::longest_preamble`
+  if that is longer. The chip receives a preamble that is longer than the preamble length of its
+  packet params. Set `config::longest_preamble` when the node listens with a shorter preamble
+  length than the packets that it receives.
+- The driver times a preamble only after `set_modulation`. Before then, in continuous receive, the
+  state stays at `preamble` until the next packet ends or the radio starts a new receive.
 - In a duty-cycled listen, the chip goes back to sleep when its listen timer ends. The state
   returns to `none` at the next worker poll (once a second) that finds the chip asleep.
 
@@ -240,6 +251,7 @@ is noise and no packet follows:
 | `rx_boost`             | `false`                          | Boosted-RX gain: better sensitivity, but higher receive current.                       |
 | `busy_timeout`         | `100 ms`                         | Chip worst-case post-sleep wake is ~3.5 ms.                                            |
 | `dio1_mask`            | `std::nullopt`                   | IRQ flags that raise DIO1. Unset = driver default (tx/rx done, preamble, CRC, CAD). The chip records every IRQ that the driver handles in either case. |
+| `longest_preamble`     | `std::nullopt`                   | Longest preamble, in symbols, of a packet that the node receives. Unset = the preamble length of the packet params. Sets how long `reception_state()` stays at `preamble` without a header. |
 | `warm_start`           | `false`                          | Attach to an already configured chip: no reset pulse, no configuration commands.       |
 | `loop`                 | `nullptr`                        | Event loop to post radio events on. `nullptr` disables event posting.                  |
 | `worker_priority`      | `18`                             | High enough to keep up with PHY events. Must be below `configMAX_PRIORITIES`.          |
@@ -322,7 +334,9 @@ Uses `idfxx::result<T>` / `idfxx::errc` from `idfxx_core`:
   `config::dio1_mask`.
 
   A warm-started driver does not know whether the chip is listening, so `reception_state()` reports
-  `reception::none` until the driver starts a receive. A warm-started driver also writes no IRQ
+  `reception::none` until the driver starts a receive. It also does not know the modulation and the
+  packet params. Set both before the driver starts a receive or a transmit: every receive and
+  transmit writes the packet params that the driver holds. A warm-started driver also writes no IRQ
   masks, so the chip keeps the masks of the cold start. A chip that a 3.x driver configured records
   only the IRQs in its DIO1 mask and never `header_valid`. Until a cold start configures the chip
   again, `reception_state()` can then miss the preamble and header stages of a packet.

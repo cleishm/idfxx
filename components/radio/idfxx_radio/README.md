@@ -218,8 +218,9 @@ behavior.
   completion is still observable through events when an event loop is configured.
 - `reception_state` does not wake a sleeping chip and does not end a duty-cycled listen. Some chips
   (for example the SX126x) give no signal when a detected preamble is noise and no packet follows.
-  In continuous receive, the state can then stay at `preamble` until the next packet ends or the
-  radio starts a new receive. Limit how long you wait on `preamble`.
+  The driver then returns the state to `none` after a time that depends on the packet params: for a
+  variable-length header, the time of the preamble and the header. The documentation of each driver
+  gives the time and when it applies. Limit how long you wait on `preamble`.
 - The base interface intentionally omits chip-specific concerns such as TCXO configuration,
   IRQ-register bitfields, and CAD detection thresholds. Concrete drivers such as
   `idfxx::radio::sx126x` provide them.

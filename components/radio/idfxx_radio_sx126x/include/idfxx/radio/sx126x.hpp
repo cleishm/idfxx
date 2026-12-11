@@ -267,6 +267,24 @@ public:
         /// typically leave out preamble_detected, so that DIO1 only rises once
         /// a packet has fully arrived.
         std::optional<flags<sx126x_irq_flag>> dio1_mask = std::nullopt;
+        /// Longest preamble, in symbols, of a packet that this node receives.
+        /// Leave unset to use the preamble length of the packet params.
+        ///
+        /// The chip raises no IRQ when a preamble that it detected is noise.
+        /// As a result, @ref lora_transceiver::reception_state returns to
+        /// `reception::none` when no header follows a detected preamble within
+        /// the time of the longest preamble and the header. For a fixed-length
+        /// header, the time is that of the whole packet. The driver uses the
+        /// longer of this value and the preamble length of the packet params.
+        /// It times a detected preamble only after
+        /// @ref lora_transceiver::set_modulation.
+        ///
+        /// The chip receives a preamble that is longer than the preamble length
+        /// of its packet params. Set this value when the node listens with a
+        /// shorter preamble length than the packets that it receives. Otherwise
+        /// @ref lora_transceiver::reception_state can report `reception::none`
+        /// while a long preamble is still arriving.
+        std::optional<uint16_t> longest_preamble = std::nullopt;
         /// Attach to an already configured chip instead of resetting and
         /// reconfiguring it. No reset pulse and no configuration command is
         /// issued at construction. The chip is assumed to keep the
@@ -286,6 +304,11 @@ public:
         /// and never header_valid. Until a cold start configures the chip
         /// again, @ref lora_transceiver::reception_state can then miss the
         /// preamble and header stages of a packet.
+        ///
+        /// A warm-started driver does not know the modulation and the packet
+        /// params. Set both before the driver starts a receive or a transmit:
+        /// every receive and transmit writes the packet params that the driver
+        /// holds.
         bool warm_start = false;
         /// Event loop to post radio events on. nullptr disables posting.
         event_loop* loop = nullptr;
