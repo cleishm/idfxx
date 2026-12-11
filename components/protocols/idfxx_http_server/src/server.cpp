@@ -236,7 +236,7 @@ static std::optional<server::errc> make_errc(esp_err_t e) noexcept {
 }
 
 std::unexpected<std::error_code> http_server_error(esp_err_t e) {
-    if (e == ESP_ERR_NO_MEM) {
+    if (e == ESP_ERR_NO_MEM || e == ESP_ERR_HTTPD_ALLOC_MEM) {
         idfxx::raise_no_mem();
     }
     return std::unexpected(make_errc(e)
@@ -249,14 +249,14 @@ std::unexpected<std::error_code> http_server_error(esp_err_t e) {
 }
 
 // Runs fn on the server task of the server at handle, and returns its result. Runs fn on the
-// calling task if that is server_task. Otherwise queues fn to the server task and waits until it
+// calling task if on_server_task is set. Otherwise queues fn to the server task and waits until it
 // has run. Fails without running fn if the server task cannot take the request.
 static result<void> run_on_server_task(
     httpd_handle_t handle,
-    TaskHandle_t server_task,
+    bool on_server_task,
     idfxx::detail::function_ref<result<void>()> fn
 ) {
-    if (xTaskGetCurrentTaskHandle() == server_task) {
+    if (on_server_task) {
         return fn();
     }
     // The request lives on this stack, so the wait below has no timeout
@@ -293,9 +293,9 @@ const char* server::error_category::name() const noexcept {
 std::string server::error_category::message(int ec) const {
     switch (server::errc(ec)) {
     case server::errc::handlers_full:
-        return "All URI handler slots are full";
+        return "All WebSocket route slots are in use";
     case server::errc::handler_exists:
-        return "URI handler already registered";
+        return "Route or error handler already registered";
     case server::errc::invalid_request:
         return "Invalid or incomplete request, or receiving it failed";
     case server::errc::result_truncated:
@@ -317,14 +317,80 @@ std::string server::error_category::message(int ec) const {
 // Trampolines
 // =============================================================================
 
-esp_err_t server::_uri_handler_trampoline(httpd_req_t* req) {
-    auto* record = static_cast<handler_record*>(req->user_ctx);
-    // The call holds its own reference to the handler. A handler that unregisters its own route
-    // then stays alive until it returns.
-    auto handler = record->handler;
+// httpd has a fixed table of slots. The server registers one slot that routes requests to the
+// routes in server_ctx::handlers, and one slot for each WebSocket route. A WebSocket route needs a
+// slot of its own, because httpd answers the WebSocket handshake for a slot before it calls a
+// handler, and gives the session the slot's user context. The router slot comes after all other
+// slots. httpd keeps the table in the order of registration: it adds a slot at the first free
+// place, and when it unregisters a slot, it moves the later slots up.
+//
+// httpd takes the first slot that matches the path and the method of a request. _match_slot
+// matches the router slot to every path. It matches the slot of a WebSocket route to the paths of
+// the route, unless an earlier route that takes GET requests also matches the path. httpd takes the
+// slot only for a GET request, so the slot then takes a request exactly when the route is the
+// first route that matches it. The router slot takes every other request.
+
+namespace {
+// The template of the router slot. It is the only empty template, because a route cannot have an
+// empty URI.
+constexpr const char* router_slot_uri = "";
+} // namespace
+
+server::server_ctx*& server::_task_ctx() noexcept {
+    // Each server has its own task, so this holds the context of at most one server
+    thread_local server_ctx* ctx = nullptr;
+    return ctx;
+}
+
+bool server::_path_matches(const server_ctx& ctx, const std::string& tpl, std::string_view path) {
+    if (ctx.wildcard_uri_match) {
+        return httpd_uri_match_wildcard(tpl.c_str(), path.data(), path.size());
+    }
+    return tpl == path;
+}
+
+bool server::handler_record::takes(unsigned m) const noexcept {
+    return httpd_method == m || httpd_method == static_cast<unsigned>(HTTP_ANY);
+}
+
+const server::handler_record*
+server::_first_route(const server_ctx& ctx, unsigned httpd_method, std::string_view path) {
+    auto it = std::ranges::find_if(ctx.handlers, [&](const handler_record& r) {
+        return r.takes(httpd_method) && _path_matches(ctx, r.uri, path);
+    });
+    return it != ctx.handlers.end() ? &*it : nullptr;
+}
+
+bool server::_match_slot(const char* tpl, const char* path, size_t len) {
+    if (tpl[0] == '\0') {
+        return true;
+    }
+#ifdef CONFIG_HTTPD_WS_SUPPORT
+    // httpd matches slots only on the server task, where the context is set
+    const server_ctx* ctx = _task_ctx();
+    if (!ctx) {
+        return false;
+    }
+    // Most paths do not match the slot's own template, which ends the check early
+    std::string_view t{tpl};
+    std::string_view p{path, len};
+    if (ctx->wildcard_uri_match ? !httpd_uri_match_wildcard(tpl, path, len) : t != p) {
+        return false;
+    }
+    // A WebSocket route takes only GET requests
+    const handler_record* first = _first_route(*ctx, HTTP_GET, p);
+    return first && first->is_websocket && first->uri == t;
+#else
+    return false;
+#endif
+}
+
+#ifdef CONFIG_HTTPD_WS_SUPPORT
+esp_err_t server::_ws_slot_trampoline(httpd_req_t* req) {
+    const auto& record = *static_cast<handler_record*>(req->user_ctx);
     // Only the record of an unregistered WebSocket route has no handler. The sessions of the route
     // still point to the record. Returning an error makes httpd close the session.
-    if (!handler) {
+    if (!record.handler) {
         ESP_LOGD(
             TAG,
             "Frame for an unregistered WebSocket route; closing connection %d",
@@ -333,13 +399,45 @@ esp_err_t server::_uri_handler_trampoline(httpd_req_t* req) {
         return ESP_FAIL;
     }
     request r{req};
-    r._wildcard_shape = record->wildcard;
+    return _call_handler(r, record);
+}
+#endif
+
+esp_err_t server::_route_trampoline(httpd_req_t* req) {
+    auto& ctx = *static_cast<server_ctx*>(req->user_ctx);
+    request r{req};
+    auto path = r.path();
+    if (const handler_record* record =
+            _first_route(ctx, static_cast<unsigned>(req->method), path)) {
+        return _call_handler(r, *record);
+    }
+    // As in httpd, the error is 405 if a route matches the path but no route matches the method
+    bool path_found = std::ranges::any_of(ctx.handlers, [&](const handler_record& record) {
+        return _path_matches(ctx, record.uri, path);
+    });
+    auto status = path_found ? status_code::method_not_allowed : status_code::not_found;
+    ESP_LOGD(TAG, "No handler for %s: %d", req->uri, std::to_underlying(status));
+    return _respond_error(r, *error_status::from(status));
+}
+
+esp_err_t server::_respond_error(request& r, error_status status) {
+    // On failure the request is marked to close the connection
+    (void)_handle_error(r, status);
+    return r._close_connection ? ESP_FAIL : ESP_OK;
+}
+
+esp_err_t server::_call_handler(request& r, const handler_record& record) {
+    // The call holds its own reference to the handler. A handler that unregisters its own route
+    // then stays alive until it returns.
+    auto handler = record.handler;
+    r._wildcard_shape = record.wildcard;
     // The handler can unregister its own route and so erase the record. The record is not used
     // after this call.
-    auto res = idfxx::invoke_guarded(TAG, "Handler for", req->uri, [&] { return (*handler)(r); });
+    auto res =
+        idfxx::invoke_guarded(TAG, "Handler for", r._req->uri, [&] { return (*handler)(r); });
     if (!res) {
         auto msg = res.error().message();
-        ESP_LOGD(TAG, "URI handler for %s returned error: %s", req->uri, msg.c_str());
+        ESP_LOGD(TAG, "Route handler for %s returned error: %s", r._req->uri, msg.c_str());
         return ESP_FAIL;
     }
 #ifdef CONFIG_HTTPD_WS_SUPPORT
@@ -349,7 +447,7 @@ esp_err_t server::_uri_handler_trampoline(httpd_req_t* req) {
         ESP_LOGW(
             TAG,
             "WebSocket handler left frame payload unread; closing connection %d",
-            httpd_req_to_sockfd(req)
+            httpd_req_to_sockfd(r._req)
         );
         return ESP_FAIL;
     }
@@ -418,19 +516,36 @@ result<httpd_handle_t> server::_start_server(const config& cfg, server_ctx* ctx)
         ESP_LOGD(TAG, "httpd_start failed: %s", esp_err_to_name(err));
         return http_server_error(err);
     }
-    if (auto res = _capture_server_task(handle, *ctx); !res) {
+    if (auto res = _finish_start(handle, *ctx); !res) {
         _stop_server(handle, httpd_stop);
         return error(res.error());
     }
     return handle;
 }
 
-result<void> server::_capture_server_task(httpd_handle_t handle, server_ctx& ctx) {
+result<void> server::_finish_start(httpd_handle_t handle, server_ctx& ctx) {
     // The server task is not known yet, so the call always queues the work and waits for it
-    return run_on_server_task(handle, nullptr, [&]() -> result<void> {
-        ctx.server_task = xTaskGetCurrentTaskHandle();
+    return run_on_server_task(handle, false, [&]() -> result<void> {
+        _task_ctx() = &ctx;
+        esp_err_t err = _register_router_slot(handle, ctx);
+        if (err != ESP_OK) {
+            return http_server_error(err);
+        }
         return {};
     });
+}
+
+esp_err_t server::_register_router_slot(httpd_handle_t handle, server_ctx& ctx) {
+    httpd_uri_t uri_def{};
+    uri_def.uri = router_slot_uri;
+    uri_def.method = static_cast<httpd_method_t>(HTTP_ANY);
+    uri_def.handler = _route_trampoline;
+    uri_def.user_ctx = &ctx;
+    esp_err_t err = httpd_register_uri_handler(handle, &uri_def);
+    if (err != ESP_OK) {
+        ESP_LOGD(TAG, "Registering the router slot failed: %s", esp_err_to_name(err));
+    }
+    return err;
 }
 
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)
@@ -542,29 +657,42 @@ void server::_stop_server(httpd_handle_t handle, stop_fn_type stop_fn) noexcept 
 // Handler Registration
 // =============================================================================
 
-result<void>
-server::_register_with_httpd(httpd_handle_t handle, server_ctx& ctx, handler_record& record) {
-    bool match_wildcard = ctx.wildcard_uri_match;
 #ifdef CONFIG_HTTPD_WS_SUPPORT
-    // A WebSocket frame has no path for a wildcard to match
-    match_wildcard = match_wildcard && !record.is_websocket;
-#endif
-    record.wildcard = match_wildcard ? wildcard_shape_of(record.uri) : std::nullopt;
+result<void>
+server::_register_ws_slot(httpd_handle_t handle, server_ctx& ctx, handler_record& record) {
+    // The new record is already in ctx.handlers
+    auto ws_routes = std::ranges::count_if(ctx.handlers, &handler_record::is_websocket);
+    if (static_cast<size_t>(ws_routes) > ctx.max_ws_routes) {
+        ESP_LOGD(TAG, "No slot left for the WebSocket route %s", record.uri.c_str());
+        return http_server_error(ESP_ERR_HTTPD_HANDLERS_FULL);
+    }
 
     httpd_uri_t uri_def{};
     uri_def.uri = record.uri.c_str();
     uri_def.method = static_cast<httpd_method_t>(record.httpd_method);
-    uri_def.handler = _uri_handler_trampoline;
+    uri_def.handler = _ws_slot_trampoline;
     uri_def.user_ctx = &record;
-#ifdef CONFIG_HTTPD_WS_SUPPORT
-    uri_def.is_websocket = record.is_websocket;
+    uri_def.is_websocket = true;
     uri_def.handle_ws_control_frames = record.handle_ws_control_frames;
     if (!record.supported_subprotocol.empty()) {
         uri_def.supported_subprotocol = record.supported_subprotocol.c_str();
     }
-#endif
 
+    // httpd adds a slot after the last slot, and the router slot must stay last. The router slot
+    // is moved after the new slot. Its template differs from every other template, so the
+    // unregistration cannot fail. The table has room for the router slot again, because a
+    // WebSocket route that does not fit has been rejected above, and httpd rejects any slot that
+    // is registered through idf_handle(): the router slot matches every path for every method.
+    (void)httpd_unregister_uri_handler(
+        handle, router_slot_uri, static_cast<httpd_method_t>(HTTP_ANY)
+    );
     esp_err_t err = httpd_register_uri_handler(handle, &uri_def);
+    if (_register_router_slot(handle, ctx) != ESP_OK) {
+        // Only a failed allocation leaves the router slot out. Without it, the server would
+        // answer no request.
+        ESP_LOGE(TAG, "Failed to register the router slot again; aborting");
+        abort();
+    }
     if (err != ESP_OK) {
         ESP_LOGD(
             TAG,
@@ -576,34 +704,56 @@ server::_register_with_httpd(httpd_handle_t handle, server_ctx& ctx, handler_rec
     }
     return {};
 }
+#endif
 
 result<void> server::_try_register(unsigned httpd_method, std::string uri, handler_type handler) {
     if (!_handle) {
         return error(idfxx::errc::invalid_state);
     }
 
+    auto wildcard = _ctx->wildcard_uri_match ? wildcard_shape_of(uri) : std::nullopt;
     return _add_handler(
         handler_record{
             .uri = std::move(uri),
             .httpd_method = httpd_method,
             .handler = std::make_shared<handler_type>(std::move(handler)),
+            .wildcard = wildcard,
         }
     );
 }
 
 result<void> server::_add_handler(handler_record record) {
+    // The router slot has the only empty template
+    if (record.uri.empty()) {
+        return error(idfxx::errc::invalid_arg);
+    }
     // Only the server task changes the handler records and httpd's handler table, because it reads
     // them while it handles requests. The work uses the handle and the context, and not this
     // object.
     auto handle = _handle;
     auto& ctx = *_ctx;
-    return run_on_server_task(handle, ctx.server_task, [&]() -> result<void> {
-        auto& added = ctx.handlers.emplace_back(std::move(record));
-        auto res = _register_with_httpd(handle, ctx, added);
-        if (!res) {
-            ctx.handlers.pop_back();
-            return res;
+    return run_on_server_task(handle, _task_ctx() == &ctx, [&]() -> result<void> {
+        // As in httpd, a route already exists if its template matches the new template as a path,
+        // and it takes the new route's method or any method
+        if (_first_route(ctx, record.httpd_method, record.uri)) {
+            ESP_LOGD(
+                TAG,
+                "Route %s for method %u is already registered",
+                record.uri.c_str(),
+                record.httpd_method
+            );
+            return http_server_error(ESP_ERR_HTTPD_HANDLER_EXISTS);
         }
+
+        ctx.handlers.push_back(std::move(record));
+#ifdef CONFIG_HTTPD_WS_SUPPORT
+        if (ctx.handlers.back().is_websocket) {
+            if (auto res = _register_ws_slot(handle, ctx, ctx.handlers.back()); !res) {
+                ctx.handlers.pop_back();
+                return res;
+            }
+        }
+#endif
         return {};
     });
 }
@@ -617,39 +767,50 @@ result<void> server::try_on_any(std::string uri, handler_type handler) {
 }
 
 result<void> server::try_unregister_handler(enum method m, std::string_view uri) {
+    return _try_unregister(to_httpd_method(m), uri);
+}
+
+result<void> server::try_unregister_any(std::string_view uri) {
+    return _try_unregister(static_cast<unsigned>(HTTP_ANY), uri);
+}
+
+result<void> server::_try_unregister(unsigned hm, std::string_view uri) {
     if (!_handle) {
         return error(idfxx::errc::invalid_state);
     }
 
     std::string uri_str{uri};
-    auto hm = to_httpd_method(m);
     // Only the server task changes the handler records and httpd's handler table, because it reads
     // them while it handles requests. The work uses the handle and the context, and not this
     // object.
     auto handle = _handle;
     auto& ctx = *_ctx;
     auto unregister = [&]() -> result<void> {
-        esp_err_t err = httpd_unregister_uri_handler(handle, uri_str.c_str(), hm);
-        if (err != ESP_OK) {
-            ESP_LOGD(TAG, "httpd_unregister_uri_handler failed: %s", esp_err_to_name(err));
-            return http_server_error(err);
-        }
-
         auto it = std::ranges::find_if(ctx.handlers, [&](const handler_record& r) {
             return r.uri == uri_str && r.httpd_method == hm;
         });
         if (it == ctx.handlers.end()) {
-            return {};
+            ESP_LOGD(TAG, "No route %s for method %u", uri_str.c_str(), hm);
+            return http_server_error(ESP_ERR_NOT_FOUND);
         }
 #ifdef CONFIG_HTTPD_WS_SUPPORT
-        if (it->is_websocket && _retire_ws_handler(handle, ctx, it)) {
-            return {};
+        if (it->is_websocket) {
+            esp_err_t err = httpd_unregister_uri_handler(
+                handle, uri_str.c_str(), static_cast<httpd_method_t>(hm)
+            );
+            if (err != ESP_OK) {
+                ESP_LOGD(TAG, "httpd_unregister_uri_handler failed: %s", esp_err_to_name(err));
+                return http_server_error(err);
+            }
+            if (_retire_ws_handler(handle, ctx, it)) {
+                return {};
+            }
         }
 #endif
         ctx.handlers.erase(it);
         return {};
     };
-    return run_on_server_task(handle, ctx.server_task, unregister);
+    return run_on_server_task(handle, _task_ctx() == &ctx, unregister);
 }
 
 #ifdef CONFIG_HTTPD_WS_SUPPORT
@@ -705,7 +866,7 @@ result<void> server::try_on_error(error_status status, error_handler_type handle
     // object.
     auto handle = _handle;
     auto& ctx = *_ctx;
-    return run_on_server_task(handle, ctx.server_task, [&]() -> result<void> {
+    return run_on_server_task(handle, _task_ctx() == &ctx, [&]() -> result<void> {
         auto& slot = ctx.error_handlers[idf_code];
         if (slot) {
             return http_server_error(ESP_ERR_HTTPD_HANDLER_EXISTS);
@@ -717,9 +878,7 @@ result<void> server::try_on_error(error_status status, error_handler_type handle
             request r{req};
             // Only codes that map from httpd_err_code_t are produced, so this always holds a value
             auto status = error_status::from(from_httpd_err_code(code));
-            // On failure the request is marked to close the connection
-            (void)_handle_error(r, *status);
-            return r._close_connection ? ESP_FAIL : ESP_OK;
+            return _respond_error(r, *status);
         };
         esp_err_t err = httpd_register_err_handler(handle, idf_code, trampoline);
         if (err != ESP_OK) {
@@ -741,7 +900,7 @@ result<void> server::try_unregister_error_handler(error_status status) {
     // object.
     auto handle = _handle;
     auto& ctx = *_ctx;
-    return run_on_server_task(handle, ctx.server_task, [&]() -> result<void> {
+    return run_on_server_task(handle, _task_ctx() == &ctx, [&]() -> result<void> {
         auto& slot = ctx.error_handlers[idf_code];
         if (!slot) {
             return http_server_error(ESP_ERR_NOT_FOUND);
@@ -860,8 +1019,8 @@ std::optional<std::string_view> request::wildcard() const {
     if (!_wildcard_shape) {
         return std::nullopt;
     }
-    // httpd has matched the path against the route, so only the wildcard's start is found here.
-    // A path shorter than the exact part does not match.
+    // The router has matched the path against the route, so only the wildcard's start is found
+    // here. A path shorter than the exact part does not match.
     auto p = path();
     if (p.size() < _wildcard_shape->prefix) {
         return std::nullopt;

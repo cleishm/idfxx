@@ -817,17 +817,15 @@ esp_err_t flaky_stop(httpd_handle_t handle) {
 class flaky_stop_server : public server {
 public:
     static flaky_stop_server start(uint16_t port, uint16_t ctrl_port) {
-        httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
-        cfg.server_port = port;
-        cfg.ctrl_port = ctrl_port;
-        httpd_handle_t handle = nullptr;
-        TEST_ASSERT_EQUAL(ESP_OK, httpd_start(&handle, &cfg));
-        return flaky_stop_server{handle};
+        auto ctx = std::make_unique<server_ctx>();
+        auto handle = _start_server(config{.server_port = port, .ctrl_port = ctrl_port}, ctx.get());
+        TEST_ASSERT_TRUE(handle.has_value());
+        return flaky_stop_server{*handle, std::move(ctx)};
     }
 
 private:
-    explicit flaky_stop_server(httpd_handle_t handle)
-        : server(handle, std::make_unique<server_ctx>(), flaky_stop) {}
+    flaky_stop_server(httpd_handle_t handle, std::unique_ptr<server_ctx> ctx)
+        : server(handle, std::move(ctx), flaky_stop) {}
 };
 
 // Whether a new server can start on port and ctrl_port, i.e. no running server holds them.
@@ -948,6 +946,16 @@ public:
     /// no complete response arrives.
     response get(std::string_view uri) {
         TEST_ASSERT_TRUE(send_get(uri));
+        return get_response();
+    }
+
+    /// Sends a request with an empty body and receives the response, failing the test if no
+    /// complete response arrives.
+    response exchange(std::string_view method, std::string_view uri) {
+        TEST_ASSERT_TRUE(send_raw(std::string(method) + " " + std::string(uri) + " HTTP/1.1\r\n"
+                                  "Host: 127.0.0.1\r\n"
+                                  "Content-Length: 0\r\n"
+                                  "\r\n"));
         return get_response();
     }
 
@@ -2073,6 +2081,285 @@ TEST_CASE("request wildcard is valid after the handler unregisters its own route
 }
 
 // =============================================================================
+// Routing
+// =============================================================================
+
+namespace {
+
+/// A handler that sends @p text.
+server::handler_type reply_with(std::string text) {
+    return [text = std::move(text)](request& req) -> result<void> { return req.try_send(text); };
+}
+
+/// Registers a GET route for each of @p count paths "<prefix><i>" that sends its own path.
+void add_numbered_routes(server& srv, std::string_view prefix, int count) {
+    for (int i = 0; i < count; ++i) {
+        auto path = std::string(prefix) + std::to_string(i);
+        auto r = srv.try_on_get(path, reply_with(path));
+        TEST_ASSERT_TRUE(r.has_value());
+    }
+}
+
+/// Checks that each of @p count paths "<prefix><i>" answers with its own path.
+void check_numbered_routes(uint16_t port, std::string_view prefix, int count) {
+    http_test_conn conn{port};
+    for (int i = 0; i < count; ++i) {
+        auto path = std::string(prefix) + std::to_string(i);
+        auto resp = conn.get(path);
+        TEST_ASSERT_EQUAL_INT32(200, resp.status);
+        TEST_ASSERT_EQUAL_STRING(path.c_str(), resp.body.c_str());
+    }
+}
+
+} // namespace
+
+TEST_CASE("http server serves many routes with the default config", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({.server_port = port, .ctrl_port = alloc_ctrl_port()});
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    add_numbered_routes(*srv, "/r/", 40);
+    check_numbered_routes(port, "/r/", 40);
+}
+
+#ifdef CONFIG_HTTPD_WS_SUPPORT
+TEST_CASE("http server without WebSocket routes serves HTTP routes", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({
+        .server_port = port,
+        .ctrl_port = alloc_ctrl_port(),
+        .max_ws_routes = 0,
+    });
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    add_numbered_routes(*srv, "/r/", 12);
+    check_numbered_routes(port, "/r/", 12);
+}
+
+TEST_CASE("http server rejects a max_ws_routes of UINT16_MAX", "[idfxx][http]") {
+    ensure_event_loop();
+    auto srv = server::make({
+        .server_port = alloc_test_port(),
+        .ctrl_port = alloc_ctrl_port(),
+        .max_ws_routes = UINT16_MAX,
+    });
+    TEST_ASSERT_FALSE(srv.has_value());
+    TEST_ASSERT_TRUE(srv.error() == idfxx::errc::invalid_arg);
+}
+#endif
+
+TEST_CASE("http server answers 405 with the default response when no route takes the method", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({.server_port = port, .ctrl_port = alloc_ctrl_port()});
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    auto r = srv->try_on_get("/only-get", [calls](request& req) -> result<void> {
+        calls->fetch_add(1);
+        return req.try_send("ok");
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+
+    http_test_conn conn{port};
+    auto resp = conn.exchange("POST", "/only-get");
+    TEST_ASSERT_EQUAL_INT32(405, resp.status);
+    TEST_ASSERT_TRUE(resp.body.size() > 0);
+    TEST_ASSERT_TRUE(conn.closed());
+    TEST_ASSERT_EQUAL_INT32(0, calls->load());
+}
+
+TEST_CASE("http server calls the error handler for 404 and 405 from the router", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({.server_port = port, .ctrl_port = alloc_ctrl_port()});
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    // Each error handler records the status it is called with
+    auto seen_404 = std::make_shared<std::atomic<int>>(0);
+    auto seen_405 = std::make_shared<std::atomic<int>>(0);
+    auto record = [](std::shared_ptr<std::atomic<int>> seen) {
+        return [seen](request& req, status_code code) -> result<void> {
+            seen->store(std::to_underlying(code));
+            req.set_status(code);
+            auto code_text = std::to_string(std::to_underlying(code));
+            return req.try_send("custom " + code_text + " for " + std::string(req.path()));
+        };
+    };
+    auto r = srv->try_on_error(status_code::not_found, record(seen_404));
+    TEST_ASSERT_TRUE(r.has_value());
+    r = srv->try_on_error(status_code::method_not_allowed, record(seen_405));
+    TEST_ASSERT_TRUE(r.has_value());
+    r = srv->try_on_get("/only-get", reply_with("ok"));
+    TEST_ASSERT_TRUE(r.has_value());
+
+    http_test_conn conn{port};
+    auto wrong_method = conn.exchange("POST", "/only-get");
+    TEST_ASSERT_EQUAL_INT32(405, wrong_method.status);
+    TEST_ASSERT_EQUAL_STRING("custom 405 for /only-get", wrong_method.body.c_str());
+    TEST_ASSERT_EQUAL_INT32(405, seen_405->load());
+    TEST_ASSERT_EQUAL_INT32(0, seen_404->load());
+
+    // The error handler succeeded, so the connection stays open
+    auto unknown = conn.get("/unknown");
+    TEST_ASSERT_EQUAL_INT32(404, unknown.status);
+    TEST_ASSERT_EQUAL_STRING("custom 404 for /unknown", unknown.body.c_str());
+    TEST_ASSERT_EQUAL_INT32(404, seen_404->load());
+
+    auto ok = conn.get("/only-get");
+    TEST_ASSERT_EQUAL_INT32(200, ok.status);
+    TEST_ASSERT_EQUAL_STRING("ok", ok.body.c_str());
+}
+
+TEST_CASE("http server sends a request to the first registered route that matches it", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({
+        .server_port = port,
+        .ctrl_port = alloc_ctrl_port(),
+        .wildcard_uri_match = true,
+    });
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    auto r = srv->try_on_get("/a/b", reply_with("exact"));
+    TEST_ASSERT_TRUE(r.has_value());
+    r = srv->try_on_get("/a/*", reply_with("wildcard"));
+    TEST_ASSERT_TRUE(r.has_value());
+
+    http_test_conn conn{port};
+    auto exact = conn.get("/a/b");
+    TEST_ASSERT_EQUAL_INT32(200, exact.status);
+    TEST_ASSERT_EQUAL_STRING("exact", exact.body.c_str());
+    auto other = conn.get("/a/c");
+    TEST_ASSERT_EQUAL_INT32(200, other.status);
+    TEST_ASSERT_EQUAL_STRING("wildcard", other.body.c_str());
+
+    r = srv->try_unregister_handler(method::get, "/a/b");
+    TEST_ASSERT_TRUE(r.has_value());
+    auto after = conn.get("/a/b");
+    TEST_ASSERT_EQUAL_INT32(200, after.status);
+    TEST_ASSERT_EQUAL_STRING("wildcard", after.body.c_str());
+
+    // The route is no longer registered
+    r = srv->try_unregister_handler(method::get, "/a/b");
+    TEST_ASSERT_FALSE(r.has_value());
+    TEST_ASSERT_TRUE(r.error() == idfxx::errc::not_found);
+}
+
+TEST_CASE("http server unregisters a route that on_any registered", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({.server_port = port, .ctrl_port = alloc_ctrl_port()});
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    auto r = srv->try_on_get("/x", reply_with("get"));
+    TEST_ASSERT_TRUE(r.has_value());
+    r = srv->try_on_any("/x", reply_with("any"));
+    TEST_ASSERT_TRUE(r.has_value());
+
+    http_test_conn conn{port};
+    auto post = conn.exchange("POST", "/x");
+    TEST_ASSERT_EQUAL_INT32(200, post.status);
+    TEST_ASSERT_EQUAL_STRING("any", post.body.c_str());
+
+    // A method does not name the route that on_any registered
+    r = srv->try_unregister_handler(method::post, "/x");
+    TEST_ASSERT_FALSE(r.has_value());
+    TEST_ASSERT_TRUE(r.error() == idfxx::errc::not_found);
+
+    r = srv->try_unregister_any("/x");
+    TEST_ASSERT_TRUE(r.has_value());
+    auto post_after = conn.exchange("POST", "/x");
+    TEST_ASSERT_EQUAL_INT32(405, post_after.status);
+    // The default 405 response closes the connection
+    http_test_conn conn2{port};
+    auto get_after = conn2.get("/x");
+    TEST_ASSERT_EQUAL_INT32(200, get_after.status);
+    TEST_ASSERT_EQUAL_STRING("get", get_after.body.c_str());
+
+    // The GET route is not an on_any route, and the on_any route is gone
+    r = srv->try_unregister_any("/x");
+    TEST_ASSERT_FALSE(r.has_value());
+    TEST_ASSERT_TRUE(r.error() == idfxx::errc::not_found);
+}
+
+TEST_CASE("http server rejects a route that an existing route for its method matches", "[idfxx][http]") {
+    ensure_event_loop();
+    auto srv = server::make({
+        .server_port = alloc_test_port(),
+        .ctrl_port = alloc_ctrl_port(),
+        .wildcard_uri_match = true,
+    });
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    // "/a/*" matches the path "/a/b"
+    auto r = srv->try_on_get("/a/*", reply_with("wildcard"));
+    TEST_ASSERT_TRUE(r.has_value());
+    r = srv->try_on_get("/a/b", reply_with("exact"));
+    TEST_ASSERT_FALSE(r.has_value());
+    TEST_ASSERT_TRUE(r.error() == server::errc::handler_exists);
+
+    // A route for any method matches a route for one method with the same URI
+    r = srv->try_on_any("/x", reply_with("any"));
+    TEST_ASSERT_TRUE(r.has_value());
+    r = srv->try_on_get("/x", reply_with("get"));
+    TEST_ASSERT_FALSE(r.has_value());
+    TEST_ASSERT_TRUE(r.error() == server::errc::handler_exists);
+}
+
+TEST_CASE("http server accepts routes with the same URI and other methods", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({.server_port = port, .ctrl_port = alloc_ctrl_port()});
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    // A route for any method after a route for GET with the same URI takes the other methods
+    auto r = srv->try_on_get("/x", reply_with("get x"));
+    TEST_ASSERT_TRUE(r.has_value());
+    r = srv->try_on_any("/x", reply_with("any x"));
+    TEST_ASSERT_TRUE(r.has_value());
+    r = srv->try_on_get("/y", reply_with("get y"));
+    TEST_ASSERT_TRUE(r.has_value());
+    r = srv->try_on_post("/y", reply_with("post y"));
+    TEST_ASSERT_TRUE(r.has_value());
+
+    http_test_conn conn{port};
+    auto check = [&conn](std::string_view m, std::string_view uri, const char* expected) {
+        auto resp = conn.exchange(m, uri);
+        TEST_ASSERT_EQUAL_INT32(200, resp.status);
+        TEST_ASSERT_EQUAL_STRING(expected, resp.body.c_str());
+    };
+    check("GET", "/x", "get x");
+    check("POST", "/x", "any x");
+    check("PUT", "/x", "any x");
+    check("GET", "/y", "get y");
+    check("POST", "/y", "post y");
+}
+
+TEST_CASE("http server rejects a route with an empty URI", "[idfxx][http]") {
+    ensure_event_loop();
+    auto srv = server::make({.server_port = alloc_test_port(), .ctrl_port = alloc_ctrl_port()});
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    auto r = srv->try_on_get("", reply_with("empty"));
+    TEST_ASSERT_FALSE(r.has_value());
+    TEST_ASSERT_TRUE(r.error() == idfxx::errc::invalid_arg);
+    r = srv->try_on(method::post, "", reply_with("empty"));
+    TEST_ASSERT_FALSE(r.has_value());
+    TEST_ASSERT_TRUE(r.error() == idfxx::errc::invalid_arg);
+    r = srv->try_on_any("", reply_with("empty"));
+    TEST_ASSERT_FALSE(r.has_value());
+    TEST_ASSERT_TRUE(r.error() == idfxx::errc::invalid_arg);
+#ifdef CONFIG_HTTPD_WS_SUPPORT
+    r = srv->try_on_ws("", reply_with("empty"));
+    TEST_ASSERT_FALSE(r.has_value());
+    TEST_ASSERT_TRUE(r.error() == idfxx::errc::invalid_arg);
+#endif
+}
+
+// =============================================================================
 // Exceptions thrown by callbacks
 // =============================================================================
 
@@ -2257,7 +2544,8 @@ public:
     /// Masking key used for every frame sent.
     static constexpr std::array<uint8_t, 4> mask = {0x12, 0x34, 0x56, 0x78};
 
-    explicit ws_test_client(uint16_t port) {
+    /// Connects and completes the WebSocket handshake for @p path.
+    explicit ws_test_client(uint16_t port, std::string_view path = "/ws") {
         _fd = socket(AF_INET, SOCK_STREAM, 0);
         TEST_ASSERT_TRUE(_fd >= 0);
 
@@ -2270,7 +2558,7 @@ public:
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         TEST_ASSERT_EQUAL(0, connect(_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)));
 
-        std::string handshake = "GET /ws HTTP/1.1\r\n"
+        std::string handshake = "GET " + std::string(path) + " HTTP/1.1\r\n"
                                 "Host: 127.0.0.1\r\n"
                                 "Upgrade: websocket\r\n"
                                 "Connection: Upgrade\r\n"
@@ -2601,6 +2889,195 @@ TEST_CASE("http server registers a WebSocket route again after unregistering it 
     TEST_ASSERT_EQUAL_STRING("new:hi", ws.recv_text().c_str());
     ws.send_text("again");
     TEST_ASSERT_EQUAL_STRING("new:again", ws.recv_text().c_str());
+}
+
+namespace {
+
+/// A WebSocket handler that replies to each text frame with @p prefix and the payload.
+server::handler_type ws_echo(std::string prefix) {
+    return [prefix = std::move(prefix)](request& req) -> result<void> {
+        std::array<uint8_t, 64> buf;
+        auto f = req.try_ws_recv(buf);
+        if (!f) return idfxx::error(f.error());
+        return req.try_ws_send_text(prefix + as_text(f->data));
+    };
+}
+
+} // namespace
+
+TEST_CASE("http server answers 405 to a POST to a path that only a WebSocket route has", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = make_ws_server(port, ws_echo(""));
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    http_test_conn conn{port};
+    auto resp = conn.exchange("POST", "/ws");
+    TEST_ASSERT_EQUAL_INT32(405, resp.status);
+}
+
+TEST_CASE("http server rejects a WebSocket route past max_ws_routes", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({
+        .stack_size = 6144,
+        .server_port = port,
+        .ctrl_port = alloc_ctrl_port(),
+        .max_ws_routes = 1,
+    });
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    auto r = srv->try_on_ws("/ws", ws_echo("first:"));
+    TEST_ASSERT_TRUE(r.has_value());
+    r = srv->try_on_ws("/ws2", ws_echo("second:"));
+    TEST_ASSERT_FALSE(r.has_value());
+    TEST_ASSERT_TRUE(r.error() == server::errc::handlers_full);
+
+    // HTTP routes do not use WebSocket slots
+    add_numbered_routes(*srv, "/r/", 10);
+    check_numbered_routes(port, "/r/", 10);
+
+    // Unregistering the WebSocket route frees its slot
+    r = srv->try_unregister_handler(method::get, "/ws");
+    TEST_ASSERT_TRUE(r.has_value());
+    r = srv->try_on_ws("/ws2", ws_echo("second:"));
+    TEST_ASSERT_TRUE(r.has_value());
+
+    ws_test_client ws{port, "/ws2"};
+    ws.send_text("hi");
+    TEST_ASSERT_EQUAL_STRING("second:hi", ws.recv_text().c_str());
+    check_numbered_routes(port, "/r/", 10);
+}
+
+namespace {
+
+esp_err_t raw_handler(httpd_req_t* req) {
+    return httpd_resp_send(req, "raw", HTTPD_RESP_USE_STRLEN);
+}
+
+} // namespace
+
+TEST_CASE("http server registers a WebSocket route from within a route handler", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({
+        .stack_size = 6144,
+        .server_port = port,
+        .ctrl_port = alloc_ctrl_port(),
+    });
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    server* s = &*srv;
+    auto r = srv->try_on_get("/add-ws", [s](request& req) -> result<void> {
+        if (auto res = s->try_on_ws("/ws", ws_echo("echo:")); !res) {
+            return idfxx::error(res.error());
+        }
+        return req.try_send("added");
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+    add_numbered_routes(*srv, "/r/", 3);
+
+    http_test_conn conn{port};
+    auto resp = conn.get("/add-ws");
+    TEST_ASSERT_EQUAL_INT32(200, resp.status);
+    TEST_ASSERT_EQUAL_STRING("added", resp.body.c_str());
+
+    // The connection that made the request keeps working, and so do the other routes
+    TEST_ASSERT_EQUAL_INT32(200, conn.get("/r/0").status);
+    check_numbered_routes(port, "/r/", 3);
+    ws_test_client ws{port, "/ws"};
+    ws.send_text("hi");
+    TEST_ASSERT_EQUAL_STRING("echo:hi", ws.recv_text().c_str());
+}
+
+TEST_CASE("http server rejects a route registered directly through idf_handle", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({
+        .stack_size = 6144,
+        .server_port = port,
+        .ctrl_port = alloc_ctrl_port(),
+        .max_ws_routes = 1,
+    });
+    TEST_ASSERT_TRUE(srv.has_value());
+    add_numbered_routes(*srv, "/r/", 3);
+
+    // A route handler runs on the server task, where httpd's table may be changed
+    auto handle = srv->idf_handle();
+    auto r = srv->try_on_get("/raw-register", [handle](request& req) -> result<void> {
+        httpd_uri_t uri_def{};
+        uri_def.uri = "/raw";
+        uri_def.method = HTTP_GET;
+        uri_def.handler = raw_handler;
+        return req.try_send(esp_err_to_name(httpd_register_uri_handler(handle, &uri_def)));
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+    http_test_conn conn{port};
+    auto raw = conn.get("/raw-register");
+    TEST_ASSERT_EQUAL_INT32(200, raw.status);
+    TEST_ASSERT_EQUAL_STRING("ESP_ERR_HTTPD_HANDLER_EXISTS", raw.body.c_str());
+
+    // The WebSocket slot is still free, and the server still routes requests
+    r = srv->try_on_ws("/ws", ws_echo("echo:"));
+    TEST_ASSERT_TRUE(r.has_value());
+    check_numbered_routes(port, "/r/", 3);
+    TEST_ASSERT_EQUAL_INT32(404, fetch(port, "/raw").status);
+    ws_test_client ws{port, "/ws"};
+    ws.send_text("hi");
+    TEST_ASSERT_EQUAL_STRING("echo:hi", ws.recv_text().c_str());
+}
+
+TEST_CASE("http server serves a WebSocket route registered between HTTP routes", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({
+        .stack_size = 6144,
+        .server_port = port,
+        .ctrl_port = alloc_ctrl_port(),
+    });
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    add_numbered_routes(*srv, "/before/", 5);
+    auto r = srv->try_on_ws("/ws", ws_echo("echo:"));
+    TEST_ASSERT_TRUE(r.has_value());
+    add_numbered_routes(*srv, "/after/", 5);
+
+    ws_test_client ws{port};
+    ws.send_text("hi");
+    TEST_ASSERT_EQUAL_STRING("echo:hi", ws.recv_text().c_str());
+
+    check_numbered_routes(port, "/before/", 5);
+    check_numbered_routes(port, "/after/", 5);
+
+    // The session stays open while the server answers HTTP requests
+    ws.send_text("again");
+    TEST_ASSERT_EQUAL_STRING("echo:again", ws.recv_text().c_str());
+}
+
+TEST_CASE("http server sends a request to an HTTP route registered before a WebSocket route that matches it", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({
+        .stack_size = 6144,
+        .server_port = port,
+        .ctrl_port = alloc_ctrl_port(),
+        .wildcard_uri_match = true,
+    });
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    auto r = srv->try_on_get("/ws/a", reply_with("plain"));
+    TEST_ASSERT_TRUE(r.has_value());
+    r = srv->try_on_ws("/ws/*", ws_echo("echo:"));
+    TEST_ASSERT_TRUE(r.has_value());
+
+    http_test_conn conn{port};
+    auto plain = conn.get("/ws/a");
+    TEST_ASSERT_EQUAL_INT32(200, plain.status);
+    TEST_ASSERT_EQUAL_STRING("plain", plain.body.c_str());
+
+    ws_test_client ws{port, "/ws/b"};
+    ws.send_text("hi");
+    TEST_ASSERT_EQUAL_STRING("echo:hi", ws.recv_text().c_str());
 }
 
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)
