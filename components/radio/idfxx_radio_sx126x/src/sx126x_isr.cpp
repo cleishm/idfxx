@@ -10,10 +10,12 @@
 #include <chrono>
 #include <cstddef>
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <utility>
 
 namespace idfxx::radio {
@@ -60,17 +62,27 @@ void park_and_complete(sx126x::state& s, internal::driver_activity expected, Fil
 // packet is discarded without touching either. The single-shot latch
 // completes with invalid_crc, and the worker posts crc_error rather than
 // rx_done. Committing the packet would leave every later pop one packet behind
-// its event. External linkage: this is also the recovery path of
-// sx126x::try_adopt_pending().
-result<rx_info> sx126x_drain_received(sx126x::state& s, bool crc_failed) {
+// its event. `edge_us` is the time of the DIO1 edge that rx_done raised, or
+// no_edge if the caller does not know it. External linkage: this is also the
+// recovery path of sx126x::try_adopt_pending().
+result<rx_info> sx126x_drain_received(sx126x::state& s, bool crc_failed, int64_t edge_us) {
     rx_info info{};
     uint8_t rx_offset = 0;
+    // The time of GetRxBufferStatus, which tells which packet this drain reads.
+    int64_t read_us = 0;
+    // steady_clock at `read_us`. steady_clock can read another timer than
+    // esp_timer, so the receive time is this less the time since the edge.
+    std::chrono::steady_clock::time_point steady_at_read{};
 
     auto status = [&]() -> result<void> {
         // GetRxBufferStatus (§13.5.2) -> [payload_len, rx_start_buffer_ptr].
         std::array<uint8_t, 2> rxs{};
         if (auto e = s.read_command(internal::op_get_rx_buffer_status, rxs); !e) {
             return e;
+        }
+        if (edge_us != internal::no_edge) {
+            read_us = esp_timer_get_time();
+            steady_at_read = std::chrono::steady_clock::now();
         }
         info.length = rxs[0];
         rx_offset = rxs[1];
@@ -87,6 +99,13 @@ result<rx_info> sx126x_drain_received(sx126x::state& s, bool crc_failed) {
     }();
 
     std::lock_guard g(s.mu);
+
+    if (status && edge_us != internal::no_edge && s.last_modulation &&
+        internal::edge_is_latest_packet(
+            edge_us, read_us, internal::min_time_on_air(*s.last_modulation, info.length)
+        )) {
+        info.received_at = steady_at_read - std::chrono::microseconds(read_us - edge_us);
+    }
 
     // A single-shot receive ends here whatever happens next. The chip has
     // already returned to standby on its own, so park the bookkeeping and
@@ -179,6 +198,11 @@ result<rx_info> sx126x_drain_received(sx126x::state& s, bool crc_failed) {
 void sx126x_dio1_isr_thunk(void* arg) {
     auto* state = static_cast<sx126x::state*>(arg);
     if (state && state->worker) {
+        // An ISR that runs after the worker has cleared the IRQ that raised
+        // the edge finds DIO1 low. Its time is not the time of that IRQ.
+        if (state->cfg.dio1->get_level() == gpio::level::high) {
+            state->dio1_edge_us.store(esp_timer_get_time());
+        }
         bool need_yield = state->worker->notify_from_isr();
         if (need_yield) {
             portYIELD_FROM_ISR();
@@ -270,6 +294,8 @@ void sx126x_worker_fn(task::self& self, sx126x::state* sp) {
             // preamble after this pass has handled the end of that packet.
             // The handling below takes `mu` itself.
             uint16_t mask = 0;
+            // The time of the DIO1 edge that rx_done raised, or no_edge.
+            int64_t rx_edge_us = internal::no_edge;
             {
                 std::lock_guard g(s.mu);
                 auto read = s.observe_irqs(0xFFFF, internal::observe_busy_limit);
@@ -288,6 +314,9 @@ void sx126x_worker_fn(task::self& self, sx126x::state* sp) {
                 }
                 mask = (*read)->fresh;
                 clear_pending = (*read)->clear_pending;
+                if (internal::edge_ends_packet((*read)->edge_us, (*read)->bits, s.dio1_mask())) {
+                    rx_edge_us = (*read)->edge_us;
+                }
             }
             if (mask == 0) {
                 if (clear_pending) {
@@ -313,7 +342,7 @@ void sx126x_worker_fn(task::self& self, sx126x::state* sp) {
             // completes a pending single-shot receive.
             if (irqs.contains(sx126x::irq_flag::rx_done)) {
                 bool crc_failed = irqs.contains(sx126x::irq_flag::crc_err);
-                auto drained = sx126x_drain_received(s, crc_failed);
+                auto drained = sx126x_drain_received(s, crc_failed, rx_edge_us);
                 if (loop) {
                     if (crc_failed) {
                         (void)loop->try_post(crc_error);

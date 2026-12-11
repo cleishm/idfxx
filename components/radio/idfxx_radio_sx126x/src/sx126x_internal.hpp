@@ -328,6 +328,19 @@ struct sx126x::state {
                              : sx126x_internal::default_irq_mask;
     }
 
+    // Time of the latest DIO1 rising edge since the IRQs on DIO1 were last
+    // reset, in esp_timer microseconds, or no_edge. The DIO1 ISR writes it,
+    // and forget_dio1_edge() resets it. observe_irqs() reports it, to find
+    // the time at which a received packet ended.
+    std::atomic<int64_t> dio1_edge_us{sx126x_internal::no_edge};
+
+    /// Forgets the DIO1 edge time when the IRQs on DIO1 are reset: by a clear,
+    /// by a sleep, or when the ISR is installed. An edge before the reset was
+    /// raised by an IRQ that a later read does not hold. Requires `spi_mu`
+    /// held, so that no reset comes between observe_irqs()'s load of the edge
+    /// and its read.
+    void forget_dio1_edge() noexcept { dio1_edge_us.store(sx126x_internal::no_edge); }
+
     // Sleep window of the duty-cycled receive that this driver armed, in us. It
     // is 0 when none is armed. Written under `mu`. Read lock-free by
     // wait_busy_waking().
@@ -345,7 +358,8 @@ struct sx126x::state {
 
     // Most-recent modulation written via set_modulation. It is std::nullopt
     // until then: a cold start does not write the modulation, and a warm
-    // start keeps the modulation that the chip already has.
+    // start keeps the modulation that the chip already has. Written under
+    // `mu`. The worker reads it under `mu` for the receive time of a packet.
     std::optional<lora_modulation> last_modulation;
 
     /// Sets `preamble_window` from `last_modulation`, `last_packet_params`
@@ -486,6 +500,10 @@ struct sx126x::state {
         /// Whether bits that a caller handled are still set, because their
         /// clear did not happen. The caller tries again later.
         bool clear_pending = false;
+        /// `dio1_edge_us` before the read: the time of the latest DIO1 edge
+        /// since the last reset of the IRQs on DIO1, or no_edge. An IRQ that
+        /// the read holds raised it.
+        int64_t edge_us = sx126x_internal::no_edge;
     };
 
     /// Reads the IRQ register for the reception state, without waking the

@@ -307,6 +307,20 @@ Uses `idfxx::result<T>` / `idfxx::errc` from `idfxx_core`:
   on-chip before `start_transmit` returns.
 - Pin allocation for ESP32-S3 modules with embedded flash/PSRAM must avoid GPIO 26–32 (flash/PSRAM
   lines) and GPIO 19/20 (USB).
+- **Receive time**: `rx_info::received_at` is the time of the DIO1 interrupt that `rx_done` raised.
+  It is empty when the driver cannot tell that `rx_done` alone raised a DIO1 edge. For example:
+  - `rx_done` is not in `config::dio1_mask`.
+  - The worker's 1 s poll found the packet, because the driver saw no DIO1 edge for it.
+  - Another IRQ in `config::dio1_mask` held DIO1 high when the packet ended, so `rx_done` raised no
+    edge. For example, the worker had not yet handled the `preamble_detected` IRQ of a short
+    packet.
+  - `adopt_pending()` moved the packet into the receive FIFO. The packet can be from before the
+    current boot.
+  - No `set_modulation` call has succeeded on this driver, for example after a warm start. The
+    driver uses the modulation to tell one packet from the next.
+  - The time between the edge and the worker's read of the packet is longer than the shortest time
+    on air of a packet of that length. A later packet could then have ended while `rx_done` was
+    still set, and that packet raised no edge.
 - The driver creates a worker task (default priority 18, 4 KB stack) that consumes DIO1
   notifications. Increase stack only if you observe overflow.
 - For the SX1268 (high-power PA, sub-GHz, 410–810 MHz band), set `variant = chip_variant::sx1268`

@@ -62,6 +62,9 @@ static_assert(std::is_trivially_copyable_v<rx_info>);
 static_assert(std::is_trivially_copyable_v<cad_info>);
 static_assert(std::is_trivially_copyable_v<packet_status>);
 
+// A received packet has no receive time until a driver sets one.
+static_assert(!rx_info{}.received_at.has_value());
+
 // Bandwidth enum has all the LoRa spec values.
 static_assert(static_cast<int>(bandwidth::bw_500) > static_cast<int>(bandwidth::bw_125));
 

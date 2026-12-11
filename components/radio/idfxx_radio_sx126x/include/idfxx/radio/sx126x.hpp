@@ -478,7 +478,8 @@ public:
      * handler never saw the edge. This call reads and clears the pending IRQ
      * status. For a latched `rx_done`, it also reads the packet out of the
      * chip into the receive FIFO, where @ref lora_transceiver::read_received
-     * returns it.
+     * returns it. The driver cannot tell when the packet ended, so its
+     * @ref rx_info::received_at is empty.
      *
      * @return The received packet's info if one was adopted, or `std::nullopt`
      *         if no packet was pending.
