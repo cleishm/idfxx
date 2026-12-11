@@ -396,6 +396,10 @@ TEST_CASE("preamble_window covers the preamble and the header", "[idfxx][radio][
     constexpr lora_packet_params long_preamble{.preamble_length = 400};
     TEST_ASSERT_TRUE(codec::preamble_window(sf11, long_preamble, 0) == microseconds{1'696'768});
 
+    // 41.7 kHz is exactly 125/3 kHz: three times the 125 kHz window.
+    constexpr lora_modulation sf7_41_7{.bw = bandwidth::bw_41_7};
+    TEST_ASSERT_TRUE(codec::preamble_window(sf7_41_7, variable, 0) == microseconds{3 * 22'784});
+
     // The longer of the override and the packet params' preamble length applies.
     TEST_ASSERT_TRUE(codec::preamble_window(sf11, variable, 400) == microseconds{1'696'768});
     TEST_ASSERT_TRUE(codec::preamble_window(sf11, long_preamble, 8) == microseconds{1'696'768});

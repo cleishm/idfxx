@@ -136,6 +136,12 @@ static_assert(
 );
 
 // SF9 / BW125, 11-byte payload — the ping_pong example's configuration.
+// Each bandwidth uses its exact value: 125 kHz divided by 2^n or by 3·2^n.
+static_assert(time_on_air({.sf = spreading_factor::sf7, .bw = bandwidth::bw_41_7}, {}, 16).count() == 3 * 51456);
+static_assert(time_on_air({.sf = spreading_factor::sf7, .bw = bandwidth::bw_20_8}, {}, 16).count() == 6 * 51456);
+static_assert(time_on_air({.sf = spreading_factor::sf7, .bw = bandwidth::bw_10_4}, {}, 16).count() == 12 * 51456);
+static_assert(time_on_air({.sf = spreading_factor::sf7, .bw = bandwidth::bw_7_8}, {}, 16).count() == 16 * 51456);
+
 static_assert(time_on_air({.sf = spreading_factor::sf9, .bw = bandwidth::bw_125}, {}, 11).count() == 144384);
 
 // SF12 / BW125 takes nearly a second even for a 1-byte payload.

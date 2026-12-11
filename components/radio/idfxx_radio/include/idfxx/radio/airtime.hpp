@@ -21,7 +21,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <quanta/frequency>
 #include <utility>
 
 namespace idfxx::radio {
@@ -29,33 +28,33 @@ namespace idfxx::radio {
 /// @cond INTERNAL
 namespace detail {
 
-/// Channel bandwidth. For the two fractional bandwidths, this returns the exact
-/// LoRa values (15.625 kHz and 31.25 kHz), not the rounded kHz values in the
-/// enumerator names.
-[[nodiscard]] constexpr quanta::frequency::hertz channel_bandwidth(bandwidth bw) noexcept {
+/// Channel bandwidth in units of 1/6 Hz. Every LoRa bandwidth is 125 kHz
+/// divided by 2^n or by 3·2^n, so this unit makes each exact value an
+/// integer. For example, `bw_41_7` is 125/3 kHz, not 41.7 kHz.
+[[nodiscard]] constexpr uint64_t channel_bandwidth_sixth_hz(bandwidth bw) noexcept {
     switch (bw) {
     case bandwidth::bw_7_8:
-        return quanta::frequency::hertz{7'800};
+        return 46'875; // 125/16 kHz
     case bandwidth::bw_10_4:
-        return quanta::frequency::hertz{10'400};
+        return 62'500; // 125/12 kHz
     case bandwidth::bw_15_6:
-        return quanta::frequency::hertz{15'625};
+        return 93'750; // 125/8 kHz
     case bandwidth::bw_20_8:
-        return quanta::frequency::hertz{20'800};
+        return 125'000; // 125/6 kHz
     case bandwidth::bw_31_25:
-        return quanta::frequency::hertz{31'250};
+        return 187'500; // 125/4 kHz
     case bandwidth::bw_41_7:
-        return quanta::frequency::hertz{41'700};
+        return 250'000; // 125/3 kHz
     case bandwidth::bw_62_5:
-        return quanta::frequency::hertz{62'500};
+        return 375'000; // 125/2 kHz
     case bandwidth::bw_125:
-        return quanta::frequency::hertz{125'000};
+        return 750'000;
     case bandwidth::bw_250:
-        return quanta::frequency::hertz{250'000};
+        return 1'500'000;
     case bandwidth::bw_500:
-        return quanta::frequency::hertz{500'000};
+        return 3'000'000;
     }
-    return quanta::frequency::hertz{125'000}; // safe default = 125 kHz
+    return 750'000; // safe default = 125 kHz
 }
 
 /// Number of LoRa symbols that carry the payload. This is the `8 + ...` term of
@@ -138,7 +137,7 @@ namespace detail {
     const lora_packet_params& pkt,
     size_t payload_length
 ) noexcept {
-    const uint64_t bw = static_cast<uint64_t>(detail::channel_bandwidth(mod.bw).count());
+    const uint64_t bw_sixth_hz = detail::channel_bandwidth_sixth_hz(mod.bw);
     const uint64_t sf = std::to_underlying(mod.sf);
     const uint32_t n_payload = detail::payload_symbols(
         mod.sf, mod.cr, pkt.header, pkt.crc_on, mod.low_data_rate_optimize, payload_length
@@ -148,11 +147,12 @@ namespace detail {
     // stays integral.
     const uint64_t n_symbol_x4 = (static_cast<uint64_t>(pkt.preamble_length) + n_payload) * 4 + 17;
 
-    // T = n_symbol · (2^SF / BW). Fold the ×4 of n_symbol_x4 into the divisor and
-    // scale by 1e6 µs/s, then round to the nearest microsecond. All steps use
-    // integer arithmetic, so the result is deterministic and constexpr-evaluable.
-    const uint64_t numerator = n_symbol_x4 * (uint64_t{1} << sf) * 1'000'000ull;
-    const uint64_t denominator = 4ull * bw;
+    // T = n_symbol · (2^SF / BW). Fold the ×4 of n_symbol_x4 and the 1/6 Hz
+    // unit of the bandwidth into the divisor and scale by 1e6 µs/s, then round
+    // to the nearest microsecond. All steps use integer arithmetic, so the
+    // result is deterministic and constexpr-evaluable.
+    const uint64_t numerator = n_symbol_x4 * (uint64_t{1} << sf) * 6'000'000ull;
+    const uint64_t denominator = 4ull * bw_sixth_hz;
     const uint64_t us = (numerator + denominator / 2) / denominator;
     return std::chrono::microseconds{static_cast<int64_t>(us)};
 }

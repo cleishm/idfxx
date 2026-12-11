@@ -335,10 +335,9 @@ inline constexpr uint32_t preamble_window_margin_symbols = 2;
 /// rounded up to the next microsecond.
 [[nodiscard]] constexpr std::chrono::microseconds
 symbols_time_x4(const lora_modulation& mod, uint64_t symbols_x4) noexcept {
-    const uint64_t bw = static_cast<uint64_t>(detail::channel_bandwidth(mod.bw).count());
     const uint64_t numerator =
-        symbols_x4 * (uint64_t{1} << std::to_underlying(mod.sf)) * 1'000'000ull;
-    const uint64_t denominator = 4ull * bw;
+        symbols_x4 * (uint64_t{1} << std::to_underlying(mod.sf)) * 6'000'000ull;
+    const uint64_t denominator = 4ull * detail::channel_bandwidth_sixth_hz(mod.bw);
     return std::chrono::microseconds{
         static_cast<int64_t>((numerator + denominator - 1) / denominator)
     };
