@@ -103,8 +103,19 @@ public:
         // Limits
         /// Maximum concurrent client connections
         uint16_t max_open_sockets = 4;
-        /// Maximum registered URI handlers
-        uint16_t max_uri_handlers = 8;
+#ifdef CONFIG_HTTPD_WS_SUPPORT
+        /**
+         * @brief Maximum registered WebSocket routes.
+         *
+         * Each WebSocket route uses one slot. The server reserves this number of slots when it
+         * starts. When all slots are in use, registering a WebSocket route fails with
+         * server::errc::handlers_full. Other routes do not use slots, and their number has no
+         * limit. The value UINT16_MAX is rejected with idfxx::errc::invalid_arg.
+         *
+         * @note Only available when CONFIG_HTTPD_WS_SUPPORT is enabled.
+         */
+        uint16_t max_ws_routes = 8;
+#endif
         /// Maximum additional response headers
         uint16_t max_resp_headers = 8;
         /**
@@ -255,7 +266,7 @@ public:
     /**
      * @brief Stops the server and releases all resources.
      *
-     * Waits for running URI handlers, error handlers and session callbacks to return before
+     * Waits for running route handlers, error handlers and session callbacks to return before
      * releasing them, so they never run against a destroyed server.
      *
      * @warning Must not be called from within one of this server's handlers or callbacks: the

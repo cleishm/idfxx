@@ -11,9 +11,8 @@
  * @defgroup idfxx_http_server HTTP Server Component
  * @brief Type-safe HTTP server for ESP32.
  *
- * Provides URI handler registration with C++ callable handlers, server-wide
- * error handlers, RAII lifecycle management, request/response handling, and
- * optional WebSocket support.
+ * Provides request routing to C++ callable handlers, server-wide error handlers, RAII lifecycle
+ * management, request/response handling, and optional WebSocket support.
  *
  * Depends on @ref idfxx_core for error handling.
  * @{
@@ -31,8 +30,6 @@
 #include <chrono>
 #include <cstdint>
 #include <esp_idf_version.h>
-#include <freertos/FreeRTOS.h>
-#include <freertos/task.h>
 #include <functional>
 #include <list>
 #include <memory>
@@ -324,8 +321,8 @@ public:
     ///         - The server does not have server::config::wildcard_uri_match enabled. A `*`
     ///           in the route is then an ordinary character.
     ///         - The route does not end with `*`, `?*` or `*?`.
-    ///         - The request did not reach a URI handler, as for an error handler that the
-    ///           server calls for an unknown URI.
+    ///         - The request did not reach a route, as for an error handler that the
+    ///           server calls when no route matches the request.
     ///         - The request is a WebSocket frame. Its path is empty.
     ///
     ///         The view points into the request URI and is valid during the handler invocation.
@@ -843,7 +840,7 @@ public:
      * error response for @p status. The response is complete after the call,
      * so send nothing further.
      *
-     * The connection is closed once the URI handler returns if the error
+     * The connection is closed once the route handler returns if the error
      * handler reports an error, if @p status is status_code::internal_server_error,
      * or if no error handler is registered for @p status. An error reported by
      * the error handler is not thrown.
@@ -876,7 +873,7 @@ public:
      * error response for @p status. The response is complete after the call,
      * so send nothing further.
      *
-     * The connection is closed once the URI handler returns if the error
+     * The connection is closed once the route handler returns if the error
      * handler reports an error, if @p status is status_code::internal_server_error,
      * or if no error handler is registered for @p status. An error reported by
      * the error handler is not returned.
@@ -1300,7 +1297,7 @@ private:
 
     httpd_req_t* _req;
     // Wildcard shape of the route that the request matched, if the server matches wildcards and
-    // the route ends with one. Only set for a call from the URI handler trampoline.
+    // the route ends with one. Only set for a call to a route handler.
     std::optional<detail::wildcard_shape> _wildcard_shape = std::nullopt;
     std::string _status_str;
     std::string _content_type;
@@ -1324,13 +1321,24 @@ static_assert(idfxx::byte_source<idfxx::http::request>);
 
 /**
  * @headerfile <idfxx/http/server>
- * @brief HTTP server with URI handler registration and RAII lifecycle.
+ * @brief HTTP server with request routing and RAII lifecycle.
  *
- * Manages an HTTP server instance. Register URI handlers as C++ callables,
- * which are invoked when matching requests arrive. Supports standard HTTP
- * methods and optional WebSocket endpoints.
+ * Manages an HTTP server instance. Register routes with C++ callables as their handlers. The
+ * server calls the handler of a route when a request matches the route. Supports standard HTTP
+ * methods and optional WebSocket routes.
  *
- * Registering and unregistering URI handlers and error handlers is safe from
+ * A route matches a request when its URI matches the path of the request and the route is
+ * registered for the method of the request or for any method. When several routes match a
+ * request, the route that was registered first handles it. When no route matches the path of a
+ * request, the server responds with status_code::not_found (404). When routes match the path of a
+ * request but none of them is registered for its method, the server responds with
+ * status_code::method_not_allowed (405). An error handler that is registered with on_error() can
+ * replace these responses.
+ *
+ * The number of routes has no limit. Each WebSocket route uses one slot. config::max_ws_routes
+ * sets the number of slots.
+ *
+ * Registering and unregistering routes and error handlers is safe from
  * any task. From a task other than the server task, the call waits until the
  * server task has made the change. The server task does this between
  * requests. As a result, the caller must not hold a lock or other resource
@@ -1339,7 +1347,7 @@ static_assert(idfxx::byte_source<idfxx::http::request>);
 class server {
 public:
     /**
-     * @brief Handler function type for URI handlers.
+     * @brief Handler function type for routes.
      *
      * A handler returns success once it has handled the request. Returning an
      * error closes the connection.
@@ -1367,13 +1375,13 @@ public:
      */
     enum class errc : esp_err_t {
         // clang-format off
-        handlers_full    = 0xb001, ///< All URI handler slots are full
-        handler_exists   = 0xb002, ///< URI handler already registered for this method and URI
+        handlers_full    = 0xb001, ///< All WebSocket route slots are in use
+        handler_exists   = 0xb002, ///< Route or error handler already registered
         invalid_request  = 0xb003, ///< Invalid or incomplete request, or receiving it failed
         result_truncated = 0xb004, ///< Result string was truncated
         resp_header      = 0xb005, ///< Too many response headers, or headers too large
         resp_send        = 0xb006, ///< Error sending response
-        alloc_mem        = 0xb007, ///< Memory allocation failed
+        alloc_mem        = 0xb007, ///< Never returned (a failed allocation throws or aborts)
         task             = 0xb008, ///< Failed to create server task
         // clang-format on
     };
@@ -1427,7 +1435,19 @@ public:
 
         // Limits
         uint16_t max_open_sockets = 7; ///< Maximum concurrent client connections
-        uint16_t max_uri_handlers = 8; ///< Maximum registered URI handlers
+#ifdef CONFIG_HTTPD_WS_SUPPORT
+        /**
+         * @brief Maximum registered WebSocket routes.
+         *
+         * Each WebSocket route uses one slot. The server reserves this number of slots when it
+         * starts. When all slots are in use, registering a WebSocket route fails with
+         * server::errc::handlers_full. Other routes do not use slots, and their number has no
+         * limit. The value UINT16_MAX is rejected with idfxx::errc::invalid_arg.
+         *
+         * @note Only available when CONFIG_HTTPD_WS_SUPPORT is enabled.
+         */
+        uint16_t max_ws_routes = 8;
+#endif
         uint16_t max_resp_headers = 8; ///< Maximum additional response headers
         /**
          * @brief Maximum request header length, in bytes.
@@ -1535,7 +1555,7 @@ public:
     /**
      * @brief Stops the server and releases all resources.
      *
-     * Waits for running URI handlers, error handlers and session callbacks to return before
+     * Waits for running route handlers, error handlers and session callbacks to return before
      * releasing them, so they never run against a destroyed server.
      *
      * @warning Must not be called from within one of this server's handlers or callbacks: the
@@ -1579,7 +1599,7 @@ public:
 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
     /**
-     * @brief Registers a URI handler for a specific HTTP method.
+     * @brief Registers a route for a specific HTTP method.
      *
      * @code
      * idfxx::http::server srv({});
@@ -1598,21 +1618,19 @@ public:
      * @param uri The URI pattern to match.
      * @param handler The handler function.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
-     * @throws std::system_error on failure. The error is idfxx::errc::fail if the server task
-     *         cannot take the request, for example because its control queue is full.
+     * @throws std::system_error on failure, with the error codes listed for try_on().
      */
     void on(enum method m, std::string uri, handler_type handler) {
         unwrap(try_on(m, std::move(uri), std::move(handler)));
     }
 
     /**
-     * @brief Registers a URI handler that matches any HTTP method.
+     * @brief Registers a route that matches any HTTP method.
      *
      * @param uri The URI pattern to match.
      * @param handler The handler function.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
-     * @throws std::system_error on failure. The error is idfxx::errc::fail if the server task
-     *         cannot take the request, for example because its control queue is full.
+     * @throws std::system_error on failure, with the error codes listed for try_on_any().
      */
     void on_any(std::string uri, handler_type handler) {
         unwrap(try_on_any(std::move(uri), std::move(handler)));
@@ -1624,8 +1642,7 @@ public:
      * @param uri The URI pattern to match.
      * @param handler The handler function.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
-     * @throws std::system_error on failure. The error is idfxx::errc::fail if the server task
-     *         cannot take the request, for example because its control queue is full.
+     * @throws std::system_error on failure, with the error codes listed for try_on_get().
      */
     void on_get(std::string uri, handler_type handler) {
         unwrap(try_on_get(std::move(uri), std::move(handler)));
@@ -1637,8 +1654,7 @@ public:
      * @param uri The URI pattern to match.
      * @param handler The handler function.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
-     * @throws std::system_error on failure. The error is idfxx::errc::fail if the server task
-     *         cannot take the request, for example because its control queue is full.
+     * @throws std::system_error on failure, with the error codes listed for try_on_post().
      */
     void on_post(std::string uri, handler_type handler) {
         unwrap(try_on_post(std::move(uri), std::move(handler)));
@@ -1650,8 +1666,7 @@ public:
      * @param uri The URI pattern to match.
      * @param handler The handler function.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
-     * @throws std::system_error on failure. The error is idfxx::errc::fail if the server task
-     *         cannot take the request, for example because its control queue is full.
+     * @throws std::system_error on failure, with the error codes listed for try_on_put().
      */
     void on_put(std::string uri, handler_type handler) {
         unwrap(try_on_put(std::move(uri), std::move(handler)));
@@ -1663,8 +1678,7 @@ public:
      * @param uri The URI pattern to match.
      * @param handler The handler function.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
-     * @throws std::system_error on failure. The error is idfxx::errc::fail if the server task
-     *         cannot take the request, for example because its control queue is full.
+     * @throws std::system_error on failure, with the error codes listed for try_on_patch().
      */
     void on_patch(std::string uri, handler_type handler) {
         unwrap(try_on_patch(std::move(uri), std::move(handler)));
@@ -1676,8 +1690,7 @@ public:
      * @param uri The URI pattern to match.
      * @param handler The handler function.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
-     * @throws std::system_error on failure. The error is idfxx::errc::fail if the server task
-     *         cannot take the request, for example because its control queue is full.
+     * @throws std::system_error on failure, with the error codes listed for try_on_delete().
      */
     void on_delete(std::string uri, handler_type handler) {
         unwrap(try_on_delete(std::move(uri), std::move(handler)));
@@ -1689,8 +1702,7 @@ public:
      * @param uri The URI pattern to match.
      * @param handler The handler function.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
-     * @throws std::system_error on failure. The error is idfxx::errc::fail if the server task
-     *         cannot take the request, for example because its control queue is full.
+     * @throws std::system_error on failure, with the error codes listed for try_on_head().
      */
     void on_head(std::string uri, handler_type handler) {
         unwrap(try_on_head(std::move(uri), std::move(handler)));
@@ -1699,10 +1711,12 @@ public:
     /**
      * @brief Registers a server-wide handler for an HTTP error.
      *
-     * The handler is called in place of sending the default error response,
-     * both for errors that the server detects itself (such as status_code::not_found
-     * when no URI handler matches) and when a URI handler calls
-     * request::handle_error(). It should send the complete error response.
+     * The handler is called in place of sending the default error response, both for errors that
+     * the server detects itself and when a route handler calls request::handle_error(). It should
+     * send the complete error response. The server detects these errors, among others:
+     * - status_code::not_found when no route matches the path of the request.
+     * - status_code::method_not_allowed when routes match the path of the request, but none of
+     *   them is registered for its method.
      *
      * If the handler returns success, the connection is kept open, except for
      * status_code::internal_server_error, which always closes it. If the handler
@@ -1731,11 +1745,7 @@ public:
      * @param status The error to handle.
      * @param handler The handler function.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
-     * @throws std::system_error with idfxx::errc::invalid_arg if @p handler is empty,
-     *         server::errc::handler_exists if a handler is already registered for
-     *         @p status, idfxx::errc::invalid_state if the server is not running, or
-     *         idfxx::errc::fail if the server task cannot take the request, for example because
-     *         its control queue is full.
+     * @throws std::system_error on failure, with the error codes listed for try_on_error().
      */
     void on_error(error_status status, error_handler_type handler) {
         unwrap(try_on_error(status, std::move(handler)));
@@ -1743,23 +1753,31 @@ public:
 #endif
 
     /**
-     * @brief Registers a URI handler for a specific HTTP method.
+     * @brief Registers a route for a specific HTTP method.
      *
      * @param m The HTTP method to handle.
      * @param uri The URI pattern to match.
      * @param handler The handler function.
      * @return Success, or an error.
+     * @retval idfxx::errc::invalid_arg if @p uri is empty.
+     * @retval server::errc::handler_exists if a route that is already registered for @p m or
+     *         with on_any() matches @p uri as a path.
+     * @retval idfxx::errc::invalid_state if the server is not running.
      * @retval idfxx::errc::fail if the server task cannot take the request, for example because
      *         its control queue is full.
      */
     [[nodiscard]] result<void> try_on(enum method m, std::string uri, handler_type handler);
 
     /**
-     * @brief Registers a URI handler that matches any HTTP method.
+     * @brief Registers a route that matches any HTTP method.
      *
      * @param uri The URI pattern to match.
      * @param handler The handler function.
      * @return Success, or an error.
+     * @retval idfxx::errc::invalid_arg if @p uri is empty.
+     * @retval server::errc::handler_exists if a route that is already registered with on_any()
+     *         matches @p uri as a path.
+     * @retval idfxx::errc::invalid_state if the server is not running.
      * @retval idfxx::errc::fail if the server task cannot take the request, for example because
      *         its control queue is full.
      */
@@ -1771,6 +1789,10 @@ public:
      * @param uri The URI pattern to match.
      * @param handler The handler function.
      * @return Success, or an error.
+     * @retval idfxx::errc::invalid_arg if @p uri is empty.
+     * @retval server::errc::handler_exists if a route that is already registered for GET or
+     *         with on_any() matches @p uri as a path.
+     * @retval idfxx::errc::invalid_state if the server is not running.
      * @retval idfxx::errc::fail if the server task cannot take the request, for example because
      *         its control queue is full.
      */
@@ -1784,6 +1806,10 @@ public:
      * @param uri The URI pattern to match.
      * @param handler The handler function.
      * @return Success, or an error.
+     * @retval idfxx::errc::invalid_arg if @p uri is empty.
+     * @retval server::errc::handler_exists if a route that is already registered for POST or
+     *         with on_any() matches @p uri as a path.
+     * @retval idfxx::errc::invalid_state if the server is not running.
      * @retval idfxx::errc::fail if the server task cannot take the request, for example because
      *         its control queue is full.
      */
@@ -1797,6 +1823,10 @@ public:
      * @param uri The URI pattern to match.
      * @param handler The handler function.
      * @return Success, or an error.
+     * @retval idfxx::errc::invalid_arg if @p uri is empty.
+     * @retval server::errc::handler_exists if a route that is already registered for PUT or
+     *         with on_any() matches @p uri as a path.
+     * @retval idfxx::errc::invalid_state if the server is not running.
      * @retval idfxx::errc::fail if the server task cannot take the request, for example because
      *         its control queue is full.
      */
@@ -1810,6 +1840,10 @@ public:
      * @param uri The URI pattern to match.
      * @param handler The handler function.
      * @return Success, or an error.
+     * @retval idfxx::errc::invalid_arg if @p uri is empty.
+     * @retval server::errc::handler_exists if a route that is already registered for PATCH or
+     *         with on_any() matches @p uri as a path.
+     * @retval idfxx::errc::invalid_state if the server is not running.
      * @retval idfxx::errc::fail if the server task cannot take the request, for example because
      *         its control queue is full.
      */
@@ -1823,6 +1857,10 @@ public:
      * @param uri The URI pattern to match.
      * @param handler The handler function.
      * @return Success, or an error.
+     * @retval idfxx::errc::invalid_arg if @p uri is empty.
+     * @retval server::errc::handler_exists if a route that is already registered for DELETE or
+     *         with on_any() matches @p uri as a path.
+     * @retval idfxx::errc::invalid_state if the server is not running.
      * @retval idfxx::errc::fail if the server task cannot take the request, for example because
      *         its control queue is full.
      */
@@ -1836,6 +1874,10 @@ public:
      * @param uri The URI pattern to match.
      * @param handler The handler function.
      * @return Success, or an error.
+     * @retval idfxx::errc::invalid_arg if @p uri is empty.
+     * @retval server::errc::handler_exists if a route that is already registered for HEAD or
+     *         with on_any() matches @p uri as a path.
+     * @retval idfxx::errc::invalid_state if the server is not running.
      * @retval idfxx::errc::fail if the server task cannot take the request, for example because
      *         its control queue is full.
      */
@@ -1846,10 +1888,12 @@ public:
     /**
      * @brief Registers a server-wide handler for an HTTP error.
      *
-     * The handler is called in place of sending the default error response,
-     * both for errors that the server detects itself (such as status_code::not_found
-     * when no URI handler matches) and when a URI handler calls
-     * request::try_handle_error(). It should send the complete error response.
+     * The handler is called in place of sending the default error response, both for errors that
+     * the server detects itself and when a route handler calls request::try_handle_error(). It
+     * should send the complete error response. The server detects these errors, among others:
+     * - status_code::not_found when no route matches the path of the request.
+     * - status_code::method_not_allowed when routes match the path of the request, but none of
+     *   them is registered for its method.
      *
      * If the handler returns success, the connection is kept open, except for
      * status_code::internal_server_error, which always closes it. If the handler
@@ -1881,7 +1925,7 @@ public:
 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
     /**
-     * @brief Unregisters a URI handler.
+     * @brief Unregisters a route.
      *
      * The call is safe from any task. From a task other than the server task, the call waits until
      * the server task has unregistered the handler. The server task does this between requests.
@@ -1893,17 +1937,36 @@ public:
      *
      * If a handler unregisters its own route, the handler stays valid until it returns.
      *
+     * @p m must be the method that the route was registered for. Use unregister_any() for a route
+     * that was registered with on_any().
+     *
      * @param m The HTTP method of the handler to remove.
      * @param uri The URI of the handler to remove.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
-     * @throws std::system_error with idfxx::errc::not_found if no handler is registered for
-     *         @p m and @p uri, idfxx::errc::invalid_state if the server is not running, or
-     *         idfxx::errc::fail if the server task cannot take the request, for example because
-     *         its control queue is full.
+     * @throws std::system_error on failure, with the error codes listed for
+     *         try_unregister_handler().
      */
     void unregister_handler(enum method m, std::string_view uri) {
         unwrap(try_unregister_handler(m, uri));
     }
+
+    /**
+     * @brief Unregisters a route that was registered with on_any().
+     *
+     * The call is safe from any task. From a task other than the server task, the call waits until
+     * the server task has unregistered the handler. The server task does this between requests.
+     * As a result, the caller must not hold a lock or other resource that a running handler waits
+     * for. Otherwise the two tasks deadlock.
+     *
+     * After this call returns, the server does not call the handler.
+     *
+     * If a handler unregisters its own route, the handler stays valid until it returns.
+     *
+     * @param uri The URI of the handler to remove.
+     * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
+     * @throws std::system_error on failure, with the error codes listed for try_unregister_any().
+     */
+    void unregister_any(std::string_view uri) { unwrap(try_unregister_any(uri)); }
 
     /**
      * @brief Unregisters the handler for an HTTP error.
@@ -1915,10 +1978,8 @@ public:
      *
      * @param status The error whose handler to remove.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
-     * @throws std::system_error with idfxx::errc::not_found if no handler is registered for
-     *         @p status, idfxx::errc::invalid_state if the server is not running, or
-     *         idfxx::errc::fail if the server task cannot take the request, for example because
-     *         its control queue is full.
+     * @throws std::system_error on failure, with the error codes listed for
+     *         try_unregister_error_handler().
      */
     void unregister_error_handler(error_status status) {
         unwrap(try_unregister_error_handler(status));
@@ -1926,7 +1987,7 @@ public:
 #endif
 
     /**
-     * @brief Unregisters a URI handler.
+     * @brief Unregisters a route.
      *
      * The call is safe from any task. From a task other than the server task, the call waits until
      * the server task has unregistered the handler. The server task does this between requests.
@@ -1938,6 +1999,9 @@ public:
      *
      * If a handler unregisters its own route, the handler stays valid until it returns.
      *
+     * @p m must be the method that the route was registered for. Use try_unregister_any() for a
+     * route that was registered with on_any().
+     *
      * @param m The HTTP method of the handler to remove.
      * @param uri The URI of the handler to remove.
      * @return Success, or an error.
@@ -1947,6 +2011,27 @@ public:
      *         its control queue is full.
      */
     result<void> try_unregister_handler(enum method m, std::string_view uri);
+
+    /**
+     * @brief Unregisters a route that was registered with on_any().
+     *
+     * The call is safe from any task. From a task other than the server task, the call waits until
+     * the server task has unregistered the handler. The server task does this between requests.
+     * As a result, the caller must not hold a lock or other resource that a running handler waits
+     * for. Otherwise the two tasks deadlock.
+     *
+     * After this call returns, the server does not call the handler.
+     *
+     * If a handler unregisters its own route, the handler stays valid until it returns.
+     *
+     * @param uri The URI of the handler to remove.
+     * @return Success, or an error.
+     * @retval idfxx::errc::not_found if no route for @p uri is registered with on_any().
+     * @retval idfxx::errc::invalid_state if the server is not running.
+     * @retval idfxx::errc::fail if the server task cannot take the request, for example because
+     *         its control queue is full.
+     */
+    result<void> try_unregister_any(std::string_view uri);
 
     /**
      * @brief Unregisters the handler for an HTTP error.
@@ -1972,7 +2057,7 @@ public:
 #ifdef CONFIG_HTTPD_WS_SUPPORT
     /**
      * @headerfile <idfxx/http/server>
-     * @brief WebSocket endpoint configuration.
+     * @brief WebSocket route configuration.
      */
     struct ws_config {
         /// Pass control frames (PING, PONG, CLOSE) to handler
@@ -1983,35 +2068,39 @@ public:
 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
     /**
-     * @brief Registers a WebSocket endpoint.
+     * @brief Registers a WebSocket route.
      *
      * The handler is invoked for each incoming WebSocket frame after the
      * initial HTTP upgrade handshake.
      *
-     * @param uri The URI for the WebSocket endpoint.
+     * A WebSocket route is a route for GET requests. It uses one slot until it is unregistered.
+     * config::max_ws_routes sets the number of slots.
+     *
+     * @param uri The URI of the WebSocket route.
      * @param handler The handler function.
      * @param ws_cfg WebSocket configuration.
      * @note Only available when CONFIG_HTTPD_WS_SUPPORT and CONFIG_COMPILER_CXX_EXCEPTIONS are
      * enabled.
-     * @throws std::system_error on failure. The error is idfxx::errc::fail if the server task
-     *         cannot take the request, for example because its control queue is full.
+     * @throws std::system_error on failure, with the error codes listed for try_on_ws().
      */
     void on_ws(std::string uri, handler_type handler, ws_config ws_cfg) {
         unwrap(try_on_ws(std::move(uri), std::move(handler), std::move(ws_cfg)));
     }
 
     /**
-     * @brief Registers a WebSocket endpoint with the default configuration.
+     * @brief Registers a WebSocket route with the default configuration.
      *
      * The handler is invoked for each incoming WebSocket frame after the
      * initial HTTP upgrade handshake.
      *
-     * @param uri The URI for the WebSocket endpoint.
+     * A WebSocket route is a route for GET requests. It uses one slot until it is unregistered.
+     * config::max_ws_routes sets the number of slots.
+     *
+     * @param uri The URI of the WebSocket route.
      * @param handler The handler function.
      * @note Only available when CONFIG_HTTPD_WS_SUPPORT and CONFIG_COMPILER_CXX_EXCEPTIONS are
      * enabled.
-     * @throws std::system_error on failure. The error is idfxx::errc::fail if the server task
-     *         cannot take the request, for example because its control queue is full.
+     * @throws std::system_error on failure, with the error codes listed for try_on_ws().
      */
     void on_ws(std::string uri, handler_type handler) {
         unwrap(try_on_ws(std::move(uri), std::move(handler)));
@@ -2019,29 +2108,47 @@ public:
 #endif
 
     /**
-     * @brief Registers a WebSocket endpoint.
+     * @brief Registers a WebSocket route.
      *
      * The handler is invoked for each incoming WebSocket frame after the
      * initial HTTP upgrade handshake.
      *
-     * @param uri The URI for the WebSocket endpoint.
+     * A WebSocket route is a route for GET requests. It uses one slot until it is unregistered.
+     * config::max_ws_routes sets the number of slots.
+     *
+     * @param uri The URI of the WebSocket route.
      * @param handler The handler function.
      * @param ws_cfg WebSocket configuration.
      * @return Success, or an error.
+     * @retval idfxx::errc::invalid_arg if @p uri is empty.
+     * @retval server::errc::handler_exists if a route that is already registered for GET or
+     *         with on_any() matches @p uri as a path.
+     * @retval server::errc::handlers_full if every WebSocket route slot is in use (see
+     *         config::max_ws_routes).
+     * @retval idfxx::errc::invalid_state if the server is not running.
      * @retval idfxx::errc::fail if the server task cannot take the request, for example because
      *         its control queue is full.
      */
     [[nodiscard]] result<void> try_on_ws(std::string uri, handler_type handler, ws_config ws_cfg);
 
     /**
-     * @brief Registers a WebSocket endpoint with the default configuration.
+     * @brief Registers a WebSocket route with the default configuration.
      *
      * The handler is invoked for each incoming WebSocket frame after the
      * initial HTTP upgrade handshake.
      *
-     * @param uri The URI for the WebSocket endpoint.
+     * A WebSocket route is a route for GET requests. It uses one slot until it is unregistered.
+     * config::max_ws_routes sets the number of slots.
+     *
+     * @param uri The URI of the WebSocket route.
      * @param handler The handler function.
      * @return Success, or an error.
+     * @retval idfxx::errc::invalid_arg if @p uri is empty.
+     * @retval server::errc::handler_exists if a route that is already registered for GET or
+     *         with on_any() matches @p uri as a path.
+     * @retval server::errc::handlers_full if every WebSocket route slot is in use (see
+     *         config::max_ws_routes).
+     * @retval idfxx::errc::invalid_state if the server is not running.
      * @retval idfxx::errc::fail if the server task cannot take the request, for example because
      *         its control queue is full.
      */
@@ -2079,6 +2186,13 @@ public:
 
     /**
      * @brief Returns the underlying ESP-IDF HTTP server handle.
+     *
+     * @note Register routes and error handlers through the server, not directly with ESP-IDF
+     *   through this handle. The server answers every request itself, including a request that no
+     *   route matches. As a result, httpd_register_uri_handler() fails with
+     *   ESP_ERR_HTTPD_HANDLER_EXISTS. ESP-IDF does not call an error handler that is registered
+     *   with httpd_register_err_handler() for a 404 or 405 error.
+     *
      * @return The httpd_handle_t.
      */
     [[nodiscard]] httpd_handle_t idf_handle() const noexcept { return _handle; }
@@ -2095,6 +2209,8 @@ private:
         // with a wildcard
         std::optional<detail::wildcard_shape> wildcard = std::nullopt;
 #ifdef CONFIG_HTTPD_WS_SUPPORT
+        // A WebSocket route has its own httpd slot, which holds a pointer to the record as its user
+        // context
         bool is_websocket = false;
         bool handle_ws_control_frames = false;
         std::string supported_subprotocol = {};
@@ -2103,6 +2219,9 @@ private:
         // server_ctx::retired_handlers until the sessions in open_ws_fds have closed.
         std::vector<int> open_ws_fds = {};
 #endif
+
+        // Whether the route takes requests with the method m, an httpd_method_t value
+        [[nodiscard]] bool takes(unsigned m) const noexcept;
     };
 
     // Number of httpd_err_code_t values (verified against HTTPD_ERR_CODE_MAX in server.cpp).
@@ -2119,11 +2238,12 @@ protected:
     // While the server runs, only the server task changes it.
     struct server_ctx {
         bool wildcard_uri_match = false; // set from the config by _populate_httpd_config
-        // The server task, set by _capture_server_task. If null, every unregistration is queued
-        // to the server task.
-        TaskHandle_t server_task = nullptr;
-        // Registered routes. httpd holds a pointer to each record as the route's user context, and
-        // a list keeps each record in place.
+#ifdef CONFIG_HTTPD_WS_SUPPORT
+        uint16_t max_ws_routes = 0; // set from the config by _populate_httpd_config
+#endif
+        // Registered routes, in the order of registration. The server matches requests against
+        // them in this order. httpd holds a pointer to each WebSocket record, and a list keeps
+        // each record in place.
         std::list<handler_record> handlers = {};
 #ifdef CONFIG_HTTPD_WS_SUPPORT
         // Unregistered WebSocket routes whose sessions were open at unregistration
@@ -2144,9 +2264,15 @@ protected:
     static esp_err_t _session_open_trampoline(httpd_handle_t hd, int sockfd);
     static void _session_close_trampoline(httpd_handle_t hd, int sockfd);
 
-    // Stores the task of the started server at handle in ctx.server_task. Waits until the server
-    // task has stored it. Fails if the server task cannot take the request.
-    [[nodiscard]] static result<void> _capture_server_task(httpd_handle_t handle, server_ctx& ctx);
+    // Starts the server for cfg, with ctx as its context, and completes the start with
+    // _finish_start
+    [[nodiscard]] static result<httpd_handle_t> _start_server(const config& cfg, server_ctx* ctx);
+
+    // Completes the start of the server at handle on its server task: marks the task as the server
+    // task of ctx, and registers the slot that routes requests to the routes in ctx. Waits until
+    // the server task has done this. Fails if the server task cannot take the request or httpd
+    // does not register the slot.
+    [[nodiscard]] static result<void> _finish_start(httpd_handle_t handle, server_ctx& ctx);
 
     // Stops the server at handle with stop_fn. Retries a failed stop, and aborts if the stop never
     // succeeds, because the server task may still be using the context until it has stopped.
@@ -2171,13 +2297,27 @@ protected:
 
 private:
     /** @cond INTERNAL */
-    // Registers the route of record with the server at handle. record must be in ctx.handlers.
-    [[nodiscard]] static result<void>
-    _register_with_httpd(httpd_handle_t handle, server_ctx& ctx, handler_record& record);
-    // Adds record to the handlers in the context and registers its route with httpd, on the server
-    // task. Removes the record again if httpd does not register the route.
+    // The context of the server whose task is the calling task, or null on another task
+    [[nodiscard]] static server_ctx*& _task_ctx() noexcept;
+    // Whether path matches the route template tpl, as httpd matches it
+    [[nodiscard]] static bool
+    _path_matches(const server_ctx& ctx, const std::string& tpl, std::string_view path);
+    // The first route in ctx that takes requests with httpd_method and matches path, or null
+    [[nodiscard]] static const handler_record*
+    _first_route(const server_ctx& ctx, unsigned httpd_method, std::string_view path);
+    // The uri_match_fn of httpd. Matches the path of a request against the template of an httpd
+    // slot, as described in server.cpp.
+    static bool _match_slot(const char* tpl, const char* path, size_t len);
+    // Registers the slot that routes requests to the routes in ctx, after all other slots
+    [[nodiscard]] static esp_err_t _register_router_slot(httpd_handle_t handle, server_ctx& ctx);
+    // Adds record to the handlers in the context, on the server task. Fails if a route that is
+    // already registered matches the record's route, as httpd decides it.
     [[nodiscard]] result<void> _add_handler(handler_record record);
 #ifdef CONFIG_HTTPD_WS_SUPPORT
+    // Registers the slot of the WebSocket route of record with the server at handle, before the
+    // router slot. record must be in ctx.handlers.
+    [[nodiscard]] static result<void>
+    _register_ws_slot(httpd_handle_t handle, server_ctx& ctx, handler_record& record);
     // Called after httpd has unregistered the WebSocket route of the record at it. If WebSocket
     // sessions are open, releases the record's reference to the handler, moves the record to
     // ctx.retired_handlers and returns true. Otherwise returns false and leaves the record in
@@ -2190,12 +2330,22 @@ private:
 #endif
     [[nodiscard]] result<void>
     _try_register(unsigned httpd_method, std::string uri, handler_type handler);
-    [[nodiscard]] static result<httpd_handle_t> _start_server(const config& cfg, server_ctx* ctx);
+    result<void> _try_unregister(unsigned httpd_method, std::string_view uri);
 
     // Stops the server if it is running, with _stop_server.
     void _stop() noexcept;
 
-    static esp_err_t _uri_handler_trampoline(httpd_req_t* req);
+#ifdef CONFIG_HTTPD_WS_SUPPORT
+    // The handler of the slot of a WebSocket route
+    static esp_err_t _ws_slot_trampoline(httpd_req_t* req);
+#endif
+    // The handler of the router slot. Calls the handler of the first route that matches the
+    // request, or handles a 404 or 405 error.
+    static esp_err_t _route_trampoline(httpd_req_t* req);
+    // Calls the handler of record with req
+    [[nodiscard]] static esp_err_t _call_handler(request& req, const handler_record& record);
+    // Handles status for req with _handle_error, and returns the result for httpd
+    [[nodiscard]] static esp_err_t _respond_error(request& req, error_status status);
 
     friend class request;
 

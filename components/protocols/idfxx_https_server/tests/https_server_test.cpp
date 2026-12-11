@@ -266,6 +266,41 @@ TEST_CASE("https server unregisters handler", "[idfxx][https]") {
     TEST_ASSERT_EQUAL(404, c->status_code());
 }
 
+TEST_CASE("https server serves many routes with the default config", "[idfxx][https]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = ssl_server::make({
+        .server_port = port,
+        .ctrl_port = alloc_ctrl_port(),
+        .server_cert = test_server_cert,
+        .private_key = test_server_key,
+    });
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    // Each route sends its own path
+    constexpr int route_count = 12;
+    for (int i = 0; i < route_count; ++i) {
+        auto path = "/r/" + std::to_string(i);
+        auto r = srv->try_on_get(path, [path](request& req) -> result<void> {
+            return req.try_send(path);
+        });
+        TEST_ASSERT_TRUE(r.has_value());
+    }
+
+    for (int i = 0; i < route_count; ++i) {
+        auto path = "/r/" + std::to_string(i);
+        auto c = client::make({
+            .url = "https://127.0.0.1:" + std::to_string(port) + path,
+            .cert_pem = test_server_cert,
+            .skip_cert_common_name_check = true,
+        });
+        TEST_ASSERT_TRUE(c.has_value());
+        auto body = read_response_body(*c);
+        TEST_ASSERT_EQUAL(200, c->status_code());
+        TEST_ASSERT_EQUAL_STRING(path.c_str(), body.c_str());
+    }
+}
+
 TEST_CASE("https server rejects a session when the open handler returns an error", "[idfxx][https]") {
     ensure_event_loop();
     auto port = alloc_test_port();

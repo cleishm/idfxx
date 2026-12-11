@@ -1,6 +1,6 @@
 dependencies:
   cleishm/idfxx_https_server:
-    version: "^4.0.1"
+    version: "^5.0.0"
     override_path: ../../..
   cleishm/idfxx_wifi:
     version: "^4.1.0"
