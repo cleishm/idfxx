@@ -190,7 +190,7 @@ Factory for event loop without dedicated task:
 - `user_event_loop(queue_size)` / `make(queue_size)` - Create loop without task
 
 Extends `event_loop` with manual dispatch:
-- `run(duration)` / `try_run(duration)` - Dispatch pending events
+- `run(duration)` / `try_run(duration)` - Dispatch events until the duration has passed
 
 ### event_loop::listener_handle
 
