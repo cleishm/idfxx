@@ -26,6 +26,7 @@
 #include <idfxx/gpio>
 #include <idfxx/intr_alloc>
 #include <idfxx/required>
+#include <idfxx/sched>
 
 #include <array>
 #include <bit>
@@ -322,16 +323,7 @@ public:
      */
     template<typename Rep, typename Period>
     [[nodiscard]] bool try_lock_for(const std::chrono::duration<Rep, Period>& timeout) const {
-        using clock = std::chrono::steady_clock;
-        if (!(timeout > timeout.zero())) {
-            return _try_lock(0);
-        }
-        // A timeout this long cannot be added to the current time without overflow. The lock
-        // waits until the latest time point instead.
-        if (chrono::ticks(timeout) >= portMAX_DELAY - 1) {
-            return try_lock_until(clock::time_point::max());
-        }
-        return try_lock_until(clock::now() + std::chrono::ceil<clock::duration>(timeout));
+        return retry_for(timeout, [this](TickType_t ticks) { return _try_lock(ticks); });
     }
 
     /**
@@ -350,22 +342,7 @@ public:
     template<typename Clock, typename Duration>
     [[nodiscard]] bool
     try_lock_until(const std::chrono::time_point<Clock, Duration>& deadline) const {
-        auto now = Clock::now();
-        for (;;) {
-            // The comparison comes before the subtraction, which overflows for a deadline far
-            // in the past.
-            if (deadline <= now) {
-                return _try_lock(0);
-            }
-            // chrono::ticks() rounds down to whole ticks, and a wait of n ticks can end up to
-            // one tick early. Each wait is at least one tick, and the loop waits again until
-            // the deadline has passed.
-            const TickType_t ticks = chrono::ticks(deadline - now);
-            if (_try_lock(ticks == 0 ? 1 : ticks)) {
-                return true;
-            }
-            now = Clock::now();
-        }
+        return retry_until(deadline, [this](TickType_t ticks) { return _try_lock(ticks); });
     }
 
     /** @brief Releases exclusive access to the bus. */
