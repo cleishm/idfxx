@@ -9,6 +9,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <idfxx/chrono>
 #include <idfxx/sched>
 #include <idfxx/task>
@@ -300,6 +302,30 @@ TEST_CASE("event_group sync times out", "[idfxx][event_group]") {
         eg.try_sync(test_event::event_a, test_event::event_a | test_event::event_b, 10ms);
     TEST_ASSERT_FALSE(sync_result.has_value());
     TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), sync_result.error().value());
+}
+
+TEST_CASE("event_group wait_until with a past tick_clock deadline returns at once", "[idfxx][event_group]") {
+    event_group<test_event> eg;
+
+    const auto start = xTaskGetTickCount();
+    auto past = chrono::tick_clock::now() - chrono::tick_clock::duration{5};
+    auto wait_result = eg.try_wait_until(test_event::event_a, wait_mode::any, past);
+    const auto elapsed = xTaskGetTickCount() - start;
+    TEST_ASSERT_FALSE(wait_result.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), wait_result.error().value());
+    TEST_ASSERT_LESS_OR_EQUAL(2, elapsed);
+}
+
+TEST_CASE("event_group try_sync_until with a past tick_clock deadline returns at once", "[idfxx][event_group]") {
+    event_group<test_event> eg;
+
+    const auto start = xTaskGetTickCount();
+    auto past = chrono::tick_clock::now() - chrono::tick_clock::duration{5};
+    auto result = eg.try_sync_until(test_event::event_a, test_event::event_a | test_event::event_b, past);
+    const auto elapsed = xTaskGetTickCount() - start;
+    TEST_ASSERT_FALSE(result.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), result.error().value());
+    TEST_ASSERT_LESS_OR_EQUAL(2, elapsed);
 }
 
 TEST_CASE("event_group wait_until with future deadline succeeds", "[idfxx][event_group]") {

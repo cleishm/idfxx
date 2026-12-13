@@ -30,6 +30,14 @@ Components are in area directories, `components/<area>/<name>/`, one for each se
 that it belongs to and gets a row in that area's `README.md`. If it has tests, add it to a test
 group too (see [Test Groups](#test-groups)).
 
+## Breaking Changes
+
+A change that breaks a component's API bumps the component's major version. If users must change
+more than the one-line summary in the changelog says, add the upgrade steps to
+[UPGRADING.md](UPGRADING.md) in the same pull request. Add them under `## Unreleased`, in a section
+for the component and its version change. At the release, `Unreleased` is renamed to the release
+tag.
+
 ## Testing
 
 Tests use the ESP-IDF Unity framework and are in each component's directory, in

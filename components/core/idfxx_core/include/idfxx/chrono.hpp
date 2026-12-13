@@ -28,6 +28,7 @@
 #include <esp_rtc_time.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <limits>
 #include <system_error>
 
 /**
@@ -59,13 +60,30 @@ template<class Rep, class Period>
 
 /**
  * @headerfile <idfxx/chrono>
- * @brief Steady clock based on FreeRTOS tick count.
+ * @brief Steady clock based on the FreeRTOS tick count.
  *
- * Provides a std::chrono-compatible clock with tick-based precision.
- * The tick rate is set by `CONFIG_FREERTOS_HZ` (the FreeRTOS `configTICK_RATE_HZ`).
+ * Provides a std::chrono-compatible clock with tick-based precision. The tick rate is set by
+ * `CONFIG_FREERTOS_HZ` (the FreeRTOS `configTICK_RATE_HZ`). The clock counts ticks from the
+ * start of the scheduler.
+ *
+ * The count is a signed 64-bit value that continues past the point where the 32-bit FreeRTOS
+ * tick count wraps to zero. As a result, the clock never runs backward. The difference
+ * `deadline - tick_clock::now()` is negative when the deadline has passed.
+ *
+ * The low 32 bits of the count equal the value that `xTaskGetTickCount()` returns.
+ *
+ * @code
+ * using namespace std::chrono_literals;
+ * using idfxx::chrono::tick_clock;
+ *
+ * auto deadline = tick_clock::now() + 500ms;
+ * while (tick_clock::now() < deadline) {
+ *     poll();
+ * }
+ * @endcode
  */
 struct tick_clock {
-    using rep = TickType_t;
+    using rep = int64_t;
     using period = std::ratio<1, configTICK_RATE_HZ>;
     using duration = std::chrono::duration<rep, period>;
     using time_point = std::chrono::time_point<tick_clock>;
@@ -73,18 +91,23 @@ struct tick_clock {
 
     /**
      * @brief Returns the current tick count as a time_point.
+     *
      * @return Current time as a time_point.
+     *
+     * @note Must not be called from ISR context. In an ISR, use `std::chrono::steady_clock`,
+     *       `rtc_clock` or `esp_timer_get_time()`.
      */
     [[nodiscard]] static time_point now() noexcept {
-        return time_point{duration{xTaskGetTickCount()}};
-    }
-
-    /**
-     * @brief Returns the current tick count as a time_point from ISR context.
-     * @return Current time as a time_point.
-     */
-    [[nodiscard]] static time_point now_from_isr() noexcept {
-        return time_point{duration{xTaskGetTickCountFromISR()}};
+        // The overflow count and the tick count are read together under the kernel lock, so
+        // that a wrap of the tick count cannot happen between the two reads.
+        TimeOut_t state;
+        vTaskSetTimeOutState(&state);
+        const auto overflows =
+            static_cast<uint64_t>(static_cast<UBaseType_t>(state.xOverflowCount));
+        const auto ticks = static_cast<uint64_t>(state.xTimeOnEntering);
+        return time_point{duration{
+            static_cast<rep>((overflows << std::numeric_limits<TickType_t>::digits) | ticks)
+        }};
     }
 };
 

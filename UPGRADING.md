@@ -3,7 +3,20 @@
 This file lists the upgrade steps for each component version that has breaking changes, for
 components whose migration needs more than the one-line summary in [CHANGELOG.md](CHANGELOG.md). The
 changelog summarizes every change in each release, including the changes shared across components.
-This file gives the per-component details. Releases are listed newest first.
+This file gives the per-component details. Releases are listed newest first. Changes that are
+not yet released are under Unreleased.
+
+## Unreleased
+
+### idfxx_core 1.4.0 → 2.0.0
+
+- `tick_clock::rep` is `int64_t`, so `tick_clock::duration` is signed. In 1.x, `rep` was
+  `TickType_t`. The clock adds the FreeRTOS tick overflow count to the tick count, so it never
+  wraps. Code that stores `tick_clock::now().time_since_epoch().count()` in a `TickType_t` must use
+  `tick_clock::rep` instead. The low 32 bits of the count equal the value that
+  `xTaskGetTickCount()` returns.
+- `tick_clock::now_from_isr()` is removed. In an ISR, use `std::chrono::steady_clock`,
+  `rtc_clock` or `esp_timer_get_time()`.
 
 ## v2026.12.06
 

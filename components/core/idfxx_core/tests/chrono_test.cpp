@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <esp_attr.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <type_traits>
 #include <utility>
 
@@ -124,6 +125,10 @@ TEST_CASE("ticks() with hours", "[idfxx][chrono]") {
 static_assert(std::chrono::is_clock_v<tick_clock>);
 static_assert(std::chrono::is_clock_v<rtc_clock>);
 
+// tick_clock counts in a signed 64-bit rep, so a deadline that has passed gives a negative difference
+static_assert(std::is_same_v<tick_clock::rep, int64_t>);
+static_assert(std::is_signed_v<decltype(tick_clock::now() - tick_clock::now())::rep>);
+
 // rtc_clock counts microseconds in a signed 64-bit representation
 static_assert(std::is_same_v<rtc_clock::duration, std::chrono::microseconds>);
 static_assert(std::is_same_v<rtc_clock::period, std::micro>);
@@ -229,3 +234,27 @@ TEST_CASE("set_system_time() sets system_clock", "[idfxx][chrono]") {
     TEST_ASSERT_INT32_WITHIN(1000, 0, diff_ms);
 }
 #endif
+
+TEST_CASE("tick_clock::now() low 32 bits equal the tick count", "[idfxx][chrono]") {
+    const TickType_t before = xTaskGetTickCount();
+    const auto count = tick_clock::now().time_since_epoch().count();
+    const TickType_t after = xTaskGetTickCount();
+
+    const auto low = static_cast<uint32_t>(count);
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(before, low);
+    TEST_ASSERT_LESS_OR_EQUAL_UINT32(after, low);
+}
+
+TEST_CASE("tick_clock::now() advances across a delay", "[idfxx][chrono]") {
+    const auto before = tick_clock::now();
+    vTaskDelay(2);
+    const auto after = tick_clock::now();
+
+    TEST_ASSERT_TRUE(after > before);
+    TEST_ASSERT_TRUE(after - before >= tick_clock::duration{1});
+}
+
+TEST_CASE("tick_clock deadline in the past gives a negative difference", "[idfxx][chrono]") {
+    const auto past = tick_clock::now() - tick_clock::duration{5};
+    TEST_ASSERT_TRUE(past - tick_clock::now() < tick_clock::duration::zero());
+}

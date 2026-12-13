@@ -148,6 +148,16 @@ TEST_CASE("delay_until() with past time point returns immediately", "[idfxx][sch
     TEST_ASSERT_TRUE(returns_without_blocking([&] { idfxx::delay_until(past); }));
 }
 
+TEST_CASE("delay_until() with a past tick_clock deadline returns immediately", "[idfxx][sched]") {
+    const auto past = idfxx::chrono::tick_clock::now() - idfxx::chrono::tick_clock::duration{5};
+    TEST_ASSERT_TRUE(returns_without_blocking([&] { idfxx::delay_until(past); }));
+}
+
+TEST_CASE("delay_until() with a past steady_clock deadline returns immediately", "[idfxx][sched]") {
+    const auto past = std::chrono::steady_clock::now() - 100ms;
+    TEST_ASSERT_TRUE(returns_without_blocking([&] { idfxx::delay_until(past); }));
+}
+
 TEST_CASE("delay_until() with future time point delays", "[idfxx][sched]") {
     // Count ticks from before the target is computed: a tick that occurs between the two would
     // otherwise shorten the measured delay by one.
