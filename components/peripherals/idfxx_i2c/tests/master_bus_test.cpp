@@ -9,6 +9,10 @@
 
 #include <chrono>
 #include <concepts>
+#include <cstdint>
+#include <freertos/FreeRTOS.h>
+#include <functional>
+#include <idfxx/chrono>
 #include <mutex>
 #include <optional>
 #include <system_error>
@@ -342,6 +346,139 @@ TEST_CASE("master_bus try_lock_for times out while another task holds the bus", 
     }
     TEST_ASSERT_TRUE_MESSAGE(created, "Failed to create I2C bus");
     TEST_ASSERT_FALSE(acquired);
+}
+
+namespace {
+
+// The result of a call that another task makes while this task holds the bus.
+struct contention {
+    bool created = false;
+    bool acquired = true;
+    std::chrono::microseconds elapsed{};
+};
+
+// Holds the bus while another task calls attempt, and measures how long the call takes.
+contention contend(const std::function<bool(master_bus&)>& attempt) {
+    contention result;
+    auto& bus_result = hold_bus(master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, 100_kHz));
+    if (!bus_result.has_value()) {
+        return result;
+    }
+    result.created = true;
+    auto& bus = *bus_result;
+    std::lock_guard<master_bus> hold(bus);
+    std::thread contender([&]() {
+        const auto start = std::chrono::steady_clock::now();
+        result.acquired = attempt(bus);
+        if (result.acquired) {
+            bus.unlock();
+        }
+        result.elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
+    });
+    contender.join();
+    return result;
+}
+
+// The longest time that a call that returns at once can take: two ticks.
+constexpr int32_t at_once_us = 2 * 1000000 / configTICK_RATE_HZ;
+
+int32_t to_us(std::chrono::microseconds d) {
+    return static_cast<int32_t>(d.count());
+}
+
+} // namespace
+
+TEST_CASE("master_bus try_lock_until with a past tick_clock deadline returns at once", "[idfxx][i2c][master_bus]") {
+    auto r = contend([](master_bus& bus) {
+        return bus.try_lock_until(idfxx::chrono::tick_clock::now() - idfxx::chrono::tick_clock::duration{5});
+    });
+    TEST_ASSERT_TRUE_MESSAGE(r.created, "Failed to create I2C bus");
+    TEST_ASSERT_FALSE(r.acquired);
+    TEST_ASSERT_LESS_OR_EQUAL_INT32(at_once_us, to_us(r.elapsed));
+}
+
+TEST_CASE("master_bus try_lock_until with a past steady_clock deadline returns at once", "[idfxx][i2c][master_bus]") {
+    auto r = contend([](master_bus& bus) {
+        return bus.try_lock_until(std::chrono::steady_clock::now() - std::chrono::milliseconds(100));
+    });
+    TEST_ASSERT_TRUE_MESSAGE(r.created, "Failed to create I2C bus");
+    TEST_ASSERT_FALSE(r.acquired);
+    TEST_ASSERT_LESS_OR_EQUAL_INT32(at_once_us, to_us(r.elapsed));
+}
+
+TEST_CASE("master_bus try_lock_until the earliest time point returns at once", "[idfxx][i2c][master_bus]") {
+    auto r = contend([](master_bus& bus) { return bus.try_lock_until(std::chrono::steady_clock::time_point::min()); });
+    TEST_ASSERT_TRUE_MESSAGE(r.created, "Failed to create I2C bus");
+    TEST_ASSERT_FALSE(r.acquired);
+    TEST_ASSERT_LESS_OR_EQUAL_INT32(at_once_us, to_us(r.elapsed));
+}
+
+TEST_CASE("master_bus try_lock_for with a negative timeout returns at once", "[idfxx][i2c][master_bus]") {
+    auto r = contend([](master_bus& bus) { return bus.try_lock_for(std::chrono::milliseconds(-10)); });
+    TEST_ASSERT_TRUE_MESSAGE(r.created, "Failed to create I2C bus");
+    TEST_ASSERT_FALSE(r.acquired);
+    TEST_ASSERT_LESS_OR_EQUAL_INT32(at_once_us, to_us(r.elapsed));
+}
+
+TEST_CASE("master_bus try_lock_for with a positive timeout waits for it", "[idfxx][i2c][master_bus]") {
+    auto r = contend([](master_bus& bus) { return bus.try_lock_for(std::chrono::milliseconds(50)); });
+    TEST_ASSERT_TRUE_MESSAGE(r.created, "Failed to create I2C bus");
+    TEST_ASSERT_FALSE(r.acquired);
+    TEST_ASSERT_GREATER_OR_EQUAL_INT32(50000, to_us(r.elapsed));
+    TEST_ASSERT_LESS_THAN_INT32(1000000, to_us(r.elapsed));
+}
+
+TEST_CASE("master_bus try_lock_for a timeout shorter than a tick waits for it", "[idfxx][i2c][master_bus]") {
+    auto r = contend([](master_bus& bus) { return bus.try_lock_for(std::chrono::microseconds(500)); });
+    TEST_ASSERT_TRUE_MESSAGE(r.created, "Failed to create I2C bus");
+    TEST_ASSERT_FALSE(r.acquired);
+    TEST_ASSERT_GREATER_OR_EQUAL_INT32(500, to_us(r.elapsed));
+}
+
+TEST_CASE("master_bus try_lock_until a deadline within a tick waits until the deadline", "[idfxx][i2c][master_bus]") {
+    bool waited = false;
+    auto r = contend([&](master_bus& bus) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(8);
+        const bool acquired = bus.try_lock_until(deadline);
+        waited = std::chrono::steady_clock::now() >= deadline;
+        return acquired;
+    });
+    TEST_ASSERT_TRUE_MESSAGE(r.created, "Failed to create I2C bus");
+    TEST_ASSERT_FALSE(r.acquired);
+    TEST_ASSERT_TRUE(waited);
+}
+
+TEST_CASE("master_bus lock is recursive and releases for other tasks", "[idfxx][i2c][master_bus]") {
+    bool created = false;
+    bool nested = false;
+    bool blocked = true;
+    bool acquired = false;
+    {
+        auto& bus_result = hold_bus(master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, 100_kHz));
+        if (bus_result.has_value()) {
+            created = true;
+            auto& bus = *bus_result;
+            bus.lock();
+            nested = bus.try_lock_for(std::chrono::milliseconds(10));
+            std::thread first([&]() { blocked = !bus.try_lock_for(std::chrono::milliseconds(10)); });
+            first.join();
+            if (nested) {
+                bus.unlock();
+            }
+            bus.unlock();
+            std::thread second([&]() {
+                acquired = bus.try_lock_for(std::chrono::milliseconds(100));
+                if (acquired) {
+                    bus.unlock();
+                }
+            });
+            second.join();
+        }
+    }
+    TEST_ASSERT_TRUE_MESSAGE(created, "Failed to create I2C bus");
+    TEST_ASSERT_TRUE(nested);
+    TEST_ASSERT_TRUE(blocked);
+    TEST_ASSERT_TRUE(acquired);
 }
 
 TEST_CASE("master_bus frequency accessor works", "[idfxx][i2c][master_bus]") {

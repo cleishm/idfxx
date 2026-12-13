@@ -7,9 +7,12 @@
 #include "unity.h"
 
 #include <array>
+#include <chrono>
 #include <concepts>
 #include <cstddef>
 #include <driver/spi_master.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <initializer_list>
 #include <mutex>
 #include <optional>
@@ -767,6 +770,53 @@ TEST_CASE("master_device dropped future slot is eventually reclaimed", "[idfxx][
         TEST_ASSERT_TRUE(f.has_value());
         TEST_ASSERT_TRUE(f->try_wait().has_value());
     }
+}
+
+TEST_CASE("master_device wait with a negative timeout returns at once while another task waits", "[idfxx][spi][hw]") {
+    auto& bus = make_test_bus();
+    auto dev_cfg = default_device_config();
+    dev_cfg.queue_size = 2;
+    // 4096 bytes at 100 kHz take about 330 ms, so that the other task waits on the first
+    // transaction for that long.
+    dev_cfg.clock_speed = 100000_Hz;
+
+    auto& device = held_device().emplace(master_device::make(bus, dev_cfg));
+    TEST_ASSERT_TRUE(device.has_value());
+
+    static uint8_t d1[4096] = {};
+    uint8_t d2[] = {0x22};
+    transaction t1{};
+    t1.tx_buffer = d1;
+    t1.length = sizeof(d1) * 8;
+    transaction t2{};
+    t2.tx_buffer = d2;
+    t2.length = sizeof(d2) * 8;
+
+    auto f1 = device->try_queue_trans(t1);
+    TEST_ASSERT_TRUE(f1.has_value());
+    auto f2 = device->try_queue_trans(t2);
+    TEST_ASSERT_TRUE(f2.has_value());
+
+    // The other task holds the wait lock while it waits for the first transaction.
+    std::thread waiter([&]() { (void)f1->try_wait_for(std::chrono::milliseconds(1000)); });
+    vTaskDelay(pdMS_TO_TICKS(50));
+
+    const auto start = xTaskGetTickCount();
+    auto r = f2->try_wait_for(std::chrono::milliseconds(-10));
+    const TickType_t elapsed = xTaskGetTickCount() - start;
+
+    // A timeout shorter than a tick waits for its full length.
+    const auto short_start = std::chrono::steady_clock::now();
+    auto r_short = f2->try_wait_for(std::chrono::milliseconds(1));
+    const auto short_elapsed = std::chrono::steady_clock::now() - short_start;
+    waiter.join();
+    TEST_ASSERT_FALSE(r_short.has_value());
+    TEST_ASSERT_GREATER_OR_EQUAL_INT32(1000, static_cast<int32_t>(std::chrono::duration_cast<std::chrono::microseconds>(short_elapsed).count()));
+    TEST_ASSERT_TRUE(f2->try_wait_for(std::chrono::milliseconds(1000)).has_value());
+
+    TEST_ASSERT_LESS_OR_EQUAL(2, elapsed);
+    TEST_ASSERT_FALSE(r.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), r.error().value());
 }
 
 TEST_CASE("master_device destructor releases device", "[idfxx][spi]") {
