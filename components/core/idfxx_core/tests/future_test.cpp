@@ -9,9 +9,15 @@
 
 #include <atomic>
 #include <chrono>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
+#include <idfxx/chrono>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <type_traits>
+#include <utility>
 
 using namespace idfxx;
 using namespace std::chrono_literals;
@@ -161,6 +167,107 @@ TEST_CASE("future try_wait_for rounds up sub-millisecond durations", "[idfxx][fu
     (void)f.try_wait_for(std::chrono::microseconds(1001));
     TEST_ASSERT_TRUE(observed->has_value());
     TEST_ASSERT_EQUAL(2, observed->value().count());
+}
+
+TEST_CASE("future try_wait_for shortens timeouts that do not fit in a FreeRTOS wait to 100 years", "[idfxx][future]") {
+    // The waiter stores the timeout that it receives. Each call starts from a value that no call
+    // passes, so that a check cannot pass when the waiter was not called.
+    const auto sentinel = std::optional<std::chrono::milliseconds>{std::chrono::milliseconds{-12345}};
+    constexpr std::chrono::milliseconds hundred_years = std::chrono::hours(24 * 365 * 100);
+    auto observed = std::make_shared<std::optional<std::chrono::milliseconds>>();
+    future<void> f{[observed](std::optional<std::chrono::milliseconds> t) -> result<void> {
+        *observed = t;
+        return {};
+    }};
+
+    *observed = sentinel;
+    (void)f.try_wait_for(std::chrono::hours::max());
+    TEST_ASSERT_TRUE(observed->has_value());
+    TEST_ASSERT_TRUE(observed->value() == hundred_years);
+
+    *observed = sentinel;
+    (void)f.try_wait_for(std::chrono::milliseconds::max());
+    TEST_ASSERT_TRUE(observed->has_value());
+    TEST_ASSERT_TRUE(observed->value() == hundred_years);
+
+    *observed = sentinel;
+    (void)f.try_wait_for(std::chrono::duration<double>(1e300));
+    TEST_ASSERT_TRUE(observed->has_value());
+    TEST_ASSERT_TRUE(observed->value() == hundred_years);
+
+    *observed = sentinel;
+    (void)f.try_wait_for(std::chrono::duration<double>(std::numeric_limits<double>::infinity()));
+    TEST_ASSERT_TRUE(observed->has_value());
+    TEST_ASSERT_TRUE(observed->value() == hundred_years);
+
+    // A timeout of portMAX_DELAY - 1 ticks is the shortest one that is shortened.
+    *observed = sentinel;
+    (void)f.try_wait_for(idfxx::chrono::tick_clock::duration{portMAX_DELAY - 1});
+    TEST_ASSERT_TRUE(observed->has_value());
+    TEST_ASSERT_TRUE(observed->value() == hundred_years);
+
+    *observed = sentinel;
+    (void)f.try_wait_for(idfxx::chrono::tick_clock::duration{portMAX_DELAY - 2});
+    TEST_ASSERT_TRUE(observed->has_value());
+    TEST_ASSERT_TRUE(observed->value() == std::chrono::ceil<std::chrono::milliseconds>(
+                                              idfxx::chrono::tick_clock::duration{portMAX_DELAY - 2}
+                                          ));
+
+    *observed = sentinel;
+    (void)f.try_wait_for(std::chrono::hours::min());
+    TEST_ASSERT_TRUE(observed->has_value());
+    TEST_ASSERT_TRUE(observed->value() == std::chrono::milliseconds::zero());
+
+    *observed = sentinel;
+    (void)f.try_wait_for(std::chrono::duration<double>(-1e300));
+    TEST_ASSERT_TRUE(observed->has_value());
+    TEST_ASSERT_TRUE(observed->value() == std::chrono::milliseconds::zero());
+
+    *observed = sentinel;
+    (void)f.try_wait_for(std::chrono::duration<double>(std::numeric_limits<double>::quiet_NaN()));
+    TEST_ASSERT_TRUE(observed->has_value());
+    TEST_ASSERT_TRUE(observed->value() == std::chrono::milliseconds::zero());
+
+    *observed = sentinel;
+    (void)f.try_wait_for(-1ms);
+    TEST_ASSERT_TRUE(observed->has_value());
+    TEST_ASSERT_TRUE(observed->value() == std::chrono::milliseconds::zero());
+}
+
+TEST_CASE("future<int> try_wait_for with a huge timeout returns a ready value at once", "[idfxx][future]") {
+    future<int> f{[](std::optional<std::chrono::milliseconds>) -> result<int> { return 42; }};
+
+    for (int i = 0; i < 2; ++i) {
+        const auto start = xTaskGetTickCount();
+        auto r = i == 0 ? f.try_wait_for(std::chrono::hours::max())
+                        : f.try_wait_for(std::chrono::duration<double>(1e300));
+        const auto elapsed = xTaskGetTickCount() - start;
+        TEST_ASSERT_TRUE(r.has_value());
+        TEST_ASSERT_EQUAL(42, *r);
+        TEST_ASSERT_LESS_OR_EQUAL(2, elapsed);
+    }
+}
+
+TEST_CASE("future try_wait_for with hours::min() on a pending future returns timeout at once", "[idfxx][future]") {
+    // The waiter blocks on a semaphore that is never given
+    std::shared_ptr<std::remove_pointer_t<SemaphoreHandle_t>> sem{
+        xSemaphoreCreateBinary(), [](SemaphoreHandle_t h) { vSemaphoreDelete(h); }
+    };
+    TEST_ASSERT_NOT_NULL(sem.get());
+    future<void> f{[sem](std::optional<std::chrono::milliseconds> t) -> result<void> {
+        const TickType_t ticks = t ? chrono::ticks(*t) : portMAX_DELAY;
+        if (xSemaphoreTake(sem.get(), ticks) != pdTRUE) {
+            return error(errc::timeout);
+        }
+        return {};
+    }};
+
+    const auto start = xTaskGetTickCount();
+    auto r = f.try_wait_for(std::chrono::hours::min());
+    const auto elapsed = xTaskGetTickCount() - start;
+    TEST_ASSERT_FALSE(r.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), r.error().value());
+    TEST_ASSERT_LESS_OR_EQUAL(2, elapsed);
 }
 
 TEST_CASE("future copies share completion state", "[idfxx][future]") {

@@ -98,6 +98,32 @@ template<class Rep, class Period>
     return static_cast<TickType_t>(ms * hz / 1000);
 }
 
+/** @cond INTERNAL */
+namespace detail {
+
+// The longest timeout or remaining time that idfxx passes on. It is longer than any FreeRTOS wait.
+// It can be added to a std::chrono::steady_clock time point without overflow.
+inline constexpr std::chrono::hours max_timeout{24 * 365 * 100};
+
+// Converts a timeout to whole milliseconds, rounded up, for code that takes the timeout in
+// milliseconds. A zero or negative timeout gives 0, and so does NaN. A timeout of
+// portMAX_DELAY - 1 ticks or longer gives max_timeout. The checks come before the conversion, so
+// that the conversion cannot overflow.
+template<class Rep, class Period>
+[[nodiscard]] constexpr std::chrono::milliseconds
+timeout_milliseconds(const std::chrono::duration<Rep, Period>& timeout) {
+    if (!(timeout > timeout.zero())) {
+        return std::chrono::milliseconds::zero();
+    }
+    if (ticks(timeout) >= portMAX_DELAY - 1) {
+        return max_timeout;
+    }
+    return std::chrono::ceil<std::chrono::milliseconds>(timeout);
+}
+
+} // namespace detail
+/** @endcond */
+
 /**
  * @headerfile <idfxx/chrono>
  * @brief Steady clock based on the FreeRTOS tick count.

@@ -22,17 +22,106 @@
  */
 
 #include <idfxx/chrono>
+#include <idfxx/error>
 
+#include <algorithm>
 #include <chrono>
 #include <concepts>
 #include <cstdint>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <functional>
+#include <limits>
+#include <optional>
 #include <ratio>
 #include <type_traits>
+#include <utility>
 
 namespace idfxx {
+
+/** @cond INTERNAL */
+namespace detail {
+
+// Converts a duration for delay(), or another wait that takes microseconds, to whole
+// microseconds, rounded up. A zero, negative or NaN duration gives 0. A duration longer than
+// chrono::detail::max_timeout gives max_timeout. The checks come before the conversion, so that the
+// conversion cannot overflow.
+template<typename Rep, typename Period>
+[[nodiscard]] constexpr std::chrono::microseconds
+delay_microseconds(const std::chrono::duration<Rep, Period>& duration) {
+    constexpr std::chrono::microseconds max_us = chrono::detail::max_timeout;
+    if (!(duration > duration.zero())) {
+        return std::chrono::microseconds::zero();
+    }
+    if constexpr (std::chrono::treat_as_floating_point_v<Rep>) {
+        // The check treats infinity as too long.
+        if (!(std::chrono::duration<double, std::micro>(duration).count() <
+              static_cast<double>(max_us.count()))) {
+            return max_us;
+        }
+    } else if constexpr (std::ratio_greater_v<Period, std::micro>) {
+        // The comparison is in the duration's own period, in a type that is at least 64 bits
+        // wide. A duration that is not longer than the limit in that period converts without
+        // overflow.
+        using wide = std::chrono::duration<std::common_type_t<Rep, int64_t>, Period>;
+        if (wide{duration} > std::chrono::floor<wide>(chrono::detail::max_timeout)) {
+            return max_us;
+        }
+    }
+    // A duration with a period as fine as a microsecond, or finer, converts without overflow.
+    return std::min(std::chrono::ceil<std::chrono::microseconds>(duration), max_us);
+}
+
+// True when Duration is an integral duration with a longer period than the clock's duration.
+template<typename Clock, typename Duration>
+inline constexpr bool is_coarser_than_clock_v =
+    !std::chrono::treat_as_floating_point_v<typename Duration::rep> &&
+    std::ratio_greater_v<typename Duration::period, typename Clock::duration::period>;
+
+// Gives the time that remains from `now` until `deadline`, or std::nullopt when the deadline has
+// passed. A deadline that is not after `now` has passed. A NaN deadline has also passed.
+//
+// A deadline with a longer period than the clock's can be too large or too small to convert to
+// the clock's duration. Such a deadline is compared with `now` rounded down to the deadline's
+// period. This comparison is exact, and no value is converted to a finer period before the
+// comparison. A remaining time longer than chrono::detail::max_timeout gives max_timeout.
+template<typename Clock, typename Duration>
+[[nodiscard]] constexpr std::optional<std::common_type_t<Duration, typename Clock::duration>>
+time_until(
+    const std::chrono::time_point<Clock, Duration>& deadline,
+    const std::chrono::time_point<Clock, typename Clock::duration>& now
+) {
+    using remaining_type = std::common_type_t<Duration, typename Clock::duration>;
+    if constexpr (is_coarser_than_clock_v<Clock, Duration>) {
+        // The counts are held in a type that is at least 64 bits wide, so that a Duration with a
+        // narrow count type can hold `now` and max_timeout.
+        using wide = std::chrono::duration<
+            std::common_type_t<typename Duration::rep, int64_t>,
+            typename Duration::period>;
+        const wide d = deadline.time_since_epoch();
+        const wide n = std::chrono::floor<wide>(now.time_since_epoch());
+        if (d <= n) {
+            return std::nullopt;
+        }
+        // n + cap cannot overflow when n is negative, and d - n cannot overflow when n is not
+        // negative.
+        constexpr wide cap = std::chrono::floor<wide>(chrono::detail::max_timeout);
+        if (n < wide::zero() ? d > n + cap : d - n > cap) {
+            return std::chrono::duration_cast<remaining_type>(chrono::detail::max_timeout);
+        }
+        return std::chrono::duration_cast<remaining_type>(d - n) - (now.time_since_epoch() - n);
+    } else {
+        // The comparison comes before the subtraction, which overflows for a deadline far in the
+        // past.
+        if (!(deadline > now)) {
+            return std::nullopt;
+        }
+        return deadline - now;
+    }
+}
+
+} // namespace detail
+/** @endcond */
 
 /**
  * @brief Delays the calling task for at least the specified duration.
@@ -58,11 +147,12 @@ namespace idfxx {
  * @param duration The minimum duration to delay for.
  *
  * @note Must not be called from ISR context. Debug builds will assert on ISR context.
- * @note Zero or negative durations return immediately.
+ * @note Zero, negative or NaN durations return immediately.
+ * @note A duration longer than 100 years is shortened to 100 years.
  */
 template<typename Rep, typename Period>
 void delay(const std::chrono::duration<Rep, Period>& duration) {
-    delay(std::chrono::ceil<std::chrono::microseconds>(duration));
+    delay(detail::delay_microseconds(duration));
 }
 
 /// @cond INTERNAL
@@ -89,10 +179,11 @@ void delay(const std::chrono::microseconds& duration);
  */
 template<typename Clock, typename Duration>
 void delay_until(const std::chrono::time_point<Clock, Duration>& target) {
-    auto remaining = target - Clock::now();
-    if (remaining > decltype(remaining)::zero()) {
-        delay(remaining);
+    const auto remaining = detail::time_until(target, Clock::now());
+    if (!remaining) {
+        return;
     }
+    delay(*remaining);
 }
 
 /// @cond INTERNAL
@@ -125,7 +216,21 @@ void delay_until(const chrono::tick_clock::time_point& target);
  */
 template<typename Duration>
 void delay_until(const std::chrono::time_point<chrono::tick_clock, Duration>& target) {
-    delay_until(std::chrono::ceil<chrono::tick_clock::duration>(target));
+    using chrono::tick_clock;
+    if constexpr (detail::is_coarser_than_clock_v<tick_clock, Duration> ||
+                  std::chrono::treat_as_floating_point_v<typename Duration::rep>) {
+        // A target that has passed, a NaN target, or a target more than max_timeout ahead can be
+        // too large or too small to convert to ticks. A target this far ahead is never reached.
+        const auto remaining = detail::time_until(target, tick_clock::now());
+        if (!remaining) {
+            return;
+        }
+        if (*remaining >= chrono::detail::max_timeout) {
+            delay_until(tick_clock::time_point::max());
+            return;
+        }
+    }
+    delay_until(std::chrono::ceil<tick_clock::duration>(target));
 }
 
 /** @cond INTERNAL */
@@ -158,14 +263,28 @@ retry_ticks(const std::chrono::duration<Rep, Period>& remaining) {
         using ratio = std::ratio_divide<Period, tick_period>;
         using count_type = std::common_type_t<Rep, intmax_t>;
         const count_type count = remaining.count();
-        const count_type whole = count / ratio::den;
-        const count_type rest = count % ratio::den;
-        if (whole > static_cast<count_type>(max_ticks / ratio::num)) {
-            return static_cast<TickType_t>(max_ticks);
+        if constexpr (ratio::num == 1 &&
+                      std::cmp_less_equal(
+                          ratio::den, std::numeric_limits<count_type>::max() / (max_ticks + 1)
+                      )) {
+            // The remaining time is count / den ticks. (max_ticks + 1) * den fits in count_type.
+            // As a result, a count that is not above max_ticks * den is rounded up without
+            // overflow.
+            constexpr count_type limit = static_cast<count_type>(max_ticks) * ratio::den;
+            if (count > limit) {
+                return static_cast<TickType_t>(max_ticks);
+            }
+            n = static_cast<int64_t>((count + ratio::den - 1) / ratio::den);
+        } else {
+            const count_type whole = count / ratio::den;
+            const count_type rest = count % ratio::den;
+            if (whole > static_cast<count_type>(max_ticks / ratio::num)) {
+                return static_cast<TickType_t>(max_ticks);
+            }
+            n = static_cast<int64_t>(
+                whole * ratio::num + (rest * ratio::num + ratio::den - 1) / ratio::den
+            );
         }
-        n = static_cast<int64_t>(
-            whole * ratio::num + (rest * ratio::num + ratio::den - 1) / ratio::den
-        );
     }
     if (n < 1) {
         return 1;
@@ -174,6 +293,39 @@ retry_ticks(const std::chrono::duration<Rep, Period>& remaining) {
         return static_cast<TickType_t>(max_ticks);
     }
     return static_cast<TickType_t>(n);
+}
+
+// Converts the time that remains until a deadline to the ticks of a single wait that does not end
+// before the deadline, for a wait that cannot be repeated. A wait of n ticks ends on the n-th tick
+// interrupt, so it lasts more than n - 1 tick periods. As a result, a wait of the remaining time
+// rounded up to whole ticks, plus one tick, does not end early. The result is at most
+// portMAX_DELAY - 1. A zero, negative or NaN time gives 0.
+template<typename Rep, typename Period>
+[[nodiscard]] constexpr TickType_t
+single_wait_ticks(const std::chrono::duration<Rep, Period>& remaining) {
+    if (!(remaining > remaining.zero())) {
+        return 0;
+    }
+    const TickType_t ticks = retry_ticks(remaining);
+    // portMAX_DELAY means to wait without a limit.
+    return ticks < portMAX_DELAY - 1 ? ticks + 1 : ticks;
+}
+
+// Returns the std::chrono::steady_clock time at which a wait with the given timeout ends. A zero,
+// negative or NaN timeout gives the current time, which has already passed. A timeout of
+// portMAX_DELAY - 1 ticks or longer gives time_point::max(), which means no limit. Other timeouts
+// are rounded up. The checks come before the conversion, so that the conversion cannot overflow.
+template<typename Rep, typename Period>
+[[nodiscard]] std::chrono::steady_clock::time_point
+deadline_after(const std::chrono::duration<Rep, Period>& timeout) {
+    using clock = std::chrono::steady_clock;
+    if (!(timeout > timeout.zero())) {
+        return clock::now();
+    }
+    if (chrono::ticks(timeout) >= portMAX_DELAY - 1) {
+        return clock::time_point::max();
+    }
+    return clock::now() + std::chrono::ceil<clock::duration>(timeout);
 }
 
 } // namespace detail
@@ -227,17 +379,14 @@ retry_ticks(const std::chrono::duration<Rep, Period>& remaining) {
 template<typename Clock, typename Duration, typename Fn>
     requires std::predicate<Fn&, TickType_t>
 bool retry_until(const std::chrono::time_point<Clock, Duration>& deadline, Fn&& fn) {
-    auto now = Clock::now();
     for (;;) {
-        // The comparison comes before the subtraction, which overflows for a deadline far in the
-        // past.
-        if (deadline <= now) {
+        const auto remaining = detail::time_until(deadline, Clock::now());
+        if (!remaining) {
             return static_cast<bool>(std::invoke(fn, TickType_t{0}));
         }
-        if (std::invoke(fn, detail::retry_ticks(deadline - now))) {
+        if (std::invoke(fn, detail::retry_ticks(*remaining))) {
             return true;
         }
-        now = Clock::now();
     }
 }
 
@@ -288,17 +437,58 @@ bool retry_until(const std::chrono::time_point<Clock, Duration>& deadline, Fn&& 
 template<typename Rep, typename Period, typename Fn>
     requires std::predicate<Fn&, TickType_t>
 bool retry_for(const std::chrono::duration<Rep, Period>& timeout, Fn&& fn) {
-    using clock = std::chrono::steady_clock;
     if (!(timeout > timeout.zero())) {
         return static_cast<bool>(std::invoke(fn, TickType_t{0}));
     }
-    // A timeout this long cannot be added to the current time without overflow. The attempts
-    // continue until the latest time point instead.
-    if (chrono::ticks(timeout) >= portMAX_DELAY - 1) {
-        return retry_until(clock::time_point::max(), fn);
+    // The clock is read once, before the first attempt. The first attempt receives the whole
+    // timeout. Later attempts receive the time that remains until the deadline.
+    const auto deadline = detail::deadline_after(timeout);
+    if (std::invoke(fn, detail::retry_ticks(timeout))) {
+        return true;
     }
-    return retry_until(clock::now() + std::chrono::ceil<clock::duration>(timeout), fn);
+    return retry_until(deadline, fn);
 }
+
+/** @cond INTERNAL */
+namespace detail {
+
+// Repeats attempt(ticks) with retry_for() or retry_until() until the attempt is done, and returns
+// the result of the last attempt. The limit is a timeout (a std::chrono::duration) or a deadline
+// (a std::chrono::time_point). attempt(ticks) returns an idfxx::result.
+//
+// An attempt is done when it succeeds or fails with an error other than errc::timeout. After an
+// attempt that fails with errc::timeout, also_done(ticks) receives the ticks of that attempt. It
+// returns true to end the retries, for example when another attempt would not wait either.
+//
+// Each result is constructed in place, so that the value type of the result need not be
+// assignable.
+template<typename Limit, typename Attempt, typename AlsoDone>
+[[nodiscard]] auto retry_result(const Limit& limit, Attempt&& attempt, AlsoDone&& also_done) {
+    std::optional<std::invoke_result_t<Attempt&, TickType_t>> res;
+    const auto once = [&](TickType_t ticks) {
+        res.emplace(std::invoke(attempt, ticks));
+        return res->has_value() || res->error() != errc::timeout ||
+            static_cast<bool>(std::invoke(also_done, ticks));
+    };
+    // Only a time point has a clock.
+    if constexpr (requires { typename Limit::clock; }) {
+        retry_until(limit, once);
+    } else {
+        retry_for(limit, once);
+    }
+    // retry_for() and retry_until() always make at least one attempt, so res holds a result.
+    return std::move(*res);
+}
+
+// Repeats attempt(ticks) as retry_result(limit, attempt, also_done) does, with an also_done that
+// always returns false.
+template<typename Limit, typename Attempt>
+[[nodiscard]] auto retry_result(const Limit& limit, Attempt&& attempt) {
+    return retry_result(limit, std::forward<Attempt>(attempt), [](TickType_t) { return false; });
+}
+
+} // namespace detail
+/** @endcond */
 
 /** @cond INTERNAL */
 // The type of `next_tick`, selecting the delay-until-next-tick overload of delay().

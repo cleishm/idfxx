@@ -70,6 +70,28 @@ static_assert(ticks(std::chrono::duration<double>(1.5)) == configTICK_RATE_HZ * 
 static_assert(ticks(std::chrono::duration<float, std::milli>(0.5f)) == ticks(1ms));
 static_assert(ticks(std::chrono::duration<double>(1e30)) == portMAX_DELAY - 1);
 
+// detail::timeout_milliseconds() rounds up, gives 0 for a zero, negative or NaN timeout, and
+// shortens a timeout of portMAX_DELAY - 1 ticks or longer to detail::max_timeout
+static_assert(idfxx::chrono::detail::max_timeout == std::chrono::hours(24 * 365 * 100));
+static_assert(idfxx::chrono::detail::timeout_milliseconds(1500us) == 2ms);
+static_assert(idfxx::chrono::detail::timeout_milliseconds(0ms) == 0ms);
+static_assert(idfxx::chrono::detail::timeout_milliseconds(-5s) == 0ms);
+static_assert(idfxx::chrono::detail::timeout_milliseconds(std::chrono::hours::min()) == 0ms);
+static_assert(
+    idfxx::chrono::detail::timeout_milliseconds(std::chrono::duration<double>(std::numeric_limits<double>::quiet_NaN())) ==
+    0ms
+);
+static_assert(idfxx::chrono::detail::timeout_milliseconds(tick_clock::duration{portMAX_DELAY - 2}) ==
+              std::chrono::ceil<std::chrono::milliseconds>(tick_clock::duration{portMAX_DELAY - 2}));
+static_assert(idfxx::chrono::detail::timeout_milliseconds(tick_clock::duration{portMAX_DELAY - 1}) ==
+              idfxx::chrono::detail::max_timeout);
+static_assert(idfxx::chrono::detail::timeout_milliseconds(std::chrono::milliseconds::max()) ==
+              idfxx::chrono::detail::max_timeout);
+static_assert(idfxx::chrono::detail::timeout_milliseconds(std::chrono::hours::max()) ==
+              idfxx::chrono::detail::max_timeout);
+static_assert(idfxx::chrono::detail::timeout_milliseconds(std::chrono::duration<double>(1e300)) ==
+              idfxx::chrono::detail::max_timeout);
+
 // =============================================================================
 // Runtime tests (Unity TEST_CASE)
 // =============================================================================

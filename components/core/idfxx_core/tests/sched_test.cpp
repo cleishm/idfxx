@@ -237,6 +237,41 @@ static_assert(idfxx::detail::retry_ticks(std::chrono::duration<double>(std::nume
 static_assert(idfxx::detail::retry_ticks(std::chrono::duration<double>(std::numeric_limits<double>::quiet_NaN()))
     == portMAX_DELAY - 1);
 
+// The single-wait conversion adds one tick to the rounded-up time, and never gives portMAX_DELAY
+static_assert(idfxx::detail::single_wait_ticks(0ms) == 0);
+static_assert(idfxx::detail::single_wait_ticks(-1ms) == 0);
+static_assert(idfxx::detail::single_wait_ticks(std::chrono::duration<double>(std::numeric_limits<double>::quiet_NaN()))
+    == 0);
+static_assert(idfxx::detail::single_wait_ticks(1ns) == 2);
+static_assert(idfxx::detail::single_wait_ticks(idfxx::chrono::tick_clock::duration{3}) == 4);
+static_assert(idfxx::detail::single_wait_ticks(std::chrono::hours::max()) == portMAX_DELAY - 1);
+static_assert(idfxx::detail::single_wait_ticks(std::chrono::duration<double>(1e300)) == portMAX_DELAY - 1);
+
+TEST_CASE("deadline_after() converts timeouts to deadlines without overflow", "[idfxx][sched][retry]") {
+    using clock = std::chrono::steady_clock;
+    using idfxx::detail::deadline_after;
+    constexpr double nan = std::numeric_limits<double>::quiet_NaN();
+    constexpr double inf = std::numeric_limits<double>::infinity();
+
+    TEST_ASSERT_TRUE(deadline_after(std::chrono::hours::max()) == clock::time_point::max());
+    TEST_ASSERT_TRUE(deadline_after(std::chrono::nanoseconds::max()) == clock::time_point::max());
+    TEST_ASSERT_TRUE(deadline_after(std::chrono::duration<double>(1e300)) == clock::time_point::max());
+    TEST_ASSERT_TRUE(deadline_after(std::chrono::duration<double>(inf)) == clock::time_point::max());
+
+    const auto before = clock::now();
+    const auto past = deadline_after(std::chrono::milliseconds(-10));
+    const auto earliest = deadline_after(std::chrono::hours::min());
+    const auto nan_deadline = deadline_after(std::chrono::duration<double>(nan));
+    const auto soon = deadline_after(std::chrono::milliseconds(100));
+    const auto half_ms = deadline_after(std::chrono::duration<double, std::milli>(0.5));
+    const auto after = clock::now();
+    TEST_ASSERT_TRUE(past >= before && past <= after);
+    TEST_ASSERT_TRUE(earliest >= before && earliest <= after);
+    TEST_ASSERT_TRUE(nan_deadline >= before && nan_deadline <= after);
+    TEST_ASSERT_TRUE(soon >= before + 100ms && soon <= after + 100ms);
+    TEST_ASSERT_TRUE(half_ms >= before + 500us && half_ms <= after + 500us);
+}
+
 namespace {
 
 // Asserts that `calls` ends with exactly one attempt of 0 ticks, and that every earlier attempt
@@ -388,6 +423,243 @@ TEST_CASE("retry_for() and retry_until() pass the longest finite wait for a far 
     for (const auto ticks : calls) {
         TEST_ASSERT_EQUAL_UINT32(portMAX_DELAY - 1, ticks);
     }
+}
+
+// =============================================================================
+// Deadlines with a longer period than the clock's
+// =============================================================================
+
+namespace {
+
+using steady_seconds = std::chrono::time_point<std::chrono::steady_clock, std::chrono::seconds>;
+using steady_hours = std::chrono::time_point<std::chrono::steady_clock, std::chrono::hours>;
+using system_hours = std::chrono::time_point<std::chrono::system_clock, std::chrono::hours>;
+using tick_hours = std::chrono::time_point<idfxx::chrono::tick_clock, std::chrono::hours>;
+
+// A period that is longer than the tick period at every supported tick rate.
+using fifty_ms = std::chrono::duration<int64_t, std::ratio<1, 20>>;
+
+// Hours with a count type too narrow to hold 100 years.
+using short_hours = std::chrono::duration<int16_t, std::ratio<3600>>;
+using steady_short_hours = std::chrono::time_point<std::chrono::steady_clock, short_hours>;
+
+using steady_double = std::chrono::time_point<std::chrono::steady_clock, std::chrono::duration<double>>;
+using tick_double = std::chrono::time_point<idfxx::chrono::tick_clock, std::chrono::duration<double>>;
+
+constexpr auto steady_at(std::chrono::nanoseconds t) {
+    return std::chrono::steady_clock::time_point{t};
+}
+
+} // namespace
+
+// The helper is constexpr, so that an overflow in these cases fails to compile.
+static_assert(!idfxx::detail::time_until(steady_seconds::min(), steady_at(2500ms)));
+static_assert(!idfxx::detail::time_until(steady_hours::min(), steady_at(2500ms)));
+static_assert(!idfxx::detail::time_until(steady_seconds{2s}, steady_at(2500ms)));
+static_assert(!idfxx::detail::time_until(steady_seconds{2s}, steady_at(2s)));
+static_assert(*idfxx::detail::time_until(steady_seconds{3s}, steady_at(2500ms)) == 500ms);
+static_assert(*idfxx::detail::time_until(steady_seconds{5s}, steady_at(2500ms)) == 2500ms);
+static_assert(*idfxx::detail::time_until(steady_seconds{5s}, steady_at(2s)) == 3s);
+static_assert(*idfxx::detail::time_until(steady_seconds{1s}, steady_at(-2500ms)) == 3500ms);
+static_assert(*idfxx::detail::time_until(steady_seconds::max(), steady_at(2500ms)) == idfxx::chrono::detail::max_timeout);
+static_assert(*idfxx::detail::time_until(steady_hours::max(), steady_at(2500ms)) == idfxx::chrono::detail::max_timeout);
+static_assert(*idfxx::detail::time_until(steady_seconds::max(), steady_at(-5s)) == idfxx::chrono::detail::max_timeout);
+static_assert(*idfxx::detail::time_until(system_hours::max(), std::chrono::system_clock::time_point{}) ==
+              idfxx::chrono::detail::max_timeout);
+static_assert(!idfxx::detail::time_until(system_hours::min(), std::chrono::system_clock::time_point{}));
+static_assert(*idfxx::detail::time_until(tick_hours::max(), idfxx::chrono::tick_clock::time_point{}) ==
+              idfxx::chrono::detail::max_timeout);
+static_assert(!idfxx::detail::time_until(tick_hours::min(), idfxx::chrono::tick_clock::time_point{}));
+
+// A remaining time up to the limit is exact. A longer one gives the limit.
+static_assert(*idfxx::detail::time_until(steady_hours{idfxx::chrono::detail::max_timeout}, steady_at(0s)) ==
+              idfxx::chrono::detail::max_timeout);
+static_assert(*idfxx::detail::time_until(steady_hours{idfxx::chrono::detail::max_timeout}, steady_at(1s)) ==
+              idfxx::chrono::detail::max_timeout - 1s);
+static_assert(*idfxx::detail::time_until(steady_hours{idfxx::chrono::detail::max_timeout + 1h}, steady_at(0s)) ==
+              idfxx::chrono::detail::max_timeout);
+
+// A count type that is too narrow for `now` or the limit.
+static_assert(*idfxx::detail::time_until(steady_short_hours::max(), steady_at(1000h)) == 31767h);
+static_assert(!idfxx::detail::time_until(steady_short_hours::max(), steady_at(100000h)));
+
+// Deadlines that are as fine as the clock's, or finer, or floating point.
+static_assert(*idfxx::detail::time_until(std::chrono::steady_clock::time_point::max(), steady_at(2500ms)) ==
+              std::chrono::nanoseconds::max() - 2500ms);
+static_assert(!idfxx::detail::time_until(std::chrono::steady_clock::time_point::min(), steady_at(2500ms)));
+static_assert(!idfxx::detail::time_until(
+    std::chrono::time_point<std::chrono::steady_clock, std::chrono::duration<double>>{
+        std::chrono::duration<double>(std::numeric_limits<double>::quiet_NaN())},
+    steady_at(0s)));
+static_assert(*idfxx::detail::time_until(
+                  std::chrono::time_point<std::chrono::steady_clock, std::chrono::duration<double>>{
+                      std::chrono::duration<double>(3.5)},
+                  steady_at(2500ms)) == std::chrono::duration<double>(1.0));
+
+TEST_CASE("retry_until() passes the longest finite wait for a coarse far deadline", "[idfxx][sched][retry]") {
+    std::vector<TickType_t> calls;
+    auto attempt = [&](TickType_t ticks) {
+        calls.push_back(ticks);
+        return true;
+    };
+
+    TEST_ASSERT_TRUE(idfxx::retry_until(steady_seconds::max(), attempt));
+    TEST_ASSERT_TRUE(idfxx::retry_until(steady_hours::max(), attempt));
+    TEST_ASSERT_TRUE(idfxx::retry_until(system_hours::max(), attempt));
+    TEST_ASSERT_TRUE(idfxx::retry_until(tick_hours::max(), attempt));
+    TEST_ASSERT_TRUE(idfxx::retry_until(tick_hours{std::chrono::hours::max() / 2}, attempt));
+
+    TEST_ASSERT_EQUAL(5, calls.size());
+    for (const auto ticks : calls) {
+        TEST_ASSERT_EQUAL_UINT32(portMAX_DELAY - 1, ticks);
+    }
+}
+
+TEST_CASE("retry_until() with a coarse min() deadline makes one attempt of 0 ticks", "[idfxx][sched][retry]") {
+    for (const bool done : {false, true}) {
+        std::vector<TickType_t> calls;
+        auto attempt = [&](TickType_t ticks) {
+            calls.push_back(ticks);
+            return done;
+        };
+
+        TEST_ASSERT_EQUAL(done, idfxx::retry_until(steady_seconds::min(), attempt));
+        TEST_ASSERT_EQUAL(done, idfxx::retry_until(steady_hours::min(), attempt));
+        TEST_ASSERT_EQUAL(done, idfxx::retry_until(system_hours::min(), attempt));
+        TEST_ASSERT_EQUAL(done, idfxx::retry_until(tick_hours::min(), attempt));
+
+        TEST_ASSERT_EQUAL(4, calls.size());
+        for (const auto ticks : calls) {
+            TEST_ASSERT_EQUAL_UINT32(0, ticks);
+        }
+    }
+}
+
+namespace {
+
+// Calls retry_until() with a deadline in whole seconds, 2 to 3 seconds ahead, and an attempt that
+// is done at once. Asserts that the attempt receives the exact remaining time in ticks.
+template<typename Clock>
+void check_coarse_deadline_ticks() {
+    const auto deadline = std::chrono::floor<std::chrono::seconds>(Clock::now()) + 3s;
+    const auto before = Clock::now();
+    std::vector<TickType_t> calls;
+    typename Clock::time_point during;
+    const bool result = idfxx::retry_until(deadline, [&](TickType_t ticks) {
+        during = Clock::now();
+        calls.push_back(ticks);
+        return true;
+    });
+    TEST_ASSERT_TRUE(result);
+    TEST_ASSERT_EQUAL(1, calls.size());
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(idfxx::detail::retry_ticks(deadline - during), calls[0]);
+    TEST_ASSERT_LESS_OR_EQUAL_UINT32(idfxx::detail::retry_ticks(deadline - before), calls[0]);
+}
+
+} // namespace
+
+TEST_CASE("retry_until() passes the remaining time for a coarse near deadline", "[idfxx][sched][retry]") {
+    check_coarse_deadline_ticks<std::chrono::steady_clock>();
+    check_coarse_deadline_ticks<idfxx::chrono::tick_clock>();
+}
+
+TEST_CASE("delay_until() with a coarse min() deadline returns immediately", "[idfxx][sched]") {
+    TEST_ASSERT_TRUE(returns_without_blocking([] { idfxx::delay_until(steady_seconds::min()); }));
+    TEST_ASSERT_TRUE(returns_without_blocking([] { idfxx::delay_until(steady_hours::min()); }));
+    TEST_ASSERT_TRUE(returns_without_blocking([] { idfxx::delay_until(tick_hours::min()); }));
+}
+
+TEST_CASE("delay_until() with a passed or NaN floating-point deadline returns immediately", "[idfxx][sched]") {
+    const auto nan = std::chrono::duration<double>(std::numeric_limits<double>::quiet_NaN());
+    TEST_ASSERT_TRUE(returns_without_blocking([] { idfxx::delay_until(steady_double{std::chrono::duration<double>(-1e300)}); }));
+    TEST_ASSERT_TRUE(returns_without_blocking([] { idfxx::delay_until(tick_double{std::chrono::duration<double>(-1e300)}); }));
+    TEST_ASSERT_TRUE(returns_without_blocking([&] { idfxx::delay_until(steady_double{nan}); }));
+    TEST_ASSERT_TRUE(returns_without_blocking([&] { idfxx::delay_until(tick_double{nan}); }));
+}
+
+TEST_CASE("delay_until() with a coarse near deadline waits until the deadline", "[idfxx][sched]") {
+    const auto steady_target = std::chrono::ceil<fifty_ms>(std::chrono::steady_clock::now()) + fifty_ms{1};
+    idfxx::delay_until(steady_target);
+    TEST_ASSERT_TRUE(std::chrono::steady_clock::now() >= steady_target);
+
+    const auto tick_target = std::chrono::ceil<fifty_ms>(idfxx::chrono::tick_clock::now()) + fifty_ms{1};
+    idfxx::delay_until(tick_target);
+    TEST_ASSERT_TRUE(idfxx::chrono::tick_clock::now() >= tick_target);
+}
+
+namespace {
+
+struct far_delay_state {
+    void (*call)() = nullptr;
+    volatile bool returned = false;
+};
+
+void far_delay_task(void* arg) {
+    auto* state = static_cast<far_delay_state*>(arg);
+    state->call();
+    state->returned = true;
+    vTaskSuspend(nullptr);
+}
+
+// Asserts that `call`, run in a helper task, has not returned after 100 ms.
+void assert_does_not_return(void (*call)()) {
+    far_delay_state state{.call = call};
+    TaskHandle_t handle = nullptr;
+    const auto created = xTaskCreate(far_delay_task, "far_delay", 3072, &state, uxTaskPriorityGet(nullptr), &handle);
+    TEST_ASSERT_EQUAL(pdPASS, created);
+    idfxx::delay(100ms);
+    const bool returned = state.returned;
+    vTaskDelete(handle);
+    idfxx::delay(idfxx::next_tick); // let the idle task clean up the helper
+    TEST_ASSERT_FALSE(returned);
+}
+
+} // namespace
+
+TEST_CASE("delay_until() with a coarse or floating-point far deadline does not return", "[idfxx][sched]") {
+    assert_does_not_return([] { idfxx::delay_until(steady_seconds::max()); });
+    assert_does_not_return([] { idfxx::delay_until(tick_hours::max()); });
+    assert_does_not_return([] { idfxx::delay_until(steady_double{std::chrono::duration<double>(1e300)}); });
+    assert_does_not_return([] { idfxx::delay_until(tick_double{std::chrono::duration<double>(1e300)}); });
+}
+
+// delay() converts a duration to microseconds without overflow
+static_assert(idfxx::detail::delay_microseconds(1500ns) == 2us);
+static_assert(idfxx::detail::delay_microseconds(3ms) == 3000us);
+static_assert(idfxx::detail::delay_microseconds(0s) == 0us);
+static_assert(idfxx::detail::delay_microseconds(-5s) == 0us);
+static_assert(idfxx::detail::delay_microseconds(std::chrono::hours::min()) == 0us);
+static_assert(idfxx::detail::delay_microseconds(std::chrono::duration<double>(-1e300)) == 0us);
+static_assert(idfxx::detail::delay_microseconds(std::chrono::duration<double>(std::numeric_limits<double>::quiet_NaN())) ==
+              0us);
+static_assert(idfxx::detail::delay_microseconds(std::chrono::duration<double>(0.0000015)) == 2us);
+static_assert(idfxx::detail::delay_microseconds(idfxx::chrono::detail::max_timeout) ==
+              idfxx::chrono::detail::max_timeout);
+static_assert(idfxx::detail::delay_microseconds(idfxx::chrono::detail::max_timeout - 1h) ==
+              idfxx::chrono::detail::max_timeout - 1h);
+static_assert(idfxx::detail::delay_microseconds(idfxx::chrono::detail::max_timeout + 1h) ==
+              idfxx::chrono::detail::max_timeout);
+static_assert(idfxx::detail::delay_microseconds(std::chrono::hours::max()) == idfxx::chrono::detail::max_timeout);
+static_assert(idfxx::detail::delay_microseconds(std::chrono::seconds::max()) == idfxx::chrono::detail::max_timeout);
+static_assert(idfxx::detail::delay_microseconds(std::chrono::microseconds::max()) == idfxx::chrono::detail::max_timeout);
+static_assert(idfxx::detail::delay_microseconds(std::chrono::nanoseconds::max()) == idfxx::chrono::detail::max_timeout);
+static_assert(idfxx::detail::delay_microseconds(short_hours::max()) == short_hours::max());
+static_assert(idfxx::detail::delay_microseconds(std::chrono::duration<double>(1e300)) ==
+              idfxx::chrono::detail::max_timeout);
+static_assert(idfxx::detail::delay_microseconds(std::chrono::duration<double>(std::numeric_limits<double>::infinity())) ==
+              idfxx::chrono::detail::max_timeout);
+
+TEST_CASE("delay() with a negative or NaN duration returns immediately", "[idfxx][sched]") {
+    TEST_ASSERT_TRUE(returns_without_blocking([] { idfxx::delay(std::chrono::hours::min()); }));
+    TEST_ASSERT_TRUE(returns_without_blocking([] {
+        idfxx::delay(std::chrono::duration<double>(std::numeric_limits<double>::quiet_NaN()));
+    }));
+}
+
+TEST_CASE("delay() with a huge duration does not return", "[idfxx][sched]") {
+    assert_does_not_return([] { idfxx::delay(std::chrono::hours::max()); });
+    assert_does_not_return([] { idfxx::delay(std::chrono::duration<double>(1e300)); });
+    assert_does_not_return([] { idfxx::delay(std::chrono::microseconds::max()); });
 }
 
 // =============================================================================

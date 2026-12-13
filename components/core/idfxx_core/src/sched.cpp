@@ -67,9 +67,10 @@ void delay(const std::chrono::microseconds& duration) {
     // vTaskDelay(n) wakes on the n-th tick interrupt after the call, which can
     // arrive almost a full tick before n tick periods have elapsed. Re-check the
     // clock and delay again until the deadline has passed, so that the delay is
-    // never short.
-    const auto deadline = std::chrono::steady_clock::now() + duration;
-    auto remaining = duration;
+    // never short. A duration longer than max_timeout would overflow the deadline, so it is
+    // shortened to max_timeout.
+    auto remaining = std::min<std::chrono::microseconds>(duration, chrono::detail::max_timeout);
+    const auto deadline = std::chrono::steady_clock::now() + remaining;
     while (remaining > std::chrono::microseconds::zero()) {
         vTaskDelay(ticks_for(remaining));
         remaining = std::chrono::ceil<std::chrono::microseconds>(

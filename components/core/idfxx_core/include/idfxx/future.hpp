@@ -23,6 +23,7 @@
 
 #include "sdkconfig.h"
 
+#include <idfxx/chrono.hpp>
 #include <idfxx/error.hpp>
 
 #include <chrono>
@@ -76,6 +77,9 @@ public:
      * - an explicit duration — wait at most that long;
      * - `std::chrono::milliseconds{0}` — non-blocking check, returning
      *   immediately.
+     *
+     * An explicit duration is never negative and never longer than 100 years.
+     * As a result, a waiter can add it to the current time without overflow.
      *
      * The waiter returns `result<T>`: either the completed value or an
      * error (typically `idfxx::errc::timeout` when the deadline expires).
@@ -151,7 +155,9 @@ public:
      *
      * @tparam Rep     Duration arithmetic type.
      * @tparam Period  Duration period type.
-     * @param timeout  Maximum time to wait for completion.
+     * @param timeout  Maximum time to wait for completion. A timeout of
+     *                 `portMAX_DELAY - 1` ticks or longer is shortened to 100
+     *                 years.
      *
      * @return The completed value.
      *
@@ -178,7 +184,9 @@ public:
      *
      * @tparam Rep     Duration arithmetic type.
      * @tparam Period  Duration period type.
-     * @param timeout  Maximum time to wait for completion.
+     * @param timeout  Maximum time to wait for completion. A timeout of
+     *                 `portMAX_DELAY - 1` ticks or longer is shortened to 100
+     *                 years.
      *
      * @return The completed value, or an error (`idfxx::errc::timeout` if the
      * deadline expired).
@@ -242,7 +250,7 @@ result<T> future<T>::try_wait_for(const std::chrono::duration<Rep, Period>& time
     }
     return _state->waiter(
         std::optional<std::chrono::milliseconds>{
-            std::chrono::ceil<std::chrono::milliseconds>(timeout)
+            idfxx::chrono::detail::timeout_milliseconds(timeout)
         }
     );
 }
