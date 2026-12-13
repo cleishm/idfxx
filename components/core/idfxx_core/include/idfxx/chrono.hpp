@@ -24,12 +24,16 @@
 #include <idfxx/error>
 
 #include <chrono>
+#include <concepts>
 #include <cstdint>
 #include <esp_rtc_time.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <limits>
+#include <ratio>
 #include <system_error>
+#include <type_traits>
+#include <utility>
 
 /**
  * @brief ESP-IDF C++ chrono utilities.
@@ -119,6 +123,66 @@ timeout_milliseconds(const std::chrono::duration<Rep, Period>& timeout) {
         return max_timeout;
     }
     return std::chrono::ceil<std::chrono::milliseconds>(timeout);
+}
+
+// Converts a duration to a whole number of units of ToPeriod, rounded up, for code that passes the
+// count as an integer of type Int. A duration below the range of Int gives the lowest value of
+// Int, and a duration above the range gives the highest value. NaN gives 0. Other durations keep
+// their sign. The checks come before the conversion, so that the conversion cannot overflow.
+template<std::integral Int, class ToPeriod = std::milli, class Rep, class Period>
+    requires(sizeof(Int) <= 4)
+[[nodiscard]] constexpr Int clamped_count(const std::chrono::duration<Rep, Period>& d) {
+    using to_duration = std::chrono::duration<int64_t, ToPeriod>;
+    constexpr int64_t lowest = std::numeric_limits<Int>::min();
+    constexpr int64_t highest = std::numeric_limits<Int>::max();
+
+    if constexpr (std::chrono::treat_as_floating_point_v<Rep>) {
+        // Every count of Int is exact in a double, so that the comparisons are exact at the
+        // limits.
+        const double count = std::chrono::duration<double, ToPeriod>(d).count();
+        if (count != count) {
+            return 0;
+        }
+        if (count <= static_cast<double>(lowest)) {
+            return static_cast<Int>(lowest);
+        }
+        if (count >= static_cast<double>(highest)) {
+            return static_cast<Int>(highest);
+        }
+        const int64_t n = std::chrono::ceil<to_duration>(d).count();
+        return static_cast<Int>(n < lowest ? lowest : (n > highest ? highest : n));
+    } else if constexpr (std::ratio_less_v<Period, ToPeriod> &&
+                         std::ratio_divide<Period, ToPeriod>::num == 1) {
+        // A ToPeriod unit is a whole number of the duration's units. The conversion divides the
+        // count, so it cannot overflow. The count is held in a type that is at least 64 bits
+        // wide, so that the conversion keeps every count of Rep.
+        using wide = std::chrono::duration<std::common_type_t<Rep, int64_t>, ToPeriod>;
+        const auto n = std::chrono::ceil<wide>(d).count();
+        if (std::cmp_less(n, lowest)) {
+            return static_cast<Int>(lowest);
+        }
+        if (std::cmp_greater(n, highest)) {
+            return static_cast<Int>(highest);
+        }
+        return static_cast<Int>(n);
+    } else {
+        // The comparisons are in the duration's own period, against the limits rounded down to
+        // that period. A count that is above the lower limit and not above the upper limit
+        // converts without overflow, and its rounded-up count is in the range of Int.
+        using own_duration = std::chrono::duration<int64_t, Period>;
+        constexpr int64_t low = std::chrono::floor<own_duration>(to_duration{lowest}).count();
+        constexpr int64_t high = std::chrono::floor<own_duration>(to_duration{highest}).count();
+        const Rep count = d.count();
+        if (std::cmp_less_equal(count, low)) {
+            return static_cast<Int>(lowest);
+        }
+        if (std::cmp_greater(count, high)) {
+            return static_cast<Int>(highest);
+        }
+        return static_cast<Int>(
+            std::chrono::ceil<to_duration>(own_duration{static_cast<int64_t>(count)}).count()
+        );
+    }
 }
 
 } // namespace detail
