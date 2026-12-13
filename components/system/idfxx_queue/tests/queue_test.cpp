@@ -637,6 +637,182 @@ TEST_CASE("try_send_until on full queue with past deadline returns timeout", "[i
 }
 
 // =============================================================================
+// Short timeout tests
+// =============================================================================
+
+TEST_CASE("queue try_receive with a short timeout waits until the timeout has passed", "[idfxx][queue]") {
+    auto result = queue<int>::make(1);
+    TEST_ASSERT_TRUE(result.has_value());
+    auto& q = *result;
+
+    // Timeouts shorter than one tick, and between two ticks
+    for (const auto timeout : {1ms, 5ms, 15ms}) {
+        const auto start = std::chrono::steady_clock::now();
+        auto op_result = q.try_receive(timeout);
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        TEST_ASSERT_FALSE(op_result.has_value());
+        TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), op_result.error().value());
+        TEST_ASSERT_TRUE(elapsed >= timeout);
+    }
+}
+
+TEST_CASE("queue try_receive_until with a near steady_clock deadline waits until the deadline", "[idfxx][queue]") {
+    auto result = queue<int>::make(1);
+    TEST_ASSERT_TRUE(result.has_value());
+    auto& q = *result;
+
+    const auto deadline = std::chrono::steady_clock::now() + 5ms;
+    auto op_result = q.try_receive_until(deadline);
+    TEST_ASSERT_FALSE(op_result.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), op_result.error().value());
+    TEST_ASSERT_TRUE(std::chrono::steady_clock::now() >= deadline);
+}
+
+TEST_CASE("queue try_send with a short timeout on a full queue waits until the timeout has passed", "[idfxx][queue]") {
+    auto result = queue<int>::make(1);
+    TEST_ASSERT_TRUE(result.has_value());
+    auto& q = *result;
+    TEST_ASSERT_TRUE(q.try_send(1).has_value());
+
+    const auto start = std::chrono::steady_clock::now();
+    auto op_result = q.try_send(2, 5ms);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    TEST_ASSERT_FALSE(op_result.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), op_result.error().value());
+    TEST_ASSERT_TRUE(elapsed >= 5ms);
+}
+
+TEST_CASE("queue try_send_to_front with a short timeout on a full queue waits until the timeout has passed", "[idfxx][queue]") {
+    auto result = queue<int>::make(1);
+    TEST_ASSERT_TRUE(result.has_value());
+    auto& q = *result;
+    TEST_ASSERT_TRUE(q.try_send(1).has_value());
+
+    const auto start = std::chrono::steady_clock::now();
+    auto op_result = q.try_send_to_front(2, 5ms);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    TEST_ASSERT_FALSE(op_result.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), op_result.error().value());
+    TEST_ASSERT_TRUE(elapsed >= 5ms);
+}
+
+TEST_CASE("queue try_peek with a short timeout waits until the timeout has passed", "[idfxx][queue]") {
+    auto result = queue<int>::make(1);
+    TEST_ASSERT_TRUE(result.has_value());
+    auto& q = *result;
+
+    const auto start = std::chrono::steady_clock::now();
+    auto op_result = q.try_peek(5ms);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    TEST_ASSERT_FALSE(op_result.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), op_result.error().value());
+    TEST_ASSERT_TRUE(elapsed >= 5ms);
+}
+
+TEST_CASE("queue try_receive with a zero timeout returns at once", "[idfxx][queue]") {
+    auto result = queue<int>::make(1);
+    TEST_ASSERT_TRUE(result.has_value());
+    auto& q = *result;
+
+    const auto start = xTaskGetTickCount();
+    auto op_result = q.try_receive(0ms);
+    const auto elapsed = xTaskGetTickCount() - start;
+    TEST_ASSERT_FALSE(op_result.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), op_result.error().value());
+    TEST_ASSERT_LESS_OR_EQUAL(2, elapsed);
+}
+
+TEST_CASE("queue try_receive_until with a passed steady_clock deadline returns at once", "[idfxx][queue]") {
+    auto result = queue<int>::make(1);
+    TEST_ASSERT_TRUE(result.has_value());
+    auto& q = *result;
+
+    using std::chrono::steady_clock;
+    for (const auto deadline : {steady_clock::now() - 100ms, steady_clock::time_point::min()}) {
+        const auto start = xTaskGetTickCount();
+        auto op_result = q.try_receive_until(deadline);
+        const auto elapsed = xTaskGetTickCount() - start;
+        TEST_ASSERT_FALSE(op_result.has_value());
+        TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), op_result.error().value());
+        TEST_ASSERT_LESS_OR_EQUAL(2, elapsed);
+    }
+}
+
+TEST_CASE("queue try_receive_until with tick_clock::time_point::min() returns at once", "[idfxx][queue]") {
+    auto result = queue<int>::make(1);
+    TEST_ASSERT_TRUE(result.has_value());
+    auto& q = *result;
+
+    const auto start = xTaskGetTickCount();
+    auto op_result = q.try_receive_until(chrono::tick_clock::time_point::min());
+    const auto elapsed = xTaskGetTickCount() - start;
+    TEST_ASSERT_FALSE(op_result.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), op_result.error().value());
+    TEST_ASSERT_LESS_OR_EQUAL(2, elapsed);
+}
+
+// =============================================================================
+// Item types without a copy assignment
+// =============================================================================
+
+// A trivially copyable type with a const member. It has no copy assignment.
+struct const_member_msg {
+    const int id = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<const_member_msg>);
+static_assert(std::is_default_constructible_v<const_member_msg>);
+static_assert(!std::is_copy_assignable_v<const_member_msg>);
+
+TEST_CASE("queue of a type without copy assignment uses timeouts and deadlines", "[idfxx][queue]") {
+    auto result = queue<const_member_msg>::make(4);
+    TEST_ASSERT_TRUE(result.has_value());
+    auto& q = *result;
+    const auto deadline = std::chrono::steady_clock::now() + 1s;
+
+    // The queue holds 0, 1, 2, 3 after these sends
+    TEST_ASSERT_TRUE(q.try_send(const_member_msg{2}, 10ms).has_value());
+    TEST_ASSERT_TRUE(q.try_send_until(const_member_msg{3}, deadline).has_value());
+    TEST_ASSERT_TRUE(q.try_send_to_front(const_member_msg{1}, 10ms).has_value());
+    TEST_ASSERT_TRUE(q.try_send_to_front_until(const_member_msg{0}, deadline).has_value());
+
+    auto peeked = q.try_peek(10ms);
+    TEST_ASSERT_TRUE(peeked.has_value());
+    TEST_ASSERT_EQUAL(0, peeked->id);
+    auto peeked_until = q.try_peek_until(deadline);
+    TEST_ASSERT_TRUE(peeked_until.has_value());
+    TEST_ASSERT_EQUAL(0, peeked_until->id);
+
+    for (int expected = 0; expected < 4; expected += 2) {
+        auto received = q.try_receive(10ms);
+        TEST_ASSERT_TRUE(received.has_value());
+        TEST_ASSERT_EQUAL(expected, received->id);
+        auto received_until = q.try_receive_until(deadline);
+        TEST_ASSERT_TRUE(received_until.has_value());
+        TEST_ASSERT_EQUAL(expected + 1, received_until->id);
+    }
+
+    // An empty queue times out
+    const auto near = std::chrono::steady_clock::now() + 10ms;
+    const auto timeouts = {q.try_receive(10ms), q.try_receive_until(near), q.try_peek(10ms), q.try_peek_until(near)};
+    for (const auto& timed_out : timeouts) {
+        TEST_ASSERT_FALSE(timed_out.has_value());
+        TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), timed_out.error().value());
+    }
+
+#ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
+    q.send(const_member_msg{4}, 10ms);
+    q.send_until(const_member_msg{5}, deadline);
+    q.send_to_front(const_member_msg{6}, 10ms);
+    q.send_to_front_until(const_member_msg{7}, deadline);
+    TEST_ASSERT_EQUAL(7, q.peek(10ms).id);
+    TEST_ASSERT_EQUAL(7, q.peek_until(deadline).id);
+    TEST_ASSERT_EQUAL(7, q.receive(10ms).id);
+    TEST_ASSERT_EQUAL(6, q.receive_until(deadline).id);
+#endif
+}
+
+// =============================================================================
 // Exception-based API tests
 // =============================================================================
 
