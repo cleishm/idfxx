@@ -30,6 +30,7 @@
 
 #include "sdkconfig.h"
 
+#include <idfxx/chrono>
 #include <idfxx/error>
 #include <idfxx/gpio>
 #include <idfxx/required>
@@ -285,6 +286,9 @@ private:
  * buffers the results internally. Readers drain them with @ref read /
  * @ref try_read. Claims the pins' ADC unit (ADC1) for the lifetime of the
  * object. Move-only.
+ *
+ * A read with a timeout that gets no sample returns after the timeout has
+ * passed, not before. A zero or negative timeout reads once without waiting.
  *
  * @code
  * using namespace quanta::frequency_literals;
@@ -586,7 +590,7 @@ public:
     template<typename Rep, typename Period>
     [[nodiscard]] result<size_t>
     try_read(std::span<sample> out, const std::chrono::duration<Rep, Period>& timeout) {
-        return _try_read(out, std::chrono::ceil<std::chrono::milliseconds>(timeout));
+        return _try_read(out, idfxx::chrono::detail::timeout_milliseconds(timeout));
     }
 
     /**
@@ -633,7 +637,7 @@ public:
         std::span<quanta::electro::millivolts> out,
         const std::chrono::duration<Rep, Period>& timeout
     ) {
-        return _read_voltage(out, std::chrono::ceil<std::chrono::milliseconds>(timeout));
+        return _read_voltage(out, idfxx::chrono::detail::timeout_milliseconds(timeout));
     }
 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
