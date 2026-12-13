@@ -21,6 +21,7 @@
 #include "sdkconfig.h"
 
 #include <idfxx/byte_view>
+#include <idfxx/chrono>
 #include <idfxx/error>
 #include <idfxx/gpio>
 #include <idfxx/intr_alloc>
@@ -297,27 +298,20 @@ public:
     master_bus& operator=(master_bus&& other) noexcept;
 
     /** @brief Acquires exclusive access to the bus, waiting as long as needed. */
-    void lock() const {
-        if (!_mux) {
-            return;
-        }
-        _mux->lock();
-    }
+    void lock() const;
 
     /**
      * @brief Tries to acquire exclusive access without blocking.
      *
      * @return true if the lock was acquired.
      */
-    [[nodiscard]] bool try_lock() const noexcept {
-        if (!_mux) {
-            return false;
-        }
-        return _mux->try_lock();
-    }
+    [[nodiscard]] bool try_lock() const noexcept;
 
     /**
      * @brief Tries to acquire exclusive access, waiting at most @p timeout.
+     *
+     * A zero or negative timeout tries once without waiting. A call that does not acquire the
+     * lock returns after the timeout has passed, not before.
      *
      * @tparam Rep Duration arithmetic type.
      * @tparam Period Duration period type.
@@ -328,14 +322,23 @@ public:
      */
     template<typename Rep, typename Period>
     [[nodiscard]] bool try_lock_for(const std::chrono::duration<Rep, Period>& timeout) const {
-        if (!_mux) {
-            return false;
+        using clock = std::chrono::steady_clock;
+        if (!(timeout > timeout.zero())) {
+            return _try_lock(0);
         }
-        return _mux->try_lock_for(timeout);
+        // A timeout this long cannot be added to the current time without overflow. The lock
+        // waits until the latest time point instead.
+        if (chrono::ticks(timeout) >= portMAX_DELAY - 1) {
+            return try_lock_until(clock::time_point::max());
+        }
+        return try_lock_until(clock::now() + std::chrono::ceil<clock::duration>(timeout));
     }
 
     /**
      * @brief Tries to acquire exclusive access, waiting until @p deadline at the latest.
+     *
+     * A deadline that has passed tries once without waiting. A call that does not acquire the
+     * lock returns after @p deadline, not before.
      *
      * @tparam Clock    Clock of the deadline.
      * @tparam Duration Duration type of the deadline.
@@ -347,19 +350,26 @@ public:
     template<typename Clock, typename Duration>
     [[nodiscard]] bool
     try_lock_until(const std::chrono::time_point<Clock, Duration>& deadline) const {
-        if (!_mux) {
-            return false;
+        auto now = Clock::now();
+        for (;;) {
+            // The comparison comes before the subtraction, which overflows for a deadline far
+            // in the past.
+            if (deadline <= now) {
+                return _try_lock(0);
+            }
+            // chrono::ticks() rounds down to whole ticks, and a wait of n ticks can end up to
+            // one tick early. Each wait is at least one tick, and the loop waits again until
+            // the deadline has passed.
+            const TickType_t ticks = chrono::ticks(deadline - now);
+            if (_try_lock(ticks == 0 ? 1 : ticks)) {
+                return true;
+            }
+            now = Clock::now();
         }
-        return _mux->try_lock_until(deadline);
     }
 
     /** @brief Releases exclusive access to the bus. */
-    void unlock() const {
-        if (!_mux) {
-            return;
-        }
-        _mux->unlock();
-    }
+    void unlock() const;
 
     /** @brief Returns the underlying ESP-IDF bus handle. */
     [[nodiscard]] i2c_master_bus_handle_t handle() const { return _handle; }
@@ -469,6 +479,8 @@ public:
 private:
     friend class master_device;
 
+    class bus_mutex;
+
     explicit master_bus(
         i2c_master_bus_handle_t handle,
         enum port port,
@@ -479,13 +491,15 @@ private:
 
     // Takes the bus lock, waiting at most timeout. A negative timeout waits indefinitely. The
     // returned lock doesn't own the mutex if it wasn't acquired in time.
-    [[nodiscard]] std::unique_lock<std::recursive_timed_mutex>
-    _lock_for(std::chrono::milliseconds timeout) const;
+    [[nodiscard]] std::unique_lock<bus_mutex> _lock_for(std::chrono::milliseconds timeout) const;
+
+    // Takes the bus lock, waiting at most the given number of ticks.
+    [[nodiscard]] bool _try_lock(TickType_t ticks) const;
 
     [[nodiscard]] std::vector<uint8_t> _scan_devices(std::chrono::milliseconds timeout) const;
     [[nodiscard]] result<void> _probe(uint16_t address, std::chrono::milliseconds timeout) const;
 
-    mutable std::unique_ptr<std::recursive_timed_mutex> _mux;
+    mutable std::unique_ptr<bus_mutex> _mux;
     i2c_master_bus_handle_t _handle = nullptr;
     enum port _port;
     quanta::frequency::hertz _frequency;
@@ -2613,7 +2627,7 @@ private:
 
     [[nodiscard]] result<void> _map_xfer_error(esp_err_t err, const char* op) const;
 
-    [[nodiscard]] std::unique_lock<std::recursive_timed_mutex>
+    [[nodiscard]] std::unique_lock<master_bus::bus_mutex>
     _lock_bus(std::chrono::milliseconds timeout) const;
 
     [[nodiscard]] result<void> _try_transmit(byte_view data, std::chrono::milliseconds timeout);

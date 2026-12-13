@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Chris Leishman
 
+#include "bus_mutex.hpp"
+
 #include <idfxx/i2c/master>
 
 #include <algorithm>
@@ -208,7 +210,7 @@ result<void> master_device::_map_xfer_error(esp_err_t err, const char* op) const
 
 // Takes the bus lock for a transfer, waiting at most the transfer's timeout. The driver call that
 // follows is given the caller's timeout unchanged.
-std::unique_lock<std::recursive_timed_mutex>
+std::unique_lock<master_bus::bus_mutex>
 master_device::_lock_bus(std::chrono::milliseconds timeout) const {
     auto lock = _bus->_lock_for(timeout);
     if (!lock.owns_lock()) {

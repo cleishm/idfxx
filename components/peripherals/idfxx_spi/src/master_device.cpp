@@ -4,11 +4,13 @@
 #include <idfxx/chrono>
 #include <idfxx/spi/master>
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstdlib>
 #include <esp_log.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include <memory>
 #include <mutex>
 #include <system_error>
@@ -28,6 +30,52 @@ struct pool_slot {
     std::shared_ptr<std::atomic<bool>> done_flag;
 };
 
+// The number of ticks to wait for the time that remains until a deadline. chrono::ticks() rounds
+// down to whole ticks, and a wait of n ticks can end up to one tick early. Each wait is at least
+// one tick, and the caller waits again until the deadline has passed.
+TickType_t wait_ticks(std::chrono::steady_clock::duration remaining) {
+    const TickType_t ticks = idfxx::chrono::ticks(remaining);
+    return ticks == 0 ? 1 : ticks;
+}
+
+// A mutex with a wait that ends at a deadline. A std::unique_lock can hold it.
+class wait_mutex {
+public:
+    wait_mutex() noexcept
+        : _handle(xSemaphoreCreateMutexStatic(&_storage)) {}
+
+    ~wait_mutex() { vSemaphoreDelete(_handle); }
+
+    wait_mutex(const wait_mutex&) = delete;
+    wait_mutex& operator=(const wait_mutex&) = delete;
+
+    void lock() { (void)xSemaphoreTake(_handle, portMAX_DELAY); }
+
+    [[nodiscard]] bool try_lock(TickType_t ticks) {
+        return xSemaphoreTake(_handle, ticks) == pdTRUE;
+    }
+
+    // Waits until deadline at the latest, and does not give up before it.
+    [[nodiscard]] bool try_lock_until(std::chrono::steady_clock::time_point deadline) {
+        auto now = std::chrono::steady_clock::now();
+        for (;;) {
+            if (deadline <= now) {
+                return try_lock(0);
+            }
+            if (try_lock(wait_ticks(deadline - now))) {
+                return true;
+            }
+            now = std::chrono::steady_clock::now();
+        }
+    }
+
+    void unlock() { (void)xSemaphoreGive(_handle); }
+
+private:
+    StaticSemaphore_t _storage;
+    SemaphoreHandle_t _handle;
+};
+
 } // namespace
 
 // Per-device shared state. It owns:
@@ -44,7 +92,7 @@ struct master_device::async_state {
     std::vector<uint16_t> free_list;
     std::mutex pool_mtx;
     std::condition_variable pool_cv;
-    std::timed_mutex wait_mtx;
+    wait_mutex wait_mtx;
     // Serializes polling transactions and lock()/unlock() between threads.
     // Recursive so polling calls made while holding lock() don't self-deadlock.
     std::recursive_mutex device_mtx;
@@ -487,8 +535,10 @@ result<void> master_device::_try_wait_for(
         return error(errc::invalid_state);
     }
     using clock = std::chrono::steady_clock;
+    // A longer timeout would overflow the deadline, so it is shortened to this.
+    static constexpr std::chrono::milliseconds max_timeout = std::chrono::hours(24 * 365 * 100);
     std::optional<clock::time_point> deadline =
-        timeout.transform([](auto t) { return clock::now() + t; });
+        timeout.transform([](auto t) { return clock::now() + std::min(t, max_timeout); });
 
     if (done_flag->load(std::memory_order_acquire)) {
         return {};
@@ -512,11 +562,14 @@ result<void> master_device::_try_wait_for(
             if (now >= *deadline) {
                 return error(errc::timeout);
             }
-            ticks = idfxx::chrono::ticks(*deadline - now);
+            ticks = wait_ticks(*deadline - now);
         }
 
         spi_transaction_t* idf_trans = nullptr;
         auto err = spi_device_get_trans_result(_handle, &idf_trans, ticks);
+        if (err == ESP_ERR_TIMEOUT && deadline) {
+            continue;
+        }
         if (err != ESP_OK) {
             return error(err);
         }

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Chris Leishman
 
+#include "bus_mutex.hpp"
+
 #include <idfxx/i2c/master>
 
 #include <bit>
@@ -141,7 +143,7 @@ master_bus::master_bus(
     enum port port,
     quanta::frequency::hertz frequency
 )
-    : _mux(std::make_unique<std::recursive_timed_mutex>())
+    : _mux(std::make_unique<bus_mutex>())
     , _handle(handle)
     , _port(port)
     , _frequency(frequency) {}
@@ -174,16 +176,42 @@ void master_bus::_delete() noexcept {
     }
 }
 
-std::unique_lock<std::recursive_timed_mutex>
+void master_bus::lock() const {
+    if (!_mux) {
+        return;
+    }
+    _mux->lock();
+}
+
+bool master_bus::try_lock() const noexcept {
+    return _try_lock(0);
+}
+
+void master_bus::unlock() const {
+    if (!_mux) {
+        return;
+    }
+    _mux->unlock();
+}
+
+bool master_bus::_try_lock(TickType_t ticks) const {
+    if (!_mux) {
+        return false;
+    }
+    return _mux->try_lock(ticks);
+}
+
+std::unique_lock<master_bus::bus_mutex>
 master_bus::_lock_for(std::chrono::milliseconds timeout) const {
-    std::unique_lock lock(*_mux, std::defer_lock);
     if (timeout.count() < 0) {
         // The driver treats a negative timeout as waiting indefinitely, so the bus lock does too
-        lock.lock();
-    } else {
-        (void)lock.try_lock_for(timeout);
+        return std::unique_lock(*_mux);
     }
-    return lock;
+    // A bus that is free is taken at once, without reading the clock.
+    if (_mux->try_lock(0) || try_lock_for(timeout)) {
+        return std::unique_lock(*_mux, std::adopt_lock);
+    }
+    return std::unique_lock(*_mux, std::defer_lock);
 }
 
 std::vector<uint8_t> master_bus::_scan_devices(std::chrono::milliseconds timeout) const {
