@@ -1,7 +1,7 @@
 idf_component_register(
     SRCS "src/sleep.cpp"
     INCLUDE_DIRS "include"
-    REQUIRES idfxx_core idfxx_gpio esp_hw_support
+    REQUIRES idfxx_core idfxx_gpio esp_driver_gpio esp_hw_support
 )
 
 target_compile_features(${COMPONENT_LIB} PUBLIC cxx_std_23)
