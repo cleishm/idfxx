@@ -3,11 +3,14 @@
 
 #include <idfxx/pwm>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <driver/ledc.h>
 #include <esp_idf_version.h>
 #include <esp_log.h>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -615,6 +618,17 @@ enum channel output::release() noexcept {
     return _channel;
 }
 
+// Returns the fade time in milliseconds that the driver gets. The driver takes the time as an int
+// and multiplies it by the timer frequency in 32 bits. The time is limited so that both fit. The
+// time is at least zero.
+static uint32_t fade_time_ms(const timer& t, std::chrono::milliseconds time) {
+    int64_t max_ms = std::numeric_limits<int>::max();
+    if (const int64_t freq = t.frequency().count(); freq > 0) {
+        max_ms = std::min<int64_t>(max_ms, std::numeric_limits<uint32_t>::max() / freq);
+    }
+    return static_cast<uint32_t>(std::clamp<int64_t>(time.count(), 0, max_ms));
+}
+
 result<void> output::_try_fade_to_pulse_width(
     std::chrono::nanoseconds target_width,
     std::chrono::milliseconds duration,
@@ -640,7 +654,7 @@ result<void> output::_try_fade_to_duty(
         to_ledc(_timer.speed_mode()),
         to_ledc(_channel),
         target_duty,
-        static_cast<uint32_t>(duration.count()),
+        fade_time_ms(_timer, duration),
         static_cast<ledc_fade_mode_t>(std::to_underlying(mode))
     ));
     if (r) {
@@ -743,7 +757,7 @@ result<std::vector<fade_param>> output::_try_fill_multi_fade_params(
         start_duty,
         end_duty,
         linear_phases,
-        static_cast<uint32_t>(max_fade_time.count()),
+        fade_time_ms(_timer, max_fade_time),
         gamma_correction,
         params.size(),
         params.data(),
