@@ -23,6 +23,7 @@
 #include <idfxx/cpu>
 #include <idfxx/error>
 #include <idfxx/memory>
+#include <idfxx/sched>
 
 #include <chrono>
 #include <freertos/FreeRTOS.h>
@@ -49,6 +50,10 @@ namespace idfxx {
  *
  * When exceptions are enabled, an exception thrown by the task function is
  * logged and the task finishes as if the function had returned.
+ *
+ * A join with a timeout or a deadline that does not complete returns after
+ * the timeout or the deadline has passed, not before. A zero or negative
+ * timeout, or a deadline that has passed, checks once without waiting.
  *
  * @note The task function runs in the created task's context, not the caller's context.
  */
@@ -102,6 +107,11 @@ public:
      * @brief Handle for task self-interaction.
      *
      * Provides access to the current task's own state within the task function.
+     *
+     * A wait with a timeout or a deadline that receives no notification returns
+     * after the timeout or the deadline has passed, not before. A zero or
+     * negative timeout, or a deadline that has passed, checks once without
+     * waiting.
      */
     class self {
         friend class task;
@@ -165,7 +175,7 @@ public:
          */
         template<typename Rep, typename Period>
         bool wait_for(const std::chrono::duration<Rep, Period>& timeout) noexcept {
-            return _take(chrono::ticks(timeout)) != 0;
+            return _take_retry(timeout) != 0;
         }
 
         /**
@@ -184,11 +194,7 @@ public:
          */
         template<typename Clock, typename Duration>
         bool wait_until(const std::chrono::time_point<Clock, Duration>& deadline) noexcept {
-            auto remaining = deadline - Clock::now();
-            if (remaining <= decltype(remaining)::zero()) {
-                return _take(0) != 0;
-            }
-            return _take(chrono::ticks(remaining)) != 0;
+            return _take_retry(deadline) != 0;
         }
 
         /**
@@ -221,7 +227,7 @@ public:
          */
         template<typename Rep, typename Period>
         uint32_t take_for(const std::chrono::duration<Rep, Period>& timeout) noexcept {
-            return _take(chrono::ticks(timeout));
+            return _take_retry(timeout);
         }
 
         /**
@@ -241,11 +247,7 @@ public:
          */
         template<typename Clock, typename Duration>
         uint32_t take_until(const std::chrono::time_point<Clock, Duration>& deadline) noexcept {
-            auto remaining = deadline - Clock::now();
-            if (remaining <= decltype(remaining)::zero()) {
-                return _take(0);
-            }
-            return _take(chrono::ticks(remaining));
+            return _take_retry(deadline);
         }
 
         /**
@@ -303,6 +305,29 @@ public:
         [[nodiscard]] TaskHandle_t idf_handle() const noexcept;
 
     private:
+        // Repeats _take(ticks) until it takes notifications, a stop has been requested, or the
+        // timeout or deadline has passed. _take() returns 0 at once when a stop has been
+        // requested, so the stop ends the retries.
+        template<typename Rep, typename Period>
+        uint32_t _take_retry(const std::chrono::duration<Rep, Period>& timeout) noexcept {
+            uint32_t count = 0;
+            retry_for(timeout, [&](TickType_t ticks) {
+                count = _take(ticks);
+                return count != 0 || stop_requested();
+            });
+            return count;
+        }
+
+        template<typename Clock, typename Duration>
+        uint32_t _take_retry(const std::chrono::time_point<Clock, Duration>& deadline) noexcept {
+            uint32_t count = 0;
+            retry_until(deadline, [&](TickType_t ticks) {
+                count = _take(ticks);
+                return count != 0 || stop_requested();
+            });
+            return count;
+        }
+
         uint32_t _take(TickType_t ticks) noexcept;
 
         context* _context;
@@ -790,7 +815,9 @@ public:
      */
     template<typename Rep, typename Period>
     [[nodiscard]] result<void> try_join(const std::chrono::duration<Rep, Period>& timeout) {
-        return _try_join(chrono::ticks(timeout));
+        return idfxx::detail::retry_result(timeout, [this](TickType_t ticks) {
+            return _try_join(ticks);
+        });
     }
 
     /**
@@ -812,11 +839,9 @@ public:
     template<typename Clock, typename Duration>
     [[nodiscard]] result<void>
     try_join_until(const std::chrono::time_point<Clock, Duration>& deadline) {
-        auto remaining = deadline - Clock::now();
-        if (remaining <= decltype(remaining)::zero()) {
-            return _try_join(0);
-        }
-        return _try_join(chrono::ticks(remaining));
+        return idfxx::detail::retry_result(deadline, [this](TickType_t ticks) {
+            return _try_join(ticks);
+        });
     }
 
     // =========================================================================

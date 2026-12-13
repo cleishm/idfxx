@@ -1240,6 +1240,153 @@ TEST_CASE("take_until with a past steady_clock deadline returns at once", "[idfx
     TEST_ASSERT_LESS_OR_EQUAL(2, elapsed.load());
 }
 
+TEST_CASE("wait_for with a short timeout waits until the timeout has passed", "[idfxx][task][notify]") {
+    std::atomic<bool> got{true};
+    std::atomic<bool> long_enough{false};
+    std::atomic<bool> short_enough{false};
+
+    auto t = task::make(task::config{.name = "wait_for_short"}, [&](task::self& self) {
+        bool any = false;
+        bool all_long = true;
+        bool all_short = true;
+        // Timeouts shorter than one tick, and between two ticks
+        for (const auto timeout : {1ms, 5ms, 15ms}) {
+            const auto start = std::chrono::steady_clock::now();
+            any = any || self.wait_for(timeout);
+            const auto elapsed = std::chrono::steady_clock::now() - start;
+            all_long = all_long && elapsed >= timeout;
+            all_short = all_short && elapsed <= timeout + idfxx::chrono::tick_clock::duration{2} + 50ms;
+        }
+        got.store(any);
+        long_enough.store(all_long);
+        short_enough.store(all_short);
+    });
+    TEST_ASSERT_TRUE(t.has_value());
+    TEST_ASSERT_TRUE(t->try_join().has_value());
+
+    TEST_ASSERT_FALSE(got.load());
+    TEST_ASSERT_TRUE(long_enough.load());
+    TEST_ASSERT_TRUE(short_enough.load());
+}
+
+TEST_CASE("take_for with a short timeout waits until the timeout has passed", "[idfxx][task][notify]") {
+    std::atomic<uint32_t> count{99};
+    std::atomic<bool> long_enough{false};
+    std::atomic<bool> short_enough{false};
+
+    auto t = task::make(task::config{.name = "take_for_short"}, [&](task::self& self) {
+        const auto start = std::chrono::steady_clock::now();
+        count.store(self.take_for(5ms));
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        long_enough.store(elapsed >= 5ms);
+        short_enough.store(elapsed <= 5ms + idfxx::chrono::tick_clock::duration{2} + 50ms);
+    });
+    TEST_ASSERT_TRUE(t.has_value());
+    TEST_ASSERT_TRUE(t->try_join().has_value());
+
+    TEST_ASSERT_EQUAL(0, count.load());
+    TEST_ASSERT_TRUE(long_enough.load());
+    TEST_ASSERT_TRUE(short_enough.load());
+}
+
+TEST_CASE("wait_until with a near steady_clock deadline waits until the deadline", "[idfxx][task][notify]") {
+    std::atomic<bool> got{true};
+    std::atomic<bool> long_enough{false};
+
+    auto t = task::make(task::config{.name = "wait_until_near"}, [&](task::self& self) {
+        const auto deadline = std::chrono::steady_clock::now() + 5ms;
+        got.store(self.wait_until(deadline));
+        long_enough.store(std::chrono::steady_clock::now() >= deadline);
+    });
+    TEST_ASSERT_TRUE(t.has_value());
+    TEST_ASSERT_TRUE(t->try_join().has_value());
+
+    TEST_ASSERT_FALSE(got.load());
+    TEST_ASSERT_TRUE(long_enough.load());
+}
+
+TEST_CASE("take_until with a near steady_clock deadline waits until the deadline", "[idfxx][task][notify]") {
+    std::atomic<uint32_t> count{99};
+    std::atomic<bool> long_enough{false};
+
+    auto t = task::make(task::config{.name = "take_until_near"}, [&](task::self& self) {
+        const auto deadline = std::chrono::steady_clock::now() + 5ms;
+        count.store(self.take_until(deadline));
+        long_enough.store(std::chrono::steady_clock::now() >= deadline);
+    });
+    TEST_ASSERT_TRUE(t.has_value());
+    TEST_ASSERT_TRUE(t->try_join().has_value());
+
+    TEST_ASSERT_EQUAL(0, count.load());
+    TEST_ASSERT_TRUE(long_enough.load());
+}
+
+TEST_CASE("wait_for and take_for with a zero timeout return at once", "[idfxx][task][notify]") {
+    std::atomic<bool> got{true};
+    std::atomic<uint32_t> count{99};
+    std::atomic<TickType_t> elapsed{999};
+
+    auto t = task::make(task::config{.name = "wait_for_zero"}, [&](task::self& self) {
+        const auto start = xTaskGetTickCount();
+        got.store(self.wait_for(0ms));
+        count.store(self.take_for(0ms));
+        elapsed.store(xTaskGetTickCount() - start);
+    });
+    TEST_ASSERT_TRUE(t.has_value());
+    TEST_ASSERT_TRUE(t->try_join().has_value());
+
+    TEST_ASSERT_FALSE(got.load());
+    TEST_ASSERT_EQUAL(0, count.load());
+    TEST_ASSERT_LESS_OR_EQUAL(2, elapsed.load());
+}
+
+TEST_CASE("wait_until and take_until with steady_clock::time_point::min() return at once", "[idfxx][task][notify]") {
+    std::atomic<bool> got{true};
+    std::atomic<uint32_t> count{99};
+    std::atomic<TickType_t> elapsed{999};
+
+    auto t = task::make(task::config{.name = "wait_until_min"}, [&](task::self& self) {
+        const auto start = xTaskGetTickCount();
+        got.store(self.wait_until(std::chrono::steady_clock::time_point::min()));
+        count.store(self.take_until(std::chrono::steady_clock::time_point::min()));
+        elapsed.store(xTaskGetTickCount() - start);
+    });
+    TEST_ASSERT_TRUE(t.has_value());
+    TEST_ASSERT_TRUE(t->try_join().has_value());
+
+    TEST_ASSERT_FALSE(got.load());
+    TEST_ASSERT_EQUAL(0, count.load());
+    TEST_ASSERT_LESS_OR_EQUAL(2, elapsed.load());
+}
+
+TEST_CASE("timed waits return at once after a stop request", "[idfxx][task][notify]") {
+    std::atomic<bool> got{true};
+    std::atomic<uint32_t> count{99};
+    std::atomic<TickType_t> elapsed{999};
+
+    auto t = task::make(task::config{.name = "wait_for_stop"}, [&](task::self& self) {
+        while (!self.stop_requested()) {
+            idfxx::delay(1ms);
+        }
+        const auto start = xTaskGetTickCount();
+        bool any = self.wait_for(10s);
+        any = self.wait_until(std::chrono::steady_clock::now() + 10s) || any;
+        uint32_t taken = self.take_for(10s);
+        taken += self.take_until(std::chrono::steady_clock::now() + 10s);
+        elapsed.store(xTaskGetTickCount() - start);
+        got.store(any);
+        count.store(taken);
+    });
+    TEST_ASSERT_TRUE(t.has_value());
+
+    TEST_ASSERT_TRUE(t->request_stop());
+    TEST_ASSERT_TRUE(t->try_join(5s).has_value());
+
+    TEST_ASSERT_FALSE(got.load());
+    TEST_ASSERT_EQUAL(0, count.load());
+    TEST_ASSERT_LESS_OR_EQUAL(2, elapsed.load());
+}
+
 TEST_CASE("destructor wakes a task blocked in wait", "[idfxx][task][notify]") {
     std::atomic<bool> exited{false};
 
@@ -1410,6 +1557,80 @@ TEST_CASE("try_join_until with a past tick_clock deadline returns timeout at onc
     TEST_ASSERT_FALSE(result.has_value());
     TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), result.error().value());
     TEST_ASSERT_LESS_OR_EQUAL(2, elapsed);
+
+    // Clean up
+    TEST_ASSERT_TRUE(t->try_detach().has_value());
+}
+
+TEST_CASE("try_join with a short timeout waits until the timeout has passed", "[idfxx][task]") {
+    auto t = task::make(task::config{.name = "join_short"}, [](task::self&) {
+        idfxx::delay(5000ms);
+    });
+    TEST_ASSERT_TRUE(t.has_value());
+
+    // Timeouts shorter than one tick, and between two ticks
+    for (const auto timeout : {1ms, 5ms, 15ms}) {
+        const auto start = std::chrono::steady_clock::now();
+        auto result = t->try_join(timeout);
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        TEST_ASSERT_FALSE(result.has_value());
+        TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), result.error().value());
+        TEST_ASSERT_TRUE(elapsed >= timeout);
+        TEST_ASSERT_TRUE(elapsed <= timeout + idfxx::chrono::tick_clock::duration{2} + 50ms);
+    }
+
+    // Clean up
+    TEST_ASSERT_TRUE(t->try_detach().has_value());
+}
+
+TEST_CASE("try_join_until with a near steady_clock deadline waits until the deadline", "[idfxx][task]") {
+    auto t = task::make(task::config{.name = "join_near"}, [](task::self&) {
+        idfxx::delay(5000ms);
+    });
+    TEST_ASSERT_TRUE(t.has_value());
+
+    const auto deadline = std::chrono::steady_clock::now() + 5ms;
+    auto result = t->try_join_until(deadline);
+    TEST_ASSERT_FALSE(result.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), result.error().value());
+    TEST_ASSERT_TRUE(std::chrono::steady_clock::now() >= deadline);
+
+    // Clean up
+    TEST_ASSERT_TRUE(t->try_detach().has_value());
+}
+
+TEST_CASE("try_join with a zero timeout returns timeout at once", "[idfxx][task]") {
+    auto t = task::make(task::config{.name = "join_zero"}, [](task::self&) {
+        idfxx::delay(5000ms);
+    });
+    TEST_ASSERT_TRUE(t.has_value());
+
+    const auto start = xTaskGetTickCount();
+    auto result = t->try_join(0ms);
+    const auto elapsed = xTaskGetTickCount() - start;
+    TEST_ASSERT_FALSE(result.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), result.error().value());
+    TEST_ASSERT_LESS_OR_EQUAL(2, elapsed);
+
+    // Clean up
+    TEST_ASSERT_TRUE(t->try_detach().has_value());
+}
+
+TEST_CASE("try_join_until with a passed steady_clock deadline returns timeout at once", "[idfxx][task]") {
+    auto t = task::make(task::config{.name = "join_past_std"}, [](task::self&) {
+        idfxx::delay(5000ms);
+    });
+    TEST_ASSERT_TRUE(t.has_value());
+
+    using std::chrono::steady_clock;
+    for (const auto deadline : {steady_clock::now() - 100ms, steady_clock::time_point::min()}) {
+        const auto start = xTaskGetTickCount();
+        auto result = t->try_join_until(deadline);
+        const auto elapsed = xTaskGetTickCount() - start;
+        TEST_ASSERT_FALSE(result.has_value());
+        TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), result.error().value());
+        TEST_ASSERT_LESS_OR_EQUAL(2, elapsed);
+    }
 
     // Clean up
     TEST_ASSERT_TRUE(t->try_detach().has_value());
