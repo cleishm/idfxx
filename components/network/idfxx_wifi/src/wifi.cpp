@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Chris Leishman
 
+#include <idfxx/detail/cv_wait.hpp>
+#include <idfxx/sched>
 #include <idfxx/wifi>
 
 #include <algorithm>
@@ -773,12 +775,7 @@ result<net::ipv4_info> try_connect(std::chrono::milliseconds timeout) {
         }
     }
 
-    // Clamp the timeout, so that the deadline does not overflow
-    const auto now = std::chrono::steady_clock::now();
-    const auto max_timeout = std::chrono::floor<std::chrono::milliseconds>(
-        std::chrono::steady_clock::time_point::max() - now
-    );
-    const auto deadline = now + std::min(timeout, max_timeout);
+    const auto deadline = idfxx::detail::deadline_after(timeout);
 
     std::unique_lock lock(w.mutex);
     const auto generation = w.generation;
@@ -812,11 +809,10 @@ result<net::ipv4_info> try_connect(std::chrono::milliseconds timeout) {
     // A single attempt can fail although a later attempt succeeds. The disconnect reason does not
     // tell such a failure from a wrong password, so try again after each disconnect until the
     // deadline.
+    const auto woken = [&] { return a->ip || a->disconnected || w.generation != generation; };
     std::optional<disconnect_reason> last_reason;
     while (true) {
-        const bool woke = w.cv.wait_until(lock, deadline, [&] {
-            return a->ip || a->disconnected || w.generation != generation;
-        });
+        const bool woke = idfxx::detail::cv_wait_until(w.cv, lock, deadline, woken);
         if (w.generation != generation) {
             ESP_LOGD(TAG, "Stopped waiting for an address: %s", esp_err_to_name(w.ended_with));
             return wifi_error(w.ended_with);
