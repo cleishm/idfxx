@@ -1,4 +1,4 @@
-version: "4.0.1"
+version: "4.0.2"
 description: "STMPE610 resistive touch controller driver"
 url: "https://github.com/cleishm/idfxx/tree/main/components/displays/idfxx_lcd_touch_stmpe610"
 repository: "https://github.com/cleishm/idfxx.git"
@@ -6,15 +6,15 @@ license: "Apache-2.0"
 dependencies:
   idf: ">=5.5"
   cleishm/idfxx_core:
-    version: "^1.4.0"
+    version: "^2.0.0"
     public: true
     override_path: ../../core/idfxx_core
   cleishm/idfxx_panel_io:
-    version: "^3.0.1"
+    version: "^3.0.2"
     public: true
     override_path: ../../displays/idfxx_panel_io
   cleishm/idfxx_lcd_touch:
-    version: "^3.0.2"
+    version: "^3.0.3"
     public: true
     override_path: ../../displays/idfxx_lcd_touch
   espressif/esp_lcd_touch_stmpe610:

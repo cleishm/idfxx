@@ -1174,6 +1174,72 @@ TEST_CASE("take_for returns count on notification", "[idfxx][task][notify]") {
     TEST_ASSERT_GREATER_OR_EQUAL(1, count.load());
 }
 
+TEST_CASE("wait_until with a past tick_clock deadline returns at once", "[idfxx][task][notify]") {
+    std::atomic<bool> got{true};
+    std::atomic<TickType_t> elapsed{999};
+
+    auto t = task::make(task::config{.name = "wait_until_tick"}, [&](task::self& self) {
+        const auto start = xTaskGetTickCount();
+        auto past = idfxx::chrono::tick_clock::now() - idfxx::chrono::tick_clock::duration{5};
+        got.store(self.wait_until(past));
+        elapsed.store(xTaskGetTickCount() - start);
+    });
+    TEST_ASSERT_TRUE(t.has_value());
+    TEST_ASSERT_TRUE(t->try_join().has_value());
+
+    TEST_ASSERT_FALSE(got.load());
+    TEST_ASSERT_LESS_OR_EQUAL(2, elapsed.load());
+}
+
+TEST_CASE("wait_until with a past steady_clock deadline returns at once", "[idfxx][task][notify]") {
+    std::atomic<bool> got{true};
+    std::atomic<TickType_t> elapsed{999};
+
+    auto t = task::make(task::config{.name = "wait_until_steady"}, [&](task::self& self) {
+        const auto start = xTaskGetTickCount();
+        got.store(self.wait_until(std::chrono::steady_clock::now() - 100ms));
+        elapsed.store(xTaskGetTickCount() - start);
+    });
+    TEST_ASSERT_TRUE(t.has_value());
+    TEST_ASSERT_TRUE(t->try_join().has_value());
+
+    TEST_ASSERT_FALSE(got.load());
+    TEST_ASSERT_LESS_OR_EQUAL(2, elapsed.load());
+}
+
+TEST_CASE("take_until with a past tick_clock deadline returns at once", "[idfxx][task][notify]") {
+    std::atomic<uint32_t> count{99};
+    std::atomic<TickType_t> elapsed{999};
+
+    auto t = task::make(task::config{.name = "take_until_tick"}, [&](task::self& self) {
+        const auto start = xTaskGetTickCount();
+        auto past = idfxx::chrono::tick_clock::now() - idfxx::chrono::tick_clock::duration{5};
+        count.store(self.take_until(past));
+        elapsed.store(xTaskGetTickCount() - start);
+    });
+    TEST_ASSERT_TRUE(t.has_value());
+    TEST_ASSERT_TRUE(t->try_join().has_value());
+
+    TEST_ASSERT_EQUAL(0, count.load());
+    TEST_ASSERT_LESS_OR_EQUAL(2, elapsed.load());
+}
+
+TEST_CASE("take_until with a past steady_clock deadline returns at once", "[idfxx][task][notify]") {
+    std::atomic<uint32_t> count{99};
+    std::atomic<TickType_t> elapsed{999};
+
+    auto t = task::make(task::config{.name = "take_until_steady"}, [&](task::self& self) {
+        const auto start = xTaskGetTickCount();
+        count.store(self.take_until(std::chrono::steady_clock::now() - 100ms));
+        elapsed.store(xTaskGetTickCount() - start);
+    });
+    TEST_ASSERT_TRUE(t.has_value());
+    TEST_ASSERT_TRUE(t->try_join().has_value());
+
+    TEST_ASSERT_EQUAL(0, count.load());
+    TEST_ASSERT_LESS_OR_EQUAL(2, elapsed.load());
+}
+
 TEST_CASE("destructor wakes a task blocked in wait", "[idfxx][task][notify]") {
     std::atomic<bool> exited{false};
 
@@ -1324,6 +1390,26 @@ TEST_CASE("try_join_until with past deadline returns timeout", "[idfxx][task]") 
     auto result = t->try_join_until(deadline);
     TEST_ASSERT_FALSE(result.has_value());
     TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), result.error().value());
+
+    // Clean up
+    TEST_ASSERT_TRUE(t->try_detach().has_value());
+}
+
+TEST_CASE("try_join_until with a past tick_clock deadline returns timeout at once", "[idfxx][task]") {
+    auto t = task::make(task::config{.name = "join_past_tick"}, [](task::self&) {
+        idfxx::delay(5000ms);
+    });
+    TEST_ASSERT_TRUE(t.has_value());
+
+    idfxx::delay(20ms);
+
+    const auto start = xTaskGetTickCount();
+    auto deadline = idfxx::chrono::tick_clock::now() - idfxx::chrono::tick_clock::duration{5};
+    auto result = t->try_join_until(deadline);
+    const auto elapsed = xTaskGetTickCount() - start;
+    TEST_ASSERT_FALSE(result.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), result.error().value());
+    TEST_ASSERT_LESS_OR_EQUAL(2, elapsed);
 
     // Clean up
     TEST_ASSERT_TRUE(t->try_detach().has_value());

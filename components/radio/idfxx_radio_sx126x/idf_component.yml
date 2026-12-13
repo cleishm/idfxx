@@ -6,7 +6,7 @@ license: "Apache-2.0"
 dependencies:
   idf: ">=5.5"
   cleishm/idfxx_core:
-    version: "^1.4.0"
+    version: "^2.0.0"
     public: true
     override_path: ../../core/idfxx_core
   cleishm/idfxx_radio:
@@ -14,19 +14,19 @@ dependencies:
     public: true
     override_path: ../../radio/idfxx_radio
   cleishm/idfxx_spi:
-    version: "^3.0.1"
+    version: "^3.0.2"
     public: true
     override_path: ../../peripherals/idfxx_spi
   cleishm/idfxx_gpio:
-    version: "^1.1.2"
+    version: "^1.1.3"
     public: true
     override_path: ../../peripherals/idfxx_gpio
   cleishm/idfxx_task:
-    version: "^3.0.0"
+    version: "^3.0.1"
     public: false
     override_path: ../../system/idfxx_task
   cleishm/idfxx_event_group:
-    version: "^1.0.4"
+    version: "^1.0.5"
     public: false
     override_path: ../../system/idfxx_event_group
   cleishm/quanta:

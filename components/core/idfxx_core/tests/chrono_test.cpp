@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <esp_attr.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <type_traits>
 #include <utility>
 
@@ -36,6 +37,38 @@ static_assert(ticks(std::chrono::milliseconds(0)) == 0);
 static_assert(std::is_same_v<decltype(ticks(1ms)), TickType_t>);
 static_assert(std::is_same_v<decltype(ticks(1s)), TickType_t>);
 static_assert(std::is_same_v<decltype(ticks(std::chrono::microseconds(1))), TickType_t>);
+
+// ticks() gives 0 for a zero or negative duration
+static_assert(ticks(-1ms) == 0);
+static_assert(ticks(-1s) == 0);
+static_assert(ticks(std::chrono::milliseconds::min()) == 0);
+static_assert(ticks(std::chrono::seconds::min()) == 0);
+static_assert(ticks(0s) == 0);
+static_assert(ticks(std::chrono::duration<double>(-0.5)) == 0);
+
+// ticks() rounds up to whole milliseconds, then down to whole ticks
+static_assert(ticks(std::chrono::microseconds(1)) == ticks(1ms));
+static_assert(ticks(1000ms) == configTICK_RATE_HZ);
+static_assert(ticks(1s) == configTICK_RATE_HZ);
+
+// ticks() gives portMAX_DELAY - 1 for a duration longer than the longest finite wait
+static_assert(ticks(24h * 365 * 10) == portMAX_DELAY - 1); // ten years: over the limit at 100 Hz and up
+static_assert(ticks(std::chrono::milliseconds::max()) == portMAX_DELAY - 1);
+static_assert(ticks(std::chrono::seconds::max()) == portMAX_DELAY - 1);
+static_assert(ticks(std::chrono::hours::max()) == portMAX_DELAY - 1);
+static_assert(ticks(std::chrono::duration<uint32_t, std::ratio<60>>(UINT32_MAX)) == portMAX_DELAY - 1);
+static_assert(ticks(std::chrono::minutes(2)) == configTICK_RATE_HZ * 120);
+static_assert(ticks(std::chrono::nanoseconds::max()) < portMAX_DELAY);
+static_assert(ticks(std::chrono::duration<uint64_t, std::milli>(UINT64_MAX)) == portMAX_DELAY - 1);
+static_assert(
+    ticks(std::chrono::duration<uint64_t, std::milli>(uint64_t{INT64_MAX} + 5)) == portMAX_DELAY - 1
+);
+static_assert(ticks(std::chrono::duration<uint64_t, std::micro>(UINT64_MAX)) == portMAX_DELAY - 1);
+
+// ticks() accepts floating-point durations
+static_assert(ticks(std::chrono::duration<double>(1.5)) == configTICK_RATE_HZ * 3 / 2);
+static_assert(ticks(std::chrono::duration<float, std::milli>(0.5f)) == ticks(1ms));
+static_assert(ticks(std::chrono::duration<double>(1e30)) == portMAX_DELAY - 1);
 
 // =============================================================================
 // Runtime tests (Unity TEST_CASE)
@@ -123,6 +156,10 @@ TEST_CASE("ticks() with hours", "[idfxx][chrono]") {
 // Both clocks satisfy the C++20 Clock requirements
 static_assert(std::chrono::is_clock_v<tick_clock>);
 static_assert(std::chrono::is_clock_v<rtc_clock>);
+
+// tick_clock counts in a signed 64-bit rep, so a deadline that has passed gives a negative difference
+static_assert(std::is_same_v<tick_clock::rep, int64_t>);
+static_assert(std::is_signed_v<decltype(tick_clock::now() - tick_clock::now())::rep>);
 
 // rtc_clock counts microseconds in a signed 64-bit representation
 static_assert(std::is_same_v<rtc_clock::duration, std::chrono::microseconds>);
@@ -229,3 +266,27 @@ TEST_CASE("set_system_time() sets system_clock", "[idfxx][chrono]") {
     TEST_ASSERT_INT32_WITHIN(1000, 0, diff_ms);
 }
 #endif
+
+TEST_CASE("tick_clock::now() low 32 bits equal the tick count", "[idfxx][chrono]") {
+    const TickType_t before = xTaskGetTickCount();
+    const auto count = tick_clock::now().time_since_epoch().count();
+    const TickType_t after = xTaskGetTickCount();
+
+    const auto low = static_cast<uint32_t>(count);
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(before, low);
+    TEST_ASSERT_LESS_OR_EQUAL_UINT32(after, low);
+}
+
+TEST_CASE("tick_clock::now() advances across a delay", "[idfxx][chrono]") {
+    const auto before = tick_clock::now();
+    vTaskDelay(2);
+    const auto after = tick_clock::now();
+
+    TEST_ASSERT_TRUE(after > before);
+    TEST_ASSERT_TRUE(after - before >= tick_clock::duration{1});
+}
+
+TEST_CASE("tick_clock deadline in the past gives a negative difference", "[idfxx][chrono]") {
+    const auto past = tick_clock::now() - tick_clock::duration{5};
+    TEST_ASSERT_TRUE(past - tick_clock::now() < tick_clock::duration::zero());
+}

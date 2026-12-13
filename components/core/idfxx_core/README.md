@@ -142,11 +142,11 @@ while (busy_pin.get_level() == idfxx::gpio::level::high) {
 }
 
 // Drift-free periodic loop
-auto next = idfxx::chrono::tick_clock::now();
+auto next = idfxx::chrono::tick_clock::now() + 100ms;
 while (true) {
-    do_work();
-    next += 100ms;
     idfxx::delay_until(next);
+    next += 100ms;
+    do_work();
 }
 ```
 
@@ -375,7 +375,8 @@ be moved out with `std::move(cfg.callback).get()`.
 
 - `picoseconds` - `std::chrono::duration` with picosecond resolution
 - `ticks(duration)` - Convert `std::chrono::duration` to `TickType_t`
-- `tick_clock` - `std::chrono` clock over the FreeRTOS tick count
+- `tick_clock` - `std::chrono` clock over the FreeRTOS tick count, with a signed 64-bit count that
+  continues past the 32-bit wrap
 - `rtc_clock` - `std::chrono` clock over the RTC timer: microsecond resolution, counts from
   power-on, keeps running through deep sleep and resets
 - `set_system_time(time_point)` / `try_set_system_time(time_point)` - Set the system wall-clock time
@@ -385,7 +386,8 @@ be moved out with `std::move(cfg.callback).get()`.
 
 - `delay(duration)` - Delay for at least `duration`. Sub-tick durations busy-wait, and longer ones
   block
-- `delay_until(time_point)` - Delay until a time point (drift-free periodic loops)
+- `delay_until(time_point)` - Delay until a time point (drift-free periodic loops). A
+  `tick_clock` time point wakes on its tick, without a busy-wait
 - `delay(next_tick)` - Block until the next scheduler tick. Use it as the back-off in polling loops
 - `yield()` - Hand the CPU to ready tasks of equal priority without blocking
 - `yield_from_isr(woken)` - Request a context switch at the end of an ISR

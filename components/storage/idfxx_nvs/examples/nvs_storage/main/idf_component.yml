@@ -1,10 +1,10 @@
 dependencies:
   cleishm/idfxx_core:
-    version: "^1.4.0"
+    version: "^2.0.0"
     override_path: ../../../../../core/idfxx_core
   cleishm/idfxx_nvs:
-    version: "^2.1.0"
+    version: "^2.1.1"
     override_path: ../../..
   cleishm/idfxx_log:
-    version: "^1.1.0"
+    version: "^1.1.1"
     override_path: ../../../../../core/idfxx_log

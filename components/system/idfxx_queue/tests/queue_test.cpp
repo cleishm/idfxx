@@ -10,6 +10,8 @@
 #include <atomic>
 #include <chrono>
 #include <esp_heap_caps.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <idfxx/chrono>
 #include <idfxx/memory>
 #include <idfxx/sched>
@@ -143,6 +145,19 @@ TEST_CASE("queue receive from empty queue times out", "[idfxx][queue]") {
     auto recv_result = q.try_receive(10ms);
     TEST_ASSERT_FALSE(recv_result.has_value());
     TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), recv_result.error().value());
+}
+
+TEST_CASE("queue receive with a negative timeout returns at once", "[idfxx][queue]") {
+    auto result = queue<int>::make(1);
+    TEST_ASSERT_TRUE(result.has_value());
+    auto& q = *result;
+
+    const auto start = xTaskGetTickCount();
+    auto recv_result = q.try_receive(-1s);
+    const auto elapsed = xTaskGetTickCount() - start;
+    TEST_ASSERT_FALSE(recv_result.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), recv_result.error().value());
+    TEST_ASSERT_LESS_OR_EQUAL(2, elapsed);
 }
 
 TEST_CASE("queue send and receive struct type", "[idfxx][queue]") {
@@ -511,6 +526,64 @@ TEST_CASE("queue::make with spiram storage", "[idfxx][queue]") {
 // =============================================================================
 // Deadline-based operation tests
 // =============================================================================
+
+TEST_CASE("queue send_until with a past tick_clock deadline returns at once", "[idfxx][queue]") {
+    auto result = queue<int>::make(1);
+    TEST_ASSERT_TRUE(result.has_value());
+    auto& q = *result;
+    TEST_ASSERT_TRUE(q.try_send(1).has_value());
+
+    const auto start = xTaskGetTickCount();
+    auto past = chrono::tick_clock::now() - chrono::tick_clock::duration{5};
+    auto op_result = q.try_send_until(2, past);
+    const auto elapsed = xTaskGetTickCount() - start;
+    TEST_ASSERT_FALSE(op_result.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), op_result.error().value());
+    TEST_ASSERT_LESS_OR_EQUAL(2, elapsed);
+}
+
+TEST_CASE("queue send_to_front_until with a past tick_clock deadline returns at once", "[idfxx][queue]") {
+    auto result = queue<int>::make(1);
+    TEST_ASSERT_TRUE(result.has_value());
+    auto& q = *result;
+    TEST_ASSERT_TRUE(q.try_send(1).has_value());
+
+    const auto start = xTaskGetTickCount();
+    auto past = chrono::tick_clock::now() - chrono::tick_clock::duration{5};
+    auto op_result = q.try_send_to_front_until(2, past);
+    const auto elapsed = xTaskGetTickCount() - start;
+    TEST_ASSERT_FALSE(op_result.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), op_result.error().value());
+    TEST_ASSERT_LESS_OR_EQUAL(2, elapsed);
+}
+
+TEST_CASE("queue receive_until with a past tick_clock deadline returns at once", "[idfxx][queue]") {
+    auto result = queue<int>::make(1);
+    TEST_ASSERT_TRUE(result.has_value());
+    auto& q = *result;
+
+    const auto start = xTaskGetTickCount();
+    auto past = chrono::tick_clock::now() - chrono::tick_clock::duration{5};
+    auto op_result = q.try_receive_until(past);
+    const auto elapsed = xTaskGetTickCount() - start;
+    TEST_ASSERT_FALSE(op_result.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), op_result.error().value());
+    TEST_ASSERT_LESS_OR_EQUAL(2, elapsed);
+}
+
+TEST_CASE("queue peek_until with a past tick_clock deadline returns at once", "[idfxx][queue]") {
+    auto result = queue<int>::make(1);
+    TEST_ASSERT_TRUE(result.has_value());
+    auto& q = *result;
+
+    const auto start = xTaskGetTickCount();
+    auto past = chrono::tick_clock::now() - chrono::tick_clock::duration{5};
+    auto op_result = q.try_peek_until(past);
+    const auto elapsed = xTaskGetTickCount() - start;
+    TEST_ASSERT_FALSE(op_result.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), op_result.error().value());
+    TEST_ASSERT_LESS_OR_EQUAL(2, elapsed);
+}
 
 TEST_CASE("try_send_until with future deadline succeeds", "[idfxx][queue]") {
     auto result = queue<int>::make(5);
