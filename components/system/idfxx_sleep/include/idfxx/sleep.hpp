@@ -121,11 +121,33 @@ struct gpio_wake {
  * Works in both light and deep sleep. The RTC peripherals are kept powered
  * while sleeping. Reported as @ref wakeup_source::ext0.
  *
+ * @note Arming the source sets the internal pulls of the pin. By default, the
+ *       pin is pulled toward its idle level: pulled up when a low level
+ *       triggers the wake, and pulled down when a high level triggers it. Set
+ *       `pull` to `idfxx::gpio::pull_mode::floating` to leave the pin without
+ *       a pull, for example when an external circuit drives it both high and
+ *       low.
+ * @note The pulls that arming sets replace the reset-default pulls of the
+ *       chip. On the ESP32-S3, these are a pull-down on GPIO0, 2, 4 and 5, and
+ *       a pull-up on GPIO1, 3 and 6. On the original ESP32, arming sets the
+ *       same pulls that `idfxx::gpio` sets. As a result, arming replaces a pull
+ *       that was set through `idfxx::gpio`.
+ * @note Some pins have no internal pulls (GPIO34 to GPIO39 on the original
+ *       ESP32). By default, arming leaves these pins without a pull. Arming
+ *       with an explicit pull other than `floating` on such a pin fails.
+ * @note Arming the source releases the hold of the pin before it sets the
+ *       pulls.
  * @note Only available on chips with EXT0 wake-up support (`SOC_PM_SUPPORT_EXT0_WAKEUP`).
  */
 struct ext0_wake {
-    idfxx::gpio pin;          ///< The pin to wake on. It must be RTC-capable.
-    idfxx::gpio::level level; ///< The level that triggers the wake.
+    /// The pin to wake on. It must be RTC-capable.
+    idfxx::gpio pin;
+    /// The level that triggers the wake.
+    idfxx::gpio::level level;
+    /// The internal pull of the pin while sleeping. When empty, the pin is
+    /// pulled toward its idle level: pulled up when `level` is low, and pulled
+    /// down when `level` is high.
+    std::optional<idfxx::gpio::pull_mode> pull = std::nullopt;
 };
 #endif // SOC_PM_SUPPORT_EXT0_WAKEUP
 
@@ -178,14 +200,32 @@ enum class ext1_mode : int {
  * Works in both light and deep sleep. Reported as @ref wakeup_source::ext1.
  * The triggering pins are available from @ref ext1_wakeup_status.
  *
- * @note Floating pins need a pull resistor (external, or an RTC pull held
- *       across sleep) to avoid spurious wakes.
+ * @note Arming the source sets the internal pulls of the pins. By default, the
+ *       pins are pulled toward their idle level: pulled up when a low level
+ *       triggers the wake, and pulled down when a high level triggers it. Pass
+ *       `idfxx::gpio::pull_mode::floating` to leave the pins without a pull,
+ *       for example when an external circuit drives them both high and low.
+ * @note The pulls that arming sets replace the reset-default pulls of the
+ *       chip. On the ESP32-S3, these are a pull-down on GPIO0, 2, 4 and 5, and
+ *       a pull-up on GPIO1, 3 and 6. On the original ESP32 and the ESP32-H2,
+ *       arming sets the same pulls that `idfxx::gpio` sets. As a result,
+ *       arming replaces a pull that was set through `idfxx::gpio`.
+ * @note Some pins have no internal pulls (GPIO34 to GPIO39 on the original
+ *       ESP32). By default, arming leaves these pins without a pull. Arming
+ *       with an explicit pull other than `floating` on such a pin fails.
+ * @note While sleeping, the chip can hold the state of the pins. Arming the
+ *       source releases that hold before it sets the pulls. When a light-sleep
+ *       call disarms the source on return, it also releases the hold. The
+ *       pulls stay set.
  * @note Only available on chips with EXT1 wake-up support (`SOC_PM_SUPPORT_EXT1_WAKEUP`).
  */
 class ext1_wake {
 public:
     /**
      * @brief Specifies an EXT1 wake on a set of pins.
+     *
+     * While sleeping, the pins are pulled toward their idle level: pulled up
+     * for a low trigger, and pulled down for @ref ext1_mode::any_high.
      *
      * @param pins The pins to wake on. Each must be RTC-capable and
      *             connected, or arming the specification fails.
@@ -196,7 +236,30 @@ public:
         , _mode(mode) {}
 
     /**
+     * @brief Specifies an EXT1 wake on a set of pins, with the pull of the
+     *        pins while sleeping.
+     *
+     * @param pins The pins to wake on. Each must be RTC-capable and
+     *             connected, or arming the specification fails.
+     * @param mode Whether high or low levels trigger the wake.
+     * @param pull The internal pull of the pins while sleeping. Use
+     *             `idfxx::gpio::pull_mode::floating` to leave the pins without
+     *             a pull.
+     */
+    constexpr ext1_wake(
+        std::initializer_list<idfxx::gpio> pins,
+        enum ext1_mode mode,
+        idfxx::gpio::pull_mode pull
+    ) noexcept
+        : _pin_mask(detail::pin_mask_of(pins))
+        , _mode(mode)
+        , _pull(pull) {}
+
+    /**
      * @brief Specifies an EXT1 wake on a mask of pins.
+     *
+     * While sleeping, the pins are pulled toward their idle level: pulled up
+     * for a low trigger, and pulled down for @ref ext1_mode::any_high.
      *
      * @param pin_mask Bit mask of GPIO numbers to wake on (bit n selects
      *                 GPIO n). Every selected pin must be RTC-capable.
@@ -206,15 +269,46 @@ public:
         : _pin_mask(pin_mask)
         , _mode(mode) {}
 
+    /**
+     * @brief Specifies an EXT1 wake on a mask of pins, with the pull of the
+     *        pins while sleeping.
+     *
+     * @param pin_mask Bit mask of GPIO numbers to wake on (bit n selects
+     *                 GPIO n). Every selected pin must be RTC-capable.
+     * @param mode     Whether high or low levels trigger the wake.
+     * @param pull     The internal pull of the pins while sleeping. Use
+     *                 `idfxx::gpio::pull_mode::floating` to leave the pins
+     *                 without a pull.
+     */
+    constexpr ext1_wake(
+        uint64_t pin_mask,
+        enum ext1_mode mode,
+        idfxx::gpio::pull_mode pull
+    ) noexcept
+        : _pin_mask(pin_mask)
+        , _mode(mode)
+        , _pull(pull) {}
+
     /// @brief Bit mask of GPIO numbers to wake on.
     [[nodiscard]] constexpr uint64_t pin_mask() const noexcept { return _pin_mask; }
 
     /// @brief Whether high or low levels trigger the wake.
     [[nodiscard]] constexpr enum ext1_mode mode() const noexcept { return _mode; }
 
+    /**
+     * @brief The internal pull of the pins while sleeping.
+     *
+     * @return The pull, or `std::nullopt` when the pins are pulled toward their
+     *         idle level.
+     */
+    [[nodiscard]] constexpr std::optional<idfxx::gpio::pull_mode> pull() const noexcept {
+        return _pull;
+    }
+
 private:
     uint64_t _pin_mask;
     enum ext1_mode _mode;
+    std::optional<idfxx::gpio::pull_mode> _pull;
 };
 #endif // SOC_PM_SUPPORT_EXT1_WAKEUP
 
@@ -408,6 +502,13 @@ template<wake_spec... Sources>
  * @return The source that woke the chip.
  *
  * @note At least one wake-up source must be armed, or sleep is rejected.
+ * @note A short timer can fail in two ways. When the duration, minus the
+ *       estimated time to enter and leave sleep, is shorter than the chip's
+ *       minimum sleep time, the call fails with idfxx::errc::invalid_arg. When
+ *       the estimate is too low, the timer expires before sleep is entered,
+ *       and sleep is rejected with idfxx::errc::invalid_state. The estimate is
+ *       least accurate for the first light sleep after boot, which can reject a
+ *       10 ms timer.
  * @note With ESP-IDF 6.1 or later, sleep is also rejected when the calling
  *       task's stack is in PSRAM. Call from a task whose stack is in internal
  *       RAM.
@@ -450,14 +551,22 @@ template<wake_spec... Sources>
  * @param sources The sources that may wake the chip.
  * @return The source that woke the chip, or an error.
  * @retval idfxx::errc::invalid_arg if a source is invalid (e.g. an
- *         unconnected pin, a negative duration, or a timer too short to
- *         enter sleep at all).
+ *         unconnected pin, a pull on a pin without internal pulls, a negative
+ *         duration, or a timer too short to enter sleep at all).
  * @retval idfxx::errc::invalid_state if sleep was rejected (e.g. a wake-up
- *         source triggered before sleep was entered).
+ *         source triggered before sleep was entered, or a short timer expired
+ *         before sleep was entered).
  * @retval idfxx::errc::not_allowed if the calling task's stack is in PSRAM
  *         (ESP-IDF 6.1 or later).
  *
  * @note At least one wake-up source must be armed, or sleep is rejected.
+ * @note A short timer can fail in two ways. When the duration, minus the
+ *       estimated time to enter and leave sleep, is shorter than the chip's
+ *       minimum sleep time, the call fails with idfxx::errc::invalid_arg. When
+ *       the estimate is too low, the timer expires before sleep is entered,
+ *       and sleep is rejected with idfxx::errc::invalid_state. The estimate is
+ *       least accurate for the first light sleep after boot, which can reject a
+ *       10 ms timer.
  * @note With ESP-IDF 6.1 or later, sleep is rejected when the calling task's
  *       stack is in PSRAM. Call from a task whose stack is in internal RAM.
  */
@@ -484,6 +593,13 @@ template<wake_spec... Sources>
  * @return The source that woke the chip (normally
  *         @ref wakeup_source::timer).
  *
+ * @note A short timer can fail in two ways. When the duration, minus the
+ *       estimated time to enter and leave sleep, is shorter than the chip's
+ *       minimum sleep time, the call fails with idfxx::errc::invalid_arg. When
+ *       the estimate is too low, the timer expires before sleep is entered,
+ *       and sleep is rejected with idfxx::errc::invalid_state. The estimate is
+ *       least accurate for the first light sleep after boot, which can reject a
+ *       10 ms timer.
  * @note With ESP-IDF 6.1 or later, sleep is also rejected when the calling
  *       task's stack is in PSRAM. Call from a task whose stack is in internal
  *       RAM.
@@ -506,10 +622,18 @@ template<wake_spec... Sources>
  * @retval idfxx::errc::invalid_arg if the duration is negative or too short
  *         to enter sleep at all.
  * @retval idfxx::errc::invalid_state if sleep was rejected (e.g. a wake-up
- *         source triggered before sleep was entered).
+ *         source triggered before sleep was entered, or a short timer expired
+ *         before sleep was entered).
  * @retval idfxx::errc::not_allowed if the calling task's stack is in PSRAM
  *         (ESP-IDF 6.1 or later).
  *
+ * @note A short timer can fail in two ways. When the duration, minus the
+ *       estimated time to enter and leave sleep, is shorter than the chip's
+ *       minimum sleep time, the call fails with idfxx::errc::invalid_arg. When
+ *       the estimate is too low, the timer expires before sleep is entered,
+ *       and sleep is rejected with idfxx::errc::invalid_state. The estimate is
+ *       least accurate for the first light sleep after boot, which can reject a
+ *       10 ms timer.
  * @note With ESP-IDF 6.1 or later, sleep is rejected when the calling task's
  *       stack is in PSRAM. Call from a task whose stack is in internal RAM.
  */
@@ -567,8 +691,8 @@ template<wake_spec First, wake_spec... Rest>
  * @param rest  Additional sources that may wake the chip.
  * @return The error that prevented entering sleep.
  * @retval idfxx::errc::invalid_arg if a source is invalid (e.g. an
- *         unconnected pin or a pin that cannot wake the chip from deep
- *         sleep).
+ *         unconnected pin, a pin that cannot wake the chip from deep sleep,
+ *         or a pull on a pin without internal pulls).
  * @retval idfxx::errc::not_allowed if the calling task's stack is in PSRAM
  *         (ESP-IDF 6.1 or later).
  *
@@ -715,7 +839,8 @@ void enable_wakeup(const Source& source) {
  *
  * @return Success, or an error.
  * @retval idfxx::errc::invalid_arg if the source is invalid (e.g. an
- *         unconnected pin or a negative duration).
+ *         unconnected pin, a pull on a pin without internal pulls, or a
+ *         negative duration).
  */
 template<wake_spec Source>
 [[nodiscard]] result<void> try_enable_wakeup(const Source& source) {

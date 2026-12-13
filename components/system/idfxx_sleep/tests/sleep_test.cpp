@@ -4,14 +4,25 @@
 // Unit tests for idfxx sleep
 // Uses ESP-IDF Unity test framework with compile-time static_asserts
 
+#include "test_cleanup.hpp"
+
 #include <idfxx/sleep>
 #include <unity.h>
 
+#include <array>
 #include <chrono>
+#include <driver/rtc_io.h>
 #include <esp_idf_version.h>
 #include <esp_sleep.h>
 #include <string>
 #include <utility>
+
+#if SOC_RTCIO_INPUT_OUTPUT_SUPPORTED
+#include <hal/rtc_io_ll.h>
+#endif
+#if CONFIG_IDF_TARGET_ESP32S3
+#include <soc/rtc_cntl_reg.h>
+#endif
 
 using namespace idfxx;
 using namespace std::chrono_literals;
@@ -77,6 +88,30 @@ static_assert(sleep::wake_spec<sleep::deep_sleep_gpio_wake>);
 static_assert(!sleep::wake_spec<int>);
 static_assert(!sleep::wake_spec<sleep::wakeup_source>);
 
+#if SOC_PM_SUPPORT_EXT0_WAKEUP
+// An EXT0 wake without a pull pulls its pin toward the idle level
+static_assert(!sleep::ext0_wake{gpio_2, gpio::level::low}.pull.has_value());
+static_assert(sleep::ext0_wake{gpio_2, gpio::level::low, gpio::pull_mode::floating}.pull == gpio::pull_mode::floating);
+#endif
+
+#if SOC_PM_SUPPORT_EXT1_WAKEUP
+// An EXT1 wake without a pull pulls its pins toward the idle level. An explicit pull is kept.
+static_assert(!sleep::ext1_wake{{gpio_2}, sleep::ext1_mode::any_high}.pull().has_value());
+static_assert(!sleep::ext1_wake{uint64_t{1} << 2, sleep::ext1_mode::any_high}.pull().has_value());
+static_assert(
+    sleep::ext1_wake{{gpio_2}, sleep::ext1_mode::any_high, gpio::pull_mode::floating}.pull()
+    == gpio::pull_mode::floating
+);
+static_assert(
+    sleep::ext1_wake{uint64_t{1} << 2, sleep::ext1_mode::any_high, gpio::pull_mode::pullup}.pull()
+    == gpio::pull_mode::pullup
+);
+static_assert(
+    sleep::ext1_wake{uint64_t{1} << 2, sleep::ext1_mode::any_high, gpio::pull_mode::pullup}.pin_mask()
+    == (uint64_t{1} << 2)
+);
+#endif
+
 // =============================================================================
 // Runtime tests
 // =============================================================================
@@ -108,6 +143,247 @@ TEST_CASE("light sleep rejects an invalid wake source without sleeping", "[sleep
 #if SOC_PM_SUPPORT_EXT1_WAKEUP
 TEST_CASE("ext1 wakeup rejects unconnected pins", "[sleep]") {
     auto enabled = sleep::try_enable_wakeup(sleep::ext1_wake{{gpio::nc()}, sleep::ext1_mode::any_high});
+    TEST_ASSERT_FALSE(enabled.has_value());
+    TEST_ASSERT_TRUE(enabled.error() == errc::invalid_arg);
+}
+#endif
+
+// The tests below read the RTC IO registers back. QEMU does not emulate these registers (they
+// always read as zero), so the tests run only on hardware.
+#if SOC_RTCIO_INPUT_OUTPUT_SUPPORTED && (SOC_PM_SUPPORT_EXT0_WAKEUP || SOC_PM_SUPPORT_EXT1_WAKEUP)
+namespace {
+
+struct rtc_pulls {
+    bool pullup;
+    bool pulldown;
+};
+
+rtc_pulls read_rtc_pulls(gpio_num_t num) {
+    const int rtc_num = rtc_io_number_get(num);
+    return {rtcio_ll_is_pullup_enabled(rtc_num), rtcio_ll_is_pulldown_enabled(rtc_num)};
+}
+
+void write_rtc_pulls(gpio_num_t num, rtc_pulls pulls) {
+    (void)(pulls.pullup ? rtc_gpio_pullup_en(num) : rtc_gpio_pullup_dis(num));
+    (void)(pulls.pulldown ? rtc_gpio_pulldown_en(num) : rtc_gpio_pulldown_dis(num));
+}
+
+bool rtc_pullup_enabled(gpio_num_t num) {
+    return read_rtc_pulls(num).pullup;
+}
+
+bool rtc_pulldown_enabled(gpio_num_t num) {
+    return read_rtc_pulls(num).pulldown;
+}
+
+// The RTC pulls of GPIO2 and GPIO4 before the first test that changed them
+const std::array<rtc_pulls, 2>& initial_pulls() {
+    static const std::array<rtc_pulls, 2> pulls{read_rtc_pulls(GPIO_NUM_2), read_rtc_pulls(GPIO_NUM_4)};
+    return pulls;
+}
+
+bool& wake_pins_in_use() {
+    static bool in_use = false;
+    return in_use;
+}
+
+// Releases the hold of GPIO2 and GPIO4 and restores their RTC pulls, after a test that used them
+void restore_wake_pins() {
+    if (!wake_pins_in_use()) {
+        return;
+    }
+    wake_pins_in_use() = false;
+#if SOC_PM_SUPPORT_EXT1_WAKEUP
+    // A failed test can leave the pins armed. Disarming unarmed pins does nothing.
+    (void)esp_sleep_disable_ext1_wakeup_io((uint64_t{1} << 2) | (uint64_t{1} << 4));
+#endif
+    (void)rtc_gpio_hold_dis(GPIO_NUM_2);
+    (void)rtc_gpio_hold_dis(GPIO_NUM_4);
+    write_rtc_pulls(GPIO_NUM_2, initial_pulls()[0]);
+    write_rtc_pulls(GPIO_NUM_4, initial_pulls()[1]);
+}
+
+// Saves the RTC pulls of GPIO2 and GPIO4, and restores them after the test, whether it passes or
+// fails
+void use_wake_pins() {
+    (void)initial_pulls();
+    wake_pins_in_use() = true;
+    idfxx::test::run_after_each_test(&restore_wake_pins);
+}
+
+} // namespace
+#endif
+
+#if SOC_RTCIO_INPUT_OUTPUT_SUPPORTED && SOC_PM_SUPPORT_EXT1_WAKEUP
+#if CONFIG_IDF_TARGET_ESP32
+constexpr auto ext1_low = sleep::ext1_mode::all_low;
+#else
+constexpr auto ext1_low = sleep::ext1_mode::any_low;
+#endif
+
+TEST_CASE("ext1 wakeup sets the RTC pulls of its pins", "[sleep][hw]") {
+    use_wake_pins();
+
+    // A low trigger pulls the pin up by default
+    const sleep::ext1_wake low{{gpio_2}, ext1_low};
+    TEST_ASSERT_TRUE(sleep::try_enable_wakeup(low).has_value());
+    TEST_ASSERT_TRUE(rtc_pullup_enabled(GPIO_NUM_2));
+    TEST_ASSERT_FALSE(rtc_pulldown_enabled(GPIO_NUM_2));
+    TEST_ASSERT_TRUE(sleep::try_disable_wakeup_source(sleep::wakeup_source::ext1).has_value());
+
+    // An explicit floating pull disables both pulls
+    const sleep::ext1_wake floating{{gpio_2}, ext1_low, gpio::pull_mode::floating};
+    TEST_ASSERT_TRUE(sleep::try_enable_wakeup(floating).has_value());
+    TEST_ASSERT_FALSE(rtc_pullup_enabled(GPIO_NUM_2));
+    TEST_ASSERT_FALSE(rtc_pulldown_enabled(GPIO_NUM_2));
+    TEST_ASSERT_TRUE(sleep::try_disable_wakeup_source(sleep::wakeup_source::ext1).has_value());
+
+    // A high trigger pulls the pin down by default
+    const sleep::ext1_wake high{{gpio_2}, sleep::ext1_mode::any_high};
+    TEST_ASSERT_TRUE(sleep::try_enable_wakeup(high).has_value());
+    TEST_ASSERT_FALSE(rtc_pullup_enabled(GPIO_NUM_2));
+    TEST_ASSERT_TRUE(rtc_pulldown_enabled(GPIO_NUM_2));
+    TEST_ASSERT_TRUE(sleep::try_disable_wakeup_source(sleep::wakeup_source::ext1).has_value());
+
+    // An explicit pull-up and pull-down enables both pulls
+    const sleep::ext1_wake both{{gpio_2}, sleep::ext1_mode::any_high, gpio::pull_mode::pullup_pulldown};
+    TEST_ASSERT_TRUE(sleep::try_enable_wakeup(both).has_value());
+    TEST_ASSERT_TRUE(rtc_pullup_enabled(GPIO_NUM_2));
+    TEST_ASSERT_TRUE(rtc_pulldown_enabled(GPIO_NUM_2));
+    TEST_ASSERT_TRUE(sleep::try_disable_wakeup_source(sleep::wakeup_source::ext1).has_value());
+}
+
+TEST_CASE("ext1 wakeup sets the pulls of every selected pin", "[sleep][hw]") {
+    use_wake_pins();
+
+    const sleep::ext1_wake low{(uint64_t{1} << 2) | (uint64_t{1} << 4), ext1_low};
+    TEST_ASSERT_TRUE(sleep::try_enable_wakeup(low).has_value());
+    TEST_ASSERT_TRUE(rtc_pullup_enabled(GPIO_NUM_2));
+    TEST_ASSERT_FALSE(rtc_pulldown_enabled(GPIO_NUM_2));
+    TEST_ASSERT_TRUE(rtc_pullup_enabled(GPIO_NUM_4));
+    TEST_ASSERT_FALSE(rtc_pulldown_enabled(GPIO_NUM_4));
+    TEST_ASSERT_TRUE(sleep::try_disable_wakeup_source(sleep::wakeup_source::ext1).has_value());
+}
+
+#if CONFIG_IDF_TARGET_ESP32S3
+namespace {
+
+bool rtc_hold_enabled(gpio_num_t num) {
+    return (REG_READ(RTC_CNTL_PAD_HOLD_REG) & rtc_io_desc[rtc_io_number_get(num)].hold_force) != 0;
+}
+
+} // namespace
+
+TEST_CASE("ext1 wakeup releases the hold of its pins when armed", "[sleep][hw]") {
+    use_wake_pins();
+    TEST_ASSERT_EQUAL(ESP_OK, rtc_gpio_hold_en(GPIO_NUM_2));
+    TEST_ASSERT_TRUE(rtc_hold_enabled(GPIO_NUM_2));
+
+    auto enabled = sleep::try_enable_wakeup(sleep::ext1_wake{{gpio_2}, ext1_low});
+    TEST_ASSERT_TRUE(enabled.has_value());
+    TEST_ASSERT_FALSE(rtc_hold_enabled(GPIO_NUM_2));
+    TEST_ASSERT_TRUE(sleep::try_disable_wakeup_source(sleep::wakeup_source::ext1).has_value());
+}
+
+TEST_CASE("light sleep releases the hold of ext1 pins on return", "[sleep][hw]") {
+    use_wake_pins();
+
+    // Sleep holds the pad while the RTC peripherals are powered down. GPIO2 is pulled up and does
+    // not trigger the wake, so the timer wakes the chip. The first light sleep after boot rejects a
+    // 10 ms timer as too short, so the timer is longer.
+    auto cause = sleep::try_light_sleep(sleep::ext1_wake{{gpio_2}, ext1_low}, sleep::timer_wake{50ms});
+    TEST_ASSERT_TRUE(cause.has_value());
+    TEST_ASSERT_TRUE(*cause == sleep::wakeup_source::timer);
+    TEST_ASSERT_FALSE(rtc_hold_enabled(GPIO_NUM_2));
+}
+#endif
+#endif
+
+#if SOC_RTCIO_INPUT_OUTPUT_SUPPORTED && SOC_PM_SUPPORT_EXT0_WAKEUP
+TEST_CASE("ext0 wakeup sets the RTC pulls of its pin", "[sleep][hw]") {
+    use_wake_pins();
+
+    // A high level pulls the pin down by default
+    const sleep::ext0_wake high{gpio_4, gpio::level::high};
+    TEST_ASSERT_TRUE(sleep::try_enable_wakeup(high).has_value());
+    TEST_ASSERT_FALSE(rtc_pullup_enabled(GPIO_NUM_4));
+    TEST_ASSERT_TRUE(rtc_pulldown_enabled(GPIO_NUM_4));
+    TEST_ASSERT_TRUE(sleep::try_disable_wakeup_source(sleep::wakeup_source::ext0).has_value());
+
+    // A low level pulls the pin up by default
+    const sleep::ext0_wake low{gpio_4, gpio::level::low};
+    TEST_ASSERT_TRUE(sleep::try_enable_wakeup(low).has_value());
+    TEST_ASSERT_TRUE(rtc_pullup_enabled(GPIO_NUM_4));
+    TEST_ASSERT_FALSE(rtc_pulldown_enabled(GPIO_NUM_4));
+    TEST_ASSERT_TRUE(sleep::try_disable_wakeup_source(sleep::wakeup_source::ext0).has_value());
+
+    // An explicit floating pull disables both pulls
+    const sleep::ext0_wake floating{gpio_4, gpio::level::low, gpio::pull_mode::floating};
+    TEST_ASSERT_TRUE(sleep::try_enable_wakeup(floating).has_value());
+    TEST_ASSERT_FALSE(rtc_pullup_enabled(GPIO_NUM_4));
+    TEST_ASSERT_FALSE(rtc_pulldown_enabled(GPIO_NUM_4));
+    TEST_ASSERT_TRUE(sleep::try_disable_wakeup_source(sleep::wakeup_source::ext0).has_value());
+}
+
+#if CONFIG_IDF_TARGET_ESP32S3
+TEST_CASE("ext0 wakeup releases the hold of its pin when armed", "[sleep][hw]") {
+    use_wake_pins();
+    TEST_ASSERT_EQUAL(ESP_OK, rtc_gpio_hold_en(GPIO_NUM_4));
+    TEST_ASSERT_TRUE(rtc_hold_enabled(GPIO_NUM_4));
+
+    TEST_ASSERT_TRUE(sleep::try_enable_wakeup(sleep::ext0_wake{gpio_4, gpio::level::low}).has_value());
+    TEST_ASSERT_FALSE(rtc_hold_enabled(GPIO_NUM_4));
+    TEST_ASSERT_TRUE(sleep::try_disable_wakeup_source(sleep::wakeup_source::ext0).has_value());
+}
+#endif
+#endif
+
+#if SOC_RTCIO_INPUT_OUTPUT_SUPPORTED && (SOC_PM_SUPPORT_EXT0_WAKEUP || SOC_PM_SUPPORT_EXT1_WAKEUP)
+TEST_CASE("ext0 and ext1 wakeups arm with every pull", "[sleep]") {
+    use_wake_pins();
+    constexpr gpio::pull_mode pulls[] = {
+        gpio::pull_mode::pullup, gpio::pull_mode::pulldown, gpio::pull_mode::pullup_pulldown,
+        gpio::pull_mode::floating,
+    };
+#if SOC_PM_SUPPORT_EXT1_WAKEUP
+    TEST_ASSERT_TRUE(sleep::try_enable_wakeup(sleep::ext1_wake{{gpio_2, gpio_4}, sleep::ext1_mode::any_high}).has_value());
+    TEST_ASSERT_TRUE(sleep::try_disable_wakeup_source(sleep::wakeup_source::ext1).has_value());
+    for (auto pull : pulls) {
+        TEST_ASSERT_TRUE(sleep::try_enable_wakeup(sleep::ext1_wake{{gpio_2, gpio_4}, sleep::ext1_mode::any_high, pull}).has_value());
+        TEST_ASSERT_TRUE(sleep::try_disable_wakeup_source(sleep::wakeup_source::ext1).has_value());
+    }
+#endif
+#if SOC_PM_SUPPORT_EXT0_WAKEUP
+    TEST_ASSERT_TRUE(sleep::try_enable_wakeup(sleep::ext0_wake{gpio_4, gpio::level::low}).has_value());
+    TEST_ASSERT_TRUE(sleep::try_disable_wakeup_source(sleep::wakeup_source::ext0).has_value());
+    for (auto pull : pulls) {
+        TEST_ASSERT_TRUE(sleep::try_enable_wakeup(sleep::ext0_wake{gpio_4, gpio::level::low, pull}).has_value());
+        TEST_ASSERT_TRUE(sleep::try_disable_wakeup_source(sleep::wakeup_source::ext0).has_value());
+    }
+#endif
+}
+#endif
+
+#if CONFIG_IDF_TARGET_ESP32
+// GPIO34 to GPIO39 are input-only on the original ESP32 and have no internal pulls
+TEST_CASE("ext1 wakeup rejects a pull on a pin without internal pulls", "[sleep]") {
+    auto enabled = sleep::try_enable_wakeup(
+        sleep::ext1_wake{{gpio_34}, sleep::ext1_mode::any_high, gpio::pull_mode::pulldown}
+    );
+    TEST_ASSERT_FALSE(enabled.has_value());
+    TEST_ASSERT_TRUE(enabled.error() == errc::invalid_arg);
+
+    // Without an explicit pull, or with a floating pull, the pin is armed without a pull
+    const sleep::ext1_wake by_default{{gpio_34}, sleep::ext1_mode::any_high};
+    TEST_ASSERT_TRUE(sleep::try_enable_wakeup(by_default).has_value());
+    TEST_ASSERT_TRUE(sleep::try_disable_wakeup_source(sleep::wakeup_source::ext1).has_value());
+    const sleep::ext1_wake floating{{gpio_34}, sleep::ext1_mode::any_high, gpio::pull_mode::floating};
+    TEST_ASSERT_TRUE(sleep::try_enable_wakeup(floating).has_value());
+    TEST_ASSERT_TRUE(sleep::try_disable_wakeup_source(sleep::wakeup_source::ext1).has_value());
+}
+
+TEST_CASE("ext0 wakeup rejects a pull on a pin without internal pulls", "[sleep]") {
+    auto enabled = sleep::try_enable_wakeup(sleep::ext0_wake{gpio_34, gpio::level::low, gpio::pull_mode::pullup});
     TEST_ASSERT_FALSE(enabled.has_value());
     TEST_ASSERT_TRUE(enabled.error() == errc::invalid_arg);
 }

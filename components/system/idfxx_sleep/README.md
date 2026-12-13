@@ -11,7 +11,8 @@ Light and deep sleep with type-safe wake-up source configuration for ESP32.
 - **Declarative wake-up sources** passed directly to the sleep call
 - **Timer wake-up** with std::chrono durations
 - **GPIO wake-up** from light sleep on any digital pin
-- **EXT0/EXT1 wake-up** on RTC-capable pins, working in deep sleep
+- **EXT0/EXT1 wake-up** on RTC-capable pins, working in deep sleep, with the internal pulls of the
+  pins set toward their idle level or as requested
 - **Deep-sleep GPIO wake-up** on level, or on edge where the chip supports it (ESP-IDF 6.1+)
 - **Wake-cause reporting** to detect why (and whether) the chip woke from sleep, and which pins
   triggered an EXT1 or deep-sleep GPIO wake
@@ -132,8 +133,8 @@ See [examples/light_sleep_demo](examples/light_sleep_demo/README.md) and
 |------|-------------|
 | `timer_wake{duration}` | Wake after a fixed sleep duration |
 | `gpio_wake{pin, level}` | Wake from light sleep on a digital pin level |
-| `ext0_wake{pin, level}` | Wake on a single RTC-capable pin (EXT0; deep-sleep capable) |
-| `ext1_wake{{pins...}, mode}` | Wake on multiple RTC-capable pins (EXT1; deep-sleep capable) |
+| `ext0_wake{pin, level[, pull]}` | Wake on a single RTC-capable pin (EXT0; deep-sleep capable), with an optional pull |
+| `ext1_wake{{pins...}, mode[, pull]}` | Wake on multiple RTC-capable pins (EXT1; deep-sleep capable), with an optional pull |
 | `deep_sleep_gpio_wake{{pins...}, mode}` | Deep-sleep pin wake on a level or (ESP-IDF 6.1+, chip-dependent) an edge |
 
 ### Entering Sleep
@@ -167,10 +168,12 @@ See [examples/light_sleep_demo](examples/light_sleep_demo/README.md) and
 Errors are reported as `idfxx::result<T>` (result-based API) or `std::system_error` (exception-based
 API):
 
-- `idfxx::errc::invalid_state` — sleep was rejected, e.g. a wake-up source triggered before sleep
-  was entered (`ESP_ERR_SLEEP_REJECT`), or a source being disarmed was never armed
+- `idfxx::errc::invalid_state` — sleep was rejected, e.g. a wake-up source triggered or a short
+  timer expired before sleep was entered (`ESP_ERR_SLEEP_REJECT`), or a source being disarmed was
+  never armed
 - `idfxx::errc::invalid_arg` — negative duration, unconnected pin, a pin that is not capable of the
-  requested wake-up, or a timer wake-up too short to enter sleep
+  requested wake-up, a pull on a pin without internal pulls, or a timer wake-up too short to enter
+  sleep
 - `idfxx::errc::not_allowed` — sleep was requested from a task whose stack is in PSRAM (ESP-IDF
   6.1+)
 
@@ -205,9 +208,25 @@ API):
   `ext1_mode::any_low`. Only the matching enumerator compiles for a given target. Portable code
   selects it under `#if CONFIG_IDF_TARGET_ESP32`, so that it does not silently get all-low where
   any-low was intended.
-- **Floating EXT1 pins need pull resistors.** This component does not configure RTC pulls. Use
-  external resistors, or hold a configured pull across sleep (see `idfxx::gpio` hold and sleep-pull
-  APIs).
+- **EXT0 and EXT1 wake-ups set the internal pulls of their pins.** By default, arming pulls each pin
+  toward its idle level: up when a low level triggers the wake, and down when a high level triggers
+  it. Pass `idfxx::gpio::pull_mode::floating` to leave the pins without a pull, for example when an
+  external circuit drives them both high and low. The pulls that arming sets replace the
+  reset-default pulls of the chip. On the ESP32-S3, these are a pull-down on GPIO0, 2, 4 and 5, and
+  a pull-up on GPIO1, 3 and 6. On the original ESP32 and the ESP32-H2, arming sets the same pulls
+  that `idfxx::gpio` sets. As a result, arming replaces a pull that was set through `idfxx::gpio`.
+- **Some pins have no internal pulls.** On the original ESP32, GPIO34 to GPIO39 have none. By
+  default, arming leaves these pins without a pull. Arming with an explicit pull other than
+  `floating` on such a pin fails with `errc::invalid_arg`.
+- **EXT0 and EXT1 pins are released from their hold.** While sleeping, the chip can hold the state
+  of EXT1 pins. Arming an `ext0_wake` or an `ext1_wake` releases the hold of its pins before it sets
+  the pulls. When a light-sleep call
+  disarms an `ext1_wake` on return, it also releases the hold. The pulls stay set.
+- **A short light-sleep timer can fail in two ways.** When the duration, minus the estimated time
+  to enter and leave sleep, is shorter than the chip's minimum sleep time, the call fails with
+  `errc::invalid_arg`. When the estimate is too low, the timer expires before sleep is entered, and
+  sleep is rejected with `errc::invalid_state`. The estimate is least accurate for the first light
+  sleep after boot, which can reject a 10 ms timer.
 - **Deep sleep does not return.** All RAM state is lost except RTC memory (`RTC_DATA_ATTR`). The
   application restarts in `app_main`.
 

@@ -1,6 +1,6 @@
 dependencies:
   cleishm/idfxx_sleep:
-    version: "^1.1.2"
+    version: "^1.2.0"
     override_path: ../../..
   cleishm/idfxx_log:
     version: "^1.1.0"

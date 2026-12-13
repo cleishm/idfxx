@@ -4,9 +4,12 @@
 #include <idfxx/sleep>
 
 #include <bit>
+#include <driver/gpio.h>
+#include <driver/rtc_io.h>
 #include <esp_idf_version.h>
 #include <esp_memory_utils.h>
 #include <esp_sleep.h>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -124,6 +127,71 @@ wakeup_source from_esp_cause(esp_sleep_wakeup_cause_t cause) noexcept {
     }
 }
 
+#if SOC_PM_SUPPORT_EXT0_WAKEUP || SOC_PM_SUPPORT_EXT1_WAKEUP
+/// Returns whether a pin has internal pulls. Input-only pins (GPIO34 to GPIO39
+/// on the original ESP32) have none.
+bool has_internal_pulls(int num) noexcept {
+    return GPIO_IS_VALID_OUTPUT_GPIO(num);
+}
+
+/// Checks the requested pull of a wake pin. An explicit pull other than
+/// floating is invalid on a pin without internal pulls.
+result<void> check_wake_pull(int num, std::optional<idfxx::gpio::pull_mode> pull) noexcept {
+    if (!has_internal_pulls(num) && pull && *pull != idfxx::gpio::pull_mode::floating) {
+        return error(errc::invalid_arg);
+    }
+    return {};
+}
+
+/// Sets the internal pulls of a wake pin while sleeping. When no pull is
+/// requested, the pin is pulled toward its idle level: down when a high level
+/// triggers the wake, and up otherwise. A pin without internal pulls is left
+/// as it is.
+result<void>
+set_wake_pull(int num, std::optional<idfxx::gpio::pull_mode> pull, bool wake_high) noexcept {
+    if (!has_internal_pulls(num)) {
+        return {};
+    }
+    using enum idfxx::gpio::pull_mode;
+    const auto mode = pull.value_or(wake_high ? pulldown : pullup);
+    const bool up = mode == pullup || mode == pullup_pulldown;
+    const bool down = mode == pulldown || mode == pullup_pulldown;
+    const auto pin = static_cast<gpio_num_t>(num);
+#if SOC_RTCIO_INPUT_OUTPUT_SUPPORTED
+    // Sleep routes the pad to the RTC IO, so the RTC pulls apply while
+    // sleeping.
+    if (auto e = wrap(up ? rtc_gpio_pullup_en(pin) : rtc_gpio_pullup_dis(pin)); !e) {
+        return e;
+    }
+    return wrap(down ? rtc_gpio_pulldown_en(pin) : rtc_gpio_pulldown_dis(pin));
+#else
+    // Sleep keeps the pad digital and holds it, so the digital pulls apply
+    // while sleeping.
+    if (auto e = wrap(up ? gpio_pullup_en(pin) : gpio_pullup_dis(pin)); !e) {
+        return e;
+    }
+    return wrap(down ? gpio_pulldown_en(pin) : gpio_pulldown_dis(pin));
+#endif
+}
+#endif // SOC_PM_SUPPORT_EXT0_WAKEUP || SOC_PM_SUPPORT_EXT1_WAKEUP
+
+#if SOC_PM_SUPPORT_EXT0_WAKEUP || SOC_PM_SUPPORT_EXT1_WAKEUP
+/// Releases the pad holds of wake pins. Sleep holds the pads of EXT1 pins when
+/// it powers down the RTC peripherals, and waking from light sleep does not
+/// release them. A pull written to a held pad takes effect only when the hold
+/// is released.
+void release_holds([[maybe_unused]] uint64_t mask) noexcept {
+#if SOC_RTCIO_HOLD_SUPPORTED
+    for (uint64_t bits = mask; bits != 0; bits &= bits - 1) {
+        const auto pin = static_cast<gpio_num_t>(std::countr_zero(bits));
+        if (rtc_gpio_is_valid_gpio(pin)) {
+            (void)rtc_gpio_hold_dis(pin);
+        }
+    }
+#endif
+}
+#endif // SOC_PM_SUPPORT_EXT0_WAKEUP || SOC_PM_SUPPORT_EXT1_WAKEUP
+
 } // namespace
 
 // =============================================================================
@@ -168,9 +236,22 @@ result<void> arm(const ext0_wake& source) {
     if (!source.pin.is_connected()) {
         return error(errc::invalid_arg);
     }
-    return wrap(
-        esp_sleep_enable_ext0_wakeup(source.pin.idf_num(), std::to_underlying(source.level))
-    );
+    const int num = source.pin.num();
+    if (auto e = check_wake_pull(num, source.pull); !e) {
+        return e;
+    }
+    if (auto e = wrap(
+            esp_sleep_enable_ext0_wakeup(source.pin.idf_num(), std::to_underlying(source.level))
+        );
+        !e) {
+        return e;
+    }
+    release_holds(uint64_t{1} << num);
+    if (auto e = set_wake_pull(num, source.pull, source.level == idfxx::gpio::level::high); !e) {
+        (void)esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_EXT0);
+        return e;
+    }
+    return {};
 }
 
 void disarm(const ext0_wake& /*source*/) noexcept {
@@ -180,16 +261,35 @@ void disarm(const ext0_wake& /*source*/) noexcept {
 
 #if SOC_PM_SUPPORT_EXT1_WAKEUP
 result<void> arm(const ext1_wake& source) {
-    if (source.pin_mask() == 0) {
+    const uint64_t mask = source.pin_mask();
+    if (mask == 0) {
         return error(errc::invalid_arg);
     }
-    return wrap(esp_sleep_enable_ext1_wakeup_io(
-        source.pin_mask(), static_cast<esp_sleep_ext1_wakeup_mode_t>(source.mode())
-    ));
+    for (uint64_t bits = mask; bits != 0; bits &= bits - 1) {
+        if (auto e = check_wake_pull(std::countr_zero(bits), source.pull()); !e) {
+            return e;
+        }
+    }
+    if (auto e = wrap(esp_sleep_enable_ext1_wakeup_io(
+            mask, static_cast<esp_sleep_ext1_wakeup_mode_t>(source.mode())
+        ));
+        !e) {
+        return e;
+    }
+    release_holds(mask);
+    const bool wake_high = source.mode() == ext1_mode::any_high;
+    for (uint64_t bits = mask; bits != 0; bits &= bits - 1) {
+        if (auto e = set_wake_pull(std::countr_zero(bits), source.pull(), wake_high); !e) {
+            (void)esp_sleep_disable_ext1_wakeup_io(mask);
+            return e;
+        }
+    }
+    return {};
 }
 
 void disarm(const ext1_wake& source) noexcept {
     (void)esp_sleep_disable_ext1_wakeup_io(source.pin_mask());
+    release_holds(source.pin_mask());
 }
 #endif // SOC_PM_SUPPORT_EXT1_WAKEUP
 
