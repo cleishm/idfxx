@@ -25,6 +25,7 @@
 #include <idfxx/chrono>
 #include <idfxx/error>
 #include <idfxx/flags>
+#include <idfxx/sched>
 
 #include <chrono>
 #include <esp_attr.h>
@@ -51,6 +52,11 @@ enum class wait_mode {
  * A fixed set of event bits that can be set, cleared, and waited upon across
  * tasks and ISRs. Event bits are represented as a `flags<E>` value, providing
  * full type safety.
+ *
+ * A wait with a timeout or a deadline that is not satisfied returns after the
+ * timeout or the deadline has passed, not before. A zero or negative timeout,
+ * or a deadline that has passed, checks once without waiting. A sync with a
+ * timeout or a deadline can return up to two ticks after it (see try_sync()).
  *
  * This type is non-copyable and move-only. A moved-from
  * object must not be used: any operation other than destruction or
@@ -350,7 +356,9 @@ public:
         const std::chrono::duration<Rep, Period>& timeout,
         bool clear_on_exit = true
     ) {
-        return _try_wait(bits, mode, clear_on_exit, chrono::ticks(timeout));
+        return detail::retry_result(timeout, [&](TickType_t ticks) {
+            return _try_wait(bits, mode, clear_on_exit, ticks);
+        });
     }
 
     /**
@@ -373,7 +381,7 @@ public:
         const std::chrono::duration<Rep, Period>& timeout,
         bool clear_on_exit = true
     ) {
-        return _try_wait(bits, wait_mode::all, clear_on_exit, chrono::ticks(timeout));
+        return try_wait(bits, wait_mode::all, timeout, clear_on_exit);
     }
 
     /**
@@ -397,11 +405,9 @@ public:
         const std::chrono::time_point<Clock, Duration>& deadline,
         bool clear_on_exit = true
     ) {
-        auto remaining = deadline - Clock::now();
-        if (remaining <= decltype(remaining)::zero()) {
-            return _try_wait(bits, mode, clear_on_exit, 0);
-        }
-        return _try_wait(bits, mode, clear_on_exit, chrono::ticks(remaining));
+        return detail::retry_result(deadline, [&](TickType_t ticks) {
+            return _try_wait(bits, mode, clear_on_exit, ticks);
+        });
     }
 
     /**
@@ -458,6 +464,12 @@ public:
      *
      * Sets the specified bits and then waits for all of the wait bits to be set.
      *
+     * A call that times out returns after the timeout has passed, not before.
+     * It can return up to two ticks after the timeout. The call waits only once.
+     * It does not repeat the sync, because the bits that it set stay set after a
+     * timeout. A repeated sync could set them again after another task completes
+     * the round, and start a new round.
+     *
      * @tparam Rep The representation type of the duration.
      * @tparam Period The period type of the duration.
      * @param set_bits The bits to set before waiting.
@@ -478,6 +490,12 @@ public:
      * @brief Atomically sets bits and waits for other bits, with a deadline.
      *
      * Sets the specified bits and then waits for all of the wait bits to be set.
+     *
+     * A call that times out returns after the deadline has passed, not before.
+     * It can return up to two ticks after the deadline. The call waits only
+     * once. It does not repeat the sync, because the bits that it set stay set
+     * after a timeout. A repeated sync could set them again after another task
+     * completes the round, and start a new round.
      *
      * @tparam Clock The clock type.
      * @tparam Duration The duration type of the time point.
@@ -524,6 +542,12 @@ public:
      *
      * Sets the specified bits and then waits for all of the wait bits to be set.
      *
+     * A call that times out returns after the timeout has passed, not before.
+     * It can return up to two ticks after the timeout. The call waits only once.
+     * It does not repeat the sync, because the bits that it set stay set after a
+     * timeout. A repeated sync could set them again after another task completes
+     * the round, and start a new round.
+     *
      * @tparam Rep The representation type of the duration.
      * @tparam Period The period type of the duration.
      * @param set_bits The bits to set before waiting.
@@ -539,13 +563,19 @@ public:
         flags<E> wait_bits,
         const std::chrono::duration<Rep, Period>& timeout
     ) {
-        return _try_sync(set_bits, wait_bits, chrono::ticks(timeout));
+        return _try_sync(set_bits, wait_bits, detail::single_wait_ticks(timeout));
     }
 
     /**
      * @brief Atomically sets bits and waits for other bits, with a deadline.
      *
      * Sets the specified bits and then waits for all of the wait bits to be set.
+     *
+     * A call that times out returns after the deadline has passed, not before.
+     * It can return up to two ticks after the deadline. The call waits only
+     * once. It does not repeat the sync, because the bits that it set stay set
+     * after a timeout. A repeated sync could set them again after another task
+     * completes the round, and start a new round.
      *
      * @tparam Clock The clock type.
      * @tparam Duration The duration type of the time point.
@@ -562,11 +592,11 @@ public:
         flags<E> wait_bits,
         const std::chrono::time_point<Clock, Duration>& deadline
     ) {
-        auto remaining = deadline - Clock::now();
-        if (remaining <= decltype(remaining)::zero()) {
+        const auto remaining = detail::time_until(deadline, Clock::now());
+        if (!remaining) {
             return _try_sync(set_bits, wait_bits, 0);
         }
-        return _try_sync(set_bits, wait_bits, chrono::ticks(remaining));
+        return _try_sync(set_bits, wait_bits, detail::single_wait_ticks(*remaining));
     }
 
     // =========================================================================
