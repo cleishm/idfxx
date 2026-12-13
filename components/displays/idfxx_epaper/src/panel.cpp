@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Chris Leishman
 
+#include <idfxx/chrono>
 #include <idfxx/epaper/color6_framebuffer>
 #include <idfxx/epaper/gray4_framebuffer>
 #include <idfxx/epaper/mono_framebuffer>
 #include <idfxx/epaper/panel>
 #include <idfxx/sched>
 
+#include <algorithm>
 #include <chrono>
 
 namespace idfxx::epaper {
@@ -138,7 +140,7 @@ result<void> poll_busy(
     }
     // ePaper refreshes hold BUSY for hundreds of milliseconds to seconds, so
     // there is no point spin-yielding: poll once per RTOS tick.
-    const auto deadline = std::chrono::steady_clock::now() + timeout.value_or(default_timeout);
+    const auto deadline = idfxx::detail::deadline_after(timeout.value_or(default_timeout));
     while (busy.get_level() == busy_level) {
         if (std::chrono::steady_clock::now() > deadline) {
             return error(errc::timeout);

@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <type_traits>
 #include <utility>
@@ -310,4 +311,83 @@ TEST_CASE("reception to_string and formatter", "[idfxx][radio]") {
     auto s = std::format("{}", reception::preamble);
     TEST_ASSERT_EQUAL_STRING("preamble", s.c_str());
 #endif
+}
+
+// =============================================================================
+// Blocking forms pass their timeout to the operation's future
+// =============================================================================
+
+namespace {
+
+// A transceiver whose transmit and receive futures complete at once. Each waiter records the
+// timeout that it receives.
+class recording_transceiver : public lora_transceiver {
+public:
+    std::optional<std::optional<std::chrono::milliseconds>> observed;
+
+private:
+    template<typename T>
+    idfxx::future<T> recording_future(T value) {
+        return idfxx::future<T>{[this, value](std::optional<std::chrono::milliseconds> t) -> idfxx::result<T> {
+            observed.emplace(t);
+            return value;
+        }};
+    }
+
+    chip_mode do_current_mode() const noexcept override { return chip_mode::stdby; }
+    idfxx::result<void> do_standby() override { return {}; }
+    idfxx::result<void> do_sleep() override { return {}; }
+    idfxx::result<void> do_start_listening() override { return {}; }
+    idfxx::result<idfxx::future<cad_info>> do_start_channel_scan() override {
+        return idfxx::error(idfxx::errc::not_supported);
+    }
+    idfxx::result<void> do_set_frequency(quanta::frequency::hertz) override { return {}; }
+    idfxx::result<void> do_set_output_power(quanta::electro::dbm, ramp_time) override { return {}; }
+    idfxx::result<void> do_set_modulation(lora_modulation) override { return {}; }
+    idfxx::result<void> do_set_packet_params(lora_packet_params) override { return {}; }
+    idfxx::result<void> do_set_sync_word(lora_network) override { return {}; }
+    idfxx::result<idfxx::future<void>> do_start_transmit(idfxx::byte_view) override {
+        return idfxx::future<void>{[this](std::optional<std::chrono::milliseconds> t) -> idfxx::result<void> {
+            observed.emplace(t);
+            return {};
+        }};
+    }
+    idfxx::result<idfxx::future<rx_info>> do_start_receive(idfxx::byte_span) override {
+        return recording_future(rx_info{});
+    }
+    idfxx::result<rx_info> do_read_received(idfxx::byte_span) override { return rx_info{}; }
+    idfxx::result<void> do_probe() override { return {}; }
+    idfxx::result<packet_status> do_last_packet_status() override { return packet_status{}; }
+    idfxx::result<quanta::electro::centi_dbm> do_current_rssi() override { return quanta::electro::centi_dbm{}; }
+    idfxx::result<reception> do_reception_state() override { return reception::none; }
+};
+
+} // namespace
+
+TEST_CASE("lora_transceiver try_transmit shortens a huge timeout to 100 years", "[idfxx][radio]") {
+    recording_transceiver radio;
+    const std::array<std::byte, 1> data{};
+
+    TEST_ASSERT_TRUE(radio.try_transmit(data, std::chrono::milliseconds(50)).has_value());
+    TEST_ASSERT_TRUE(radio.observed.has_value());
+    TEST_ASSERT_TRUE(*radio.observed == std::chrono::milliseconds(50));
+
+    radio.observed.reset();
+    TEST_ASSERT_TRUE(radio.try_transmit(data, std::chrono::hours::max()).has_value());
+    TEST_ASSERT_TRUE(radio.observed.has_value());
+    TEST_ASSERT_TRUE(*radio.observed == std::chrono::milliseconds(std::chrono::hours(24 * 365 * 100)));
+}
+
+TEST_CASE("lora_transceiver try_receive shortens a huge timeout to 100 years", "[idfxx][radio]") {
+    recording_transceiver radio;
+    std::array<std::byte, 4> buffer{};
+
+    TEST_ASSERT_TRUE(radio.try_receive(buffer, std::chrono::milliseconds(50)).has_value());
+    TEST_ASSERT_TRUE(radio.observed.has_value());
+    TEST_ASSERT_TRUE(*radio.observed == std::chrono::milliseconds(50));
+
+    radio.observed.reset();
+    TEST_ASSERT_TRUE(radio.try_receive(buffer, std::chrono::milliseconds::max()).has_value());
+    TEST_ASSERT_TRUE(radio.observed.has_value());
+    TEST_ASSERT_TRUE(*radio.observed == std::chrono::milliseconds(std::chrono::hours(24 * 365 * 100)));
 }

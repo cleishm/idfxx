@@ -28,6 +28,7 @@
 #include "sdkconfig.h"
 
 #include <idfxx/byte_view>
+#include <idfxx/chrono>
 #include <idfxx/error>
 #include <idfxx/future>
 #include <idfxx/radio/airtime.hpp>
@@ -711,7 +712,7 @@ public:
         if (!f) {
             return error(f.error());
         }
-        return _await(*f, std::chrono::ceil<std::chrono::milliseconds>(timeout));
+        return _await(*f, idfxx::chrono::detail::timeout_milliseconds(timeout));
     }
 
     /**
@@ -739,7 +740,7 @@ public:
         if (!f) {
             return error(f.error());
         }
-        return _await(*f, std::chrono::ceil<std::chrono::milliseconds>(timeout));
+        return _await(*f, idfxx::chrono::detail::timeout_milliseconds(timeout));
     }
 
     // =========================================================================
