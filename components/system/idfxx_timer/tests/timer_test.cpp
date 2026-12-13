@@ -11,6 +11,9 @@
 #include <chrono>
 #include <esp_idf_version.h>
 #include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <idfxx/chrono>
 #include <idfxx/sched>
 #include <stdexcept>
 #include <system_error>
@@ -1069,6 +1072,45 @@ TEST_CASE("timer try_stop_and_wait with timeout times out on a long callback", "
     TEST_ASSERT_TRUE(result->is_active());
 
     wait_for(callback_completed);
+    TEST_ASSERT_TRUE(callback_completed.load());
+}
+
+TEST_CASE("timer try_stop_and_wait with a short timeout waits until the timeout has passed", "[idfxx][timer]") {
+    std::atomic<bool> callback_started{false};
+    std::atomic<bool> callback_completed{false};
+    auto result = timer::make({.name = "stop_short"}, [&]() {
+        callback_started.store(true);
+        idfxx::delay(500ms);
+        callback_completed.store(true);
+    });
+    TEST_ASSERT_TRUE(result.has_value());
+
+    TEST_ASSERT_TRUE(result->try_start_once(10ms).has_value());
+    wait_for(callback_started);
+    TEST_ASSERT_TRUE(callback_started.load());
+
+    // Timeouts shorter than one tick, and between two ticks
+    for (const auto timeout : {1ms, 5ms, 15ms}) {
+        const auto start = std::chrono::steady_clock::now();
+        auto r = result->try_stop_and_wait(timeout);
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        TEST_ASSERT_FALSE(r.has_value());
+        TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), r.error().value());
+        TEST_ASSERT_TRUE(elapsed >= timeout);
+        TEST_ASSERT_TRUE(elapsed <= timeout + chrono::tick_clock::duration{2} + 50ms);
+    }
+
+    // A zero timeout returns at once
+    const auto start = xTaskGetTickCount();
+    auto r = result->try_stop_and_wait(0ms);
+    const auto elapsed = xTaskGetTickCount() - start;
+    TEST_ASSERT_FALSE(r.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), r.error().value());
+    TEST_ASSERT_LESS_OR_EQUAL(2, elapsed);
+    TEST_ASSERT_FALSE(callback_completed.load());
+
+    // Wait for the callback to finish before its captures go out of scope
+    TEST_ASSERT_TRUE(result->try_stop_and_wait().has_value());
     TEST_ASSERT_TRUE(callback_completed.load());
 }
 
