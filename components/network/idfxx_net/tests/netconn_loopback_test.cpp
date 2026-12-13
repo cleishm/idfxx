@@ -10,6 +10,7 @@
 
 #include <array>
 #include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <ranges>
 #include <span>
@@ -305,4 +306,15 @@ TEST_CASE("netconn: datagram_channel local/peer endpoint accessors", "[net]") {
     auto peer = ch->try_peer_endpoint();
     TEST_ASSERT_TRUE(peer.has_value());
     TEST_ASSERT_TRUE(*peer == peer_addr);
+}
+
+TEST_CASE("netconn: huge receive timeouts are clamped", "[net]") {
+    auto c = netconn::stream_channel::make();
+    TEST_ASSERT_TRUE(c.has_value());
+    c->set_recv_timeout(std::chrono::hours::max());
+    TEST_ASSERT_EQUAL_INT(INT32_MAX, c->get_recv_timeout());
+    c->set_recv_timeout(std::chrono::duration<double>(1e300));
+    TEST_ASSERT_EQUAL_INT(INT32_MAX, c->get_recv_timeout());
+    c->set_recv_timeout(std::chrono::microseconds(1500));
+    TEST_ASSERT_EQUAL_INT(2, c->get_recv_timeout());
 }

@@ -10,6 +10,9 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <limits>
+#include <lwip/sockets.h>
+#include <string_view>
 #include <type_traits>
 #include <unity.h>
 
@@ -256,4 +259,99 @@ TEST_CASE("tcp loopback: send and recv take uint8_t buffers and pointer-length v
     TEST_ASSERT_EQUAL_UINT8(0x00, in[0]);
     TEST_ASSERT_EQUAL_MEMORY(out.data() + 2, in.data() + 1, 3);
     TEST_ASSERT_EQUAL_UINT8(0x00, in[4]);
+}
+
+TEST_CASE("tcp loopback: waits with huge timeouts return at once when they can complete", "[net]") {
+    auto srv = listener::make({ipv4_addr(127, 0, 0, 1), 0}, {.reuse_address = true});
+    TEST_ASSERT_TRUE(srv.has_value());
+    auto local = srv->local_endpoint().value();
+
+    auto client = stream_socket::connect_to_for("127.0.0.1", local.port(), std::chrono::hours::max());
+    TEST_ASSERT_TRUE(client.has_value());
+    auto server_side = srv->try_accept_for(std::chrono::duration<double>(1e300));
+    TEST_ASSERT_TRUE(server_side.has_value());
+
+    auto second = stream_socket::make();
+    TEST_ASSERT_TRUE(second.has_value());
+    TEST_ASSERT_TRUE(second->try_connect_for(local, std::chrono::duration<double>(std::numeric_limits<double>::infinity())).has_value());
+    TEST_ASSERT_TRUE(srv->try_accept_for(std::chrono::nanoseconds::max()).has_value());
+
+    TEST_ASSERT_TRUE(client->try_wait_writable(std::chrono::hours::max()).has_value());
+    constexpr std::string_view payload = "x";
+    TEST_ASSERT_TRUE(client->try_send(payload).has_value());
+    TEST_ASSERT_TRUE(server_side->try_wait_readable(std::chrono::milliseconds::max()).has_value());
+}
+
+TEST_CASE("tcp loopback: waits with a zero or negative timeout do not wait", "[net]") {
+    auto srv = listener::make({ipv4_addr(127, 0, 0, 1), 0}, {.reuse_address = true});
+    TEST_ASSERT_TRUE(srv.has_value());
+    auto local = srv->local_endpoint().value();
+    auto client = stream_socket::connect_to(local);
+    TEST_ASSERT_TRUE(client.has_value());
+    auto server_side = srv->try_accept();
+    TEST_ASSERT_TRUE(server_side.has_value());
+
+    // lwIP waits at least one millisecond, rounded up to whole ticks, for a negative timeval. A call
+    // that does not wait ends well within one tick.
+    const auto start = std::chrono::steady_clock::now();
+    auto accept_r = srv->try_accept_for(std::chrono::milliseconds(-5));
+    auto read_zero_r = server_side->try_wait_readable(std::chrono::milliseconds(0));
+    auto read_negative_r = server_side->try_wait_readable(std::chrono::hours::min());
+    auto read_nan_r = server_side->try_wait_readable(std::chrono::duration<double>(std::numeric_limits<double>::quiet_NaN()));
+    const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
+
+    TEST_ASSERT_TRUE(!accept_r && accept_r.error() == idfxx::net::errc::timed_out);
+    TEST_ASSERT_TRUE(!read_zero_r && read_zero_r.error() == idfxx::net::errc::timed_out);
+    TEST_ASSERT_TRUE(!read_negative_r && read_negative_r.error() == idfxx::net::errc::timed_out);
+    TEST_ASSERT_TRUE(!read_nan_r && read_nan_r.error() == idfxx::net::errc::timed_out);
+    TEST_ASSERT_LESS_THAN_INT32(1000000 / configTICK_RATE_HZ, static_cast<int32_t>(elapsed.count()));
+}
+
+TEST_CASE("tcp loopback: huge socket timeouts are clamped", "[net]") {
+    auto srv = listener::make({ipv4_addr(127, 0, 0, 1), 0}, {.reuse_address = true});
+    TEST_ASSERT_TRUE(srv.has_value());
+    auto local = srv->local_endpoint().value();
+    auto client = stream_socket::connect_to(
+        local, {.recv_timeout = std::chrono::milliseconds::max(), .send_timeout = std::chrono::milliseconds::max()}
+    );
+    TEST_ASSERT_TRUE(client.has_value());
+
+    // Returns the timeout that lwIP holds for the option, in milliseconds.
+    auto timeout_ms = [](int fd, int optname) -> int64_t {
+        timeval tv{};
+        socklen_t len = sizeof(tv);
+        if (lwip_getsockopt(fd, SOL_SOCKET, optname, &tv, &len) != 0) {
+            return -1;
+        }
+        return static_cast<int64_t>(tv.tv_sec) * 1000 + tv.tv_usec / 1000;
+    };
+    TEST_ASSERT_TRUE(timeout_ms(client->idf_handle(), SO_RCVTIMEO) == INT32_MAX);
+    TEST_ASSERT_TRUE(timeout_ms(client->idf_handle(), SO_SNDTIMEO) == INT32_MAX);
+
+    client->set_recv_timeout(std::chrono::duration<double>(1e300));
+    client->set_send_timeout(std::chrono::hours::max());
+    TEST_ASSERT_TRUE(timeout_ms(client->idf_handle(), SO_RCVTIMEO) == INT32_MAX);
+    TEST_ASSERT_TRUE(timeout_ms(client->idf_handle(), SO_SNDTIMEO) == INT32_MAX);
+
+    // lwIP keeps keep-alive times as milliseconds in 32 bits
+    auto keep_seconds = [](int fd, int optname) -> int {
+        int value = -1;
+        socklen_t len = sizeof(value);
+        if (lwip_getsockopt(fd, IPPROTO_TCP, optname, &value, &len) != 0) {
+            return -1;
+        }
+        return value;
+    };
+    constexpr int max_keep_seconds = static_cast<int>(UINT32_MAX / 1000);
+    client->set_keep_idle(std::chrono::hours::max());
+    client->set_keep_interval(std::chrono::duration<double>(1e300));
+    TEST_ASSERT_EQUAL_INT(max_keep_seconds, keep_seconds(client->idf_handle(), TCP_KEEPIDLE));
+    TEST_ASSERT_EQUAL_INT(max_keep_seconds, keep_seconds(client->idf_handle(), TCP_KEEPINTVL));
+
+    auto keep_client = stream_socket::connect_to(
+        local, {.keep_alive = true, .keep_idle = std::chrono::seconds::max(), .keep_interval = std::chrono::seconds::max()}
+    );
+    TEST_ASSERT_TRUE(keep_client.has_value());
+    TEST_ASSERT_EQUAL_INT(max_keep_seconds, keep_seconds(keep_client->idf_handle(), TCP_KEEPIDLE));
+    TEST_ASSERT_EQUAL_INT(max_keep_seconds, keep_seconds(keep_client->idf_handle(), TCP_KEEPINTVL));
 }

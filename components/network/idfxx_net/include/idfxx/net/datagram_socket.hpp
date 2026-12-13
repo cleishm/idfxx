@@ -75,9 +75,11 @@ public:
         bool non_blocking = false;
         /// Maximum time `recv`/`recv_from` will block waiting for data before failing
         /// with `errc::timed_out`.
+        /// Values larger than `INT_MAX` milliseconds are clamped to `INT_MAX` milliseconds.
         std::optional<std::chrono::milliseconds> recv_timeout = std::nullopt;
         /// Maximum time `send`/`send_to` will block waiting for buffer space before
         /// failing with `errc::timed_out`.
+        /// Values larger than `INT_MAX` milliseconds are clamped to `INT_MAX` milliseconds.
         std::optional<std::chrono::milliseconds> send_timeout = std::nullopt;
         /// Allow `bind` to reuse a local address. Equivalent to the POSIX `SO_REUSEADDR`
         /// socket option.

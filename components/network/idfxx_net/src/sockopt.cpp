@@ -5,9 +5,12 @@
 
 #include "detail/error.hpp"
 
+#include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits>
 #include <lwip/opt.h>
 #include <lwip/sockets.h>
 #include <net/if.h>
@@ -77,13 +80,22 @@ result<void> set_timeout(int fd, int optname, std::chrono::milliseconds t) noexc
     if (fd < 0) {
         return error(errc::invalid_state);
     }
+    const int64_t ms = std::clamp<int64_t>(
+        t.count(), std::numeric_limits<int>::min(), std::numeric_limits<int>::max()
+    );
     timeval tv;
-    tv.tv_sec = static_cast<long>(t.count() / 1000);
-    tv.tv_usec = static_cast<long>((t.count() % 1000) * 1000);
+    tv.tv_sec = static_cast<decltype(tv.tv_sec)>(ms / 1000);
+    tv.tv_usec = static_cast<decltype(tv.tv_usec)>((ms % 1000) * 1000);
     if (lwip_setsockopt(fd, SOL_SOCKET, optname, &tv, sizeof(tv)) != 0) {
         return error(errno_to_error_code(errno));
     }
     return {};
+}
+
+result<void> set_keepalive_time(int fd, int optname, std::chrono::seconds t) noexcept {
+    constexpr int64_t max_seconds = std::numeric_limits<uint32_t>::max() / 1000;
+    const auto s = std::clamp<int64_t>(t.count(), std::numeric_limits<int>::min(), max_seconds);
+    return set_int_option(fd, IPPROTO_TCP, optname, static_cast<int>(s));
 }
 
 std::error_code io_error_code(int fd, int errno_value) noexcept {

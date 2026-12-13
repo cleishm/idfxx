@@ -7,7 +7,10 @@
 
 #include <idfxx/net/error>
 
+#include <algorithm>
+#include <cstdint>
 #include <errno.h>
+#include <limits>
 #include <lwip/sockets.h>
 
 namespace idfxx::net::detail {
@@ -33,11 +36,19 @@ result<void> wait(int fd, idfxx::flags<wait_for> what, std::chrono::milliseconds
         pex = &ex;
     }
 
-    timeval tv;
-    tv.tv_sec = static_cast<long>(timeout.count() / 1000);
-    tv.tv_usec = static_cast<long>((timeout.count() % 1000) * 1000);
+    // lwIP reads the timeout as milliseconds in a long. A timeout of INT_MAX milliseconds or longer
+    // has no limit, and lwIP then gets no timeout. A zero or negative timeout polls the socket.
+    // lwIP waits at least one millisecond for a negative timeval, so the timeval is zero instead.
+    timeval tv{};
+    timeval* ptv = nullptr;
+    if (timeout.count() < std::numeric_limits<int>::max()) {
+        const int64_t ms = std::max<int64_t>(timeout.count(), 0);
+        tv.tv_sec = static_cast<decltype(tv.tv_sec)>(ms / 1000);
+        tv.tv_usec = static_cast<decltype(tv.tv_usec)>((ms % 1000) * 1000);
+        ptv = &tv;
+    }
 
-    int n = lwip_select(fd + 1, prd, pwr, pex, &tv);
+    int n = lwip_select(fd + 1, prd, pwr, pex, ptv);
     if (n < 0) {
         return error(errno_to_error_code(errno));
     }
