@@ -5,9 +5,14 @@
 
 #include <idfxx/i2c/master>
 
+#include <algorithm>
 #include <bit>
+#include <chrono>
+#include <cstdint>
 #include <driver/i2c_master.h>
 #include <esp_log.h>
+#include <limits>
+#include <optional>
 #include <utility>
 
 namespace {
@@ -202,19 +207,71 @@ bool master_bus::_try_lock(TickType_t ticks) const {
 }
 
 std::unique_lock<master_bus::bus_mutex>
-master_bus::_lock_for(std::chrono::milliseconds timeout) const {
-    if (timeout.count() < 0) {
-        // The driver treats a negative timeout as waiting indefinitely, so the bus lock does too
+master_bus::_lock_until(std::chrono::steady_clock::time_point deadline) const {
+    // A bus that is free is taken at once, without reading the clock.
+    if (_mux->try_lock(0)) {
+        return std::unique_lock(*_mux, std::adopt_lock);
+    }
+    if (deadline == std::chrono::steady_clock::time_point::max()) {
         return std::unique_lock(*_mux);
     }
-    // A bus that is free is taken at once, without reading the clock.
-    if (_mux->try_lock(0) || try_lock_for(timeout)) {
+    if (try_lock_until(deadline)) {
         return std::unique_lock(*_mux, std::adopt_lock);
     }
     return std::unique_lock(*_mux, std::defer_lock);
 }
 
-std::vector<uint8_t> master_bus::_scan_devices(std::chrono::milliseconds timeout) const {
+namespace {
+
+// The driver converts a timeout in milliseconds to ticks with pdMS_TO_TICKS(). Without
+// CONFIG_FREERTOS_SMP, the macro multiplies by configTICK_RATE_HZ in 32 bits. The limit keeps the
+// product in 32 bits. The driver's parameter is an int, so the limit is also at most INT_MAX. A
+// transfer with more time left than the limit gets the limit. A stuck transfer can then fail
+// before the deadline.
+constexpr int64_t max_xfer_timeout_ms = std::min<int64_t>(
+    std::numeric_limits<int>::max(),
+    std::numeric_limits<uint32_t>::max() / configTICK_RATE_HZ
+);
+
+// Returns the least number of milliseconds that pdMS_TO_TICKS() converts to at least the given
+// number of ticks, or max_xfer_timeout_ms if that is less.
+constexpr int xfer_timeout_ms_for(int64_t ticks) {
+    const int64_t ms = (ticks * 1000 + configTICK_RATE_HZ - 1) / configTICK_RATE_HZ;
+    return static_cast<int>(std::min(ms, max_xfer_timeout_ms));
+}
+
+// Returns true if the driver converts the timeout for the given number of ticks back to at least
+// that many ticks.
+constexpr bool xfer_timeout_keeps_ticks(int64_t ticks) {
+    return static_cast<int64_t>(pdMS_TO_TICKS(xfer_timeout_ms_for(ticks))) >= ticks;
+}
+
+constexpr int64_t max_xfer_timeout_ticks = max_xfer_timeout_ms * configTICK_RATE_HZ / 1000;
+
+static_assert(static_cast<int64_t>(pdMS_TO_TICKS(max_xfer_timeout_ms)) == max_xfer_timeout_ticks);
+static_assert(xfer_timeout_keeps_ticks(1));
+static_assert(xfer_timeout_keeps_ticks(2));
+static_assert(xfer_timeout_keeps_ticks(7));
+static_assert(xfer_timeout_keeps_ticks(configTICK_RATE_HZ + 1));
+static_assert(xfer_timeout_keeps_ticks(max_xfer_timeout_ticks));
+
+} // namespace
+
+std::optional<int> master_bus::_xfer_timeout_ms(std::chrono::steady_clock::time_point deadline) {
+    using clock = std::chrono::steady_clock;
+    if (deadline == clock::time_point::max()) {
+        return -1;
+    }
+    const auto now = clock::now();
+    if (deadline <= now) {
+        return std::nullopt;
+    }
+    // The driver waits for each step of the transfer with a timeout in ticks, and does not repeat
+    // a wait.
+    return xfer_timeout_ms_for(idfxx::detail::single_wait_ticks(deadline - now));
+}
+
+std::vector<uint8_t> master_bus::_scan_devices(std::chrono::microseconds timeout) const {
     if (_handle == nullptr) {
         return {};
     }
@@ -224,7 +281,7 @@ std::vector<uint8_t> master_bus::_scan_devices(std::chrono::milliseconds timeout
 
     // Scan addresses 0x08 to 0x77 (standard 7-bit address range, excluding reserved addresses)
     for (uint8_t addr = 0x08; addr <= 0x77; addr++) {
-        _probe(addr, timeout)
+        _probe(addr, idfxx::detail::deadline_after(timeout))
             .transform([&] {
                 devices.push_back(addr);
                 ESP_LOGD(TAG, "  Found device at address 0x%02X", addr);
@@ -250,13 +307,14 @@ std::vector<uint8_t> master_bus::_scan_devices(std::chrono::milliseconds timeout
 
 // The driver reports ESP_ERR_NOT_FOUND for an absent device, and ESP_ERR_TIMEOUT both for a probe
 // that times out on the bus and for failing to take its own bus lock in time.
-result<void> master_bus::_probe(uint16_t address, std::chrono::milliseconds timeout) const {
+result<void>
+master_bus::_probe(uint16_t address, std::chrono::steady_clock::time_point deadline) const {
     if (_handle == nullptr) {
         return error(errc::invalid_state);
     }
     esp_err_t err;
     {
-        auto lock = _lock_for(timeout);
+        auto lock = _lock_until(deadline);
         if (!lock.owns_lock()) {
             ESP_LOGD(
                 TAG,
@@ -266,7 +324,17 @@ result<void> master_bus::_probe(uint16_t address, std::chrono::milliseconds time
             );
             return error(errc::timeout);
         }
-        err = i2c_master_probe(_handle, address, timeout.count());
+        auto timeout_ms = _xfer_timeout_ms(deadline);
+        if (!timeout_ms) {
+            ESP_LOGD(
+                TAG,
+                "No time left to probe address 0x%02X on I2C bus %d",
+                address,
+                std::to_underlying(_port)
+            );
+            return error(errc::timeout);
+        }
+        err = i2c_master_probe(_handle, address, *timeout_ms);
     }
     // An absent device (ESP_ERR_NOT_FOUND) is the common case during a scan, so it isn't logged
     if (err != ESP_OK && err != ESP_ERR_NOT_FOUND) {

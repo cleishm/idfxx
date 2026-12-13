@@ -153,8 +153,24 @@ struct operation {
  * Represents an I2C bus operating in master mode. Every transfer finishes
  * before the call that starts it returns. Satisfies the TimedLockable named
  * requirement for use with std::lock_guard, std::unique_lock and
- * std::scoped_lock. Transfers and probes take the same lock. Each one waits
- * for the lock for at most its timeout.
+ * std::scoped_lock.
+ *
+ * @par Timeouts
+ * Transfers and probes take the same lock. The timeout of a transfer or a
+ * probe covers both the wait for the bus and the transfer:
+ * - A call that times out while it waits for the bus fails with
+ *   idfxx::errc::timeout. It does not start a transfer.
+ * - A call that acquires the bus with no time left also fails with
+ *   idfxx::errc::timeout. It does not start a transfer.
+ * - A transfer that does not finish in the time that remains fails. The
+ *   driver limits each step of the transfer to the time that remained when
+ *   the transfer started. As a result, a long transfer that progresses slowly
+ *   can end after the timeout.
+ * - A zero or negative timeout does not wait for the bus. As a result, a
+ *   call with such a timeout always fails with idfxx::errc::timeout.
+ * - A timeout of `portMAX_DELAY - 1` ticks or longer, such as
+ *   `std::chrono::milliseconds::max()`, has no limit. A negative timeout,
+ *   such as the `-1` that ESP-IDF uses for no limit, does not wait.
  *
  * This type is non-copyable and move-only. A moved-from
  * object must not be used: any operation other than destruction or
@@ -376,14 +392,14 @@ public:
      * @tparam Rep Duration arithmetic type.
      * @tparam Period Duration period type.
      *
-     * @param timeout Maximum time to wait for each probe.
+     * @param timeout Maximum time to wait for the bus and for the response, for each probe.
      *
      * @return Addresses of responding devices.
      */
     template<typename Rep, typename Period>
     [[nodiscard]] std::vector<uint8_t>
     scan_devices(const std::chrono::duration<Rep, Period>& timeout) const {
-        return _scan_devices(std::chrono::ceil<std::chrono::milliseconds>(timeout));
+        return _scan_devices(idfxx::detail::delay_microseconds(timeout));
     }
 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
@@ -393,9 +409,11 @@ public:
      * @param address Device address.
      *
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
-     * @throws std::system_error with idfxx::errc::not_found if no device acknowledges, with
-     *         idfxx::errc::timeout if the bus could not be acquired in time or the probe timed out
-     *         on the bus (for example, SCL held low), or on another error.
+     * @throws std::system_error with idfxx::errc::not_found if no device acknowledges.
+     * @throws std::system_error with idfxx::errc::timeout if the bus could not be acquired in time,
+     *         if no time was left after the bus was acquired, or if the probe timed out on the bus
+     *         (for example, SCL held low).
+     * @throws std::system_error on another error.
      */
     void probe(uint16_t address) const { probe(address, DEFAULT_TIMEOUT); }
 
@@ -409,13 +427,15 @@ public:
      * @param timeout Maximum time to wait for the bus and for the response.
      *
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
-     * @throws std::system_error with idfxx::errc::not_found if no device acknowledges, with
-     *         idfxx::errc::timeout if the bus could not be acquired in time or the probe timed out
-     *         on the bus (for example, SCL held low), or on another error.
+     * @throws std::system_error with idfxx::errc::not_found if no device acknowledges.
+     * @throws std::system_error with idfxx::errc::timeout if the bus could not be acquired in time,
+     *         if no time was left after the bus was acquired, or if the probe timed out on the bus
+     *         (for example, SCL held low).
+     * @throws std::system_error on another error.
      */
     template<typename Rep, typename Period>
     void probe(uint16_t address, const std::chrono::duration<Rep, Period>& timeout) const {
-        unwrap(_probe(address, std::chrono::ceil<std::chrono::milliseconds>(timeout)));
+        unwrap(_probe(address, idfxx::detail::deadline_after(timeout)));
     }
 #endif
 
@@ -426,8 +446,8 @@ public:
      *
      * @return Success if the device acknowledges, or an error.
      * @retval idfxx::errc::not_found No device acknowledged.
-     * @retval idfxx::errc::timeout The bus could not be acquired in time, or the probe timed out on
-     * the bus (for example, SCL held low). The driver reports both the same way.
+     * @retval idfxx::errc::timeout The bus could not be acquired in time, no time was left after
+     * the bus was acquired, or the probe timed out on the bus (for example, SCL held low).
      */
     [[nodiscard]] result<void> try_probe(uint16_t address) const {
         return try_probe(address, DEFAULT_TIMEOUT);
@@ -444,13 +464,13 @@ public:
      *
      * @return Success if the device acknowledges, or an error.
      * @retval idfxx::errc::not_found No device acknowledged.
-     * @retval idfxx::errc::timeout The bus could not be acquired in time, or the probe timed out on
-     * the bus (for example, SCL held low). The driver reports both the same way.
+     * @retval idfxx::errc::timeout The bus could not be acquired in time, no time was left after
+     * the bus was acquired, or the probe timed out on the bus (for example, SCL held low).
      */
     template<typename Rep, typename Period>
     [[nodiscard]] result<void>
     try_probe(uint16_t address, const std::chrono::duration<Rep, Period>& timeout) const {
-        return _probe(address, std::chrono::ceil<std::chrono::milliseconds>(timeout));
+        return _probe(address, idfxx::detail::deadline_after(timeout));
     }
 
 private:
@@ -466,15 +486,26 @@ private:
 
     void _delete() noexcept;
 
-    // Takes the bus lock, waiting at most timeout. A negative timeout waits indefinitely. The
-    // returned lock doesn't own the mutex if it wasn't acquired in time.
-    [[nodiscard]] std::unique_lock<bus_mutex> _lock_for(std::chrono::milliseconds timeout) const;
+    // Takes the bus lock, waiting until the deadline at most. A deadline of time_point::max()
+    // waits without a limit. The returned lock doesn't own the mutex if it wasn't acquired in
+    // time.
+    [[nodiscard]] std::unique_lock<bus_mutex>
+    _lock_until(std::chrono::steady_clock::time_point deadline) const;
 
     // Takes the bus lock, waiting at most the given number of ticks.
     [[nodiscard]] bool _try_lock(TickType_t ticks) const;
 
-    [[nodiscard]] std::vector<uint8_t> _scan_devices(std::chrono::milliseconds timeout) const;
-    [[nodiscard]] result<void> _probe(uint16_t address, std::chrono::milliseconds timeout) const;
+    // Returns the timeout in milliseconds that the driver gets for a transfer that must end by the
+    // deadline. A deadline of time_point::max() gives -1, which the driver treats as no limit.
+    // Returns std::nullopt if the deadline has passed. A transfer must not start then.
+    [[nodiscard]] static std::optional<int>
+    _xfer_timeout_ms(std::chrono::steady_clock::time_point deadline);
+
+    // The timeout is for each probe. It is not negative, and it is at most
+    // chrono::detail::max_timeout, which means no limit.
+    [[nodiscard]] std::vector<uint8_t> _scan_devices(std::chrono::microseconds timeout) const;
+    [[nodiscard]] result<void>
+    _probe(uint16_t address, std::chrono::steady_clock::time_point deadline) const;
 
     mutable std::unique_ptr<bus_mutex> _mux;
     i2c_master_bus_handle_t _handle = nullptr;
@@ -551,8 +582,12 @@ decode_register_value(std::span<const uint8_t, sizeof(T)> in, std::endian order)
  *   config::scl_wait_us), or it didn't finish within the caller's timeout.
  *   The driver can't tell these apart. They are reported the same way on
  *   every supported ESP-IDF version. For long transfers, raise the timeout.
- * - `idfxx::errc::timeout`: the bus could not be acquired within the timeout.
+ * - `idfxx::errc::timeout`: the call timed out while it waited for the bus,
+ *   or it acquired the bus with no time left. No transfer starts.
  * - Other driver errors are passed through.
+ *
+ * The timeout of each call covers both the wait for the bus and the
+ * transfer. See master_bus for the timeout rules.
  *
  * This type is non-copyable and move-only. A moved-from
  * object must not be used: any operation other than destruction or
@@ -714,9 +749,11 @@ public:
      * @brief Probes the device.
      *
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
-     * @throws std::system_error with idfxx::errc::not_found if the device does not acknowledge,
-     * with idfxx::errc::timeout if the bus could not be acquired in time or the probe timed out on
-     *         the bus (for example, SCL held low), or on another error.
+     * @throws std::system_error with idfxx::errc::not_found if the device does not acknowledge.
+     * @throws std::system_error with idfxx::errc::timeout if the bus could not be acquired in time,
+     *         if no time was left after the bus was acquired, or if the probe timed out on the bus
+     *         (for example, SCL held low).
+     * @throws std::system_error on another error.
      */
     void probe() const { probe(DEFAULT_TIMEOUT); }
 
@@ -729,9 +766,11 @@ public:
      * @param timeout Maximum time to wait for the bus and for the response.
      *
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
-     * @throws std::system_error with idfxx::errc::not_found if the device does not acknowledge,
-     * with idfxx::errc::timeout if the bus could not be acquired in time or the probe timed out on
-     *         the bus (for example, SCL held low), or on another error.
+     * @throws std::system_error with idfxx::errc::not_found if the device does not acknowledge.
+     * @throws std::system_error with idfxx::errc::timeout if the bus could not be acquired in time,
+     *         if no time was left after the bus was acquired, or if the probe timed out on the bus
+     *         (for example, SCL held low).
+     * @throws std::system_error on another error.
      */
     template<typename Rep, typename Period>
     void probe(const std::chrono::duration<Rep, Period>& timeout) const {
@@ -744,8 +783,8 @@ public:
      *
      * @return Success if the device acknowledges, or an error.
      * @retval idfxx::errc::not_found The device did not acknowledge.
-     * @retval idfxx::errc::timeout The bus could not be acquired in time, or the probe timed out on
-     * the bus (for example, SCL held low). The driver reports both the same way.
+     * @retval idfxx::errc::timeout The bus could not be acquired in time, no time was left after
+     * the bus was acquired, or the probe timed out on the bus (for example, SCL held low).
      */
     [[nodiscard]] result<void> try_probe() const { return try_probe(DEFAULT_TIMEOUT); }
 
@@ -759,15 +798,15 @@ public:
      *
      * @return Success if the device acknowledges, or an error.
      * @retval idfxx::errc::not_found The device did not acknowledge.
-     * @retval idfxx::errc::timeout The bus could not be acquired in time, or the probe timed out on
-     * the bus (for example, SCL held low). The driver reports both the same way.
+     * @retval idfxx::errc::timeout The bus could not be acquired in time, no time was left after
+     * the bus was acquired, or the probe timed out on the bus (for example, SCL held low).
      */
     template<typename Rep, typename Period>
     [[nodiscard]] result<void> try_probe(const std::chrono::duration<Rep, Period>& timeout) const {
         if (_handle == nullptr) {
             return error(errc::invalid_state);
         }
-        return _bus->try_probe(_address, std::chrono::ceil<std::chrono::milliseconds>(timeout));
+        return _bus->try_probe(_address, timeout);
     }
 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
@@ -794,7 +833,7 @@ public:
      * @tparam Period Duration period type.
      *
      * @param data Data to transmit.
-     * @param timeout Maximum time to wait for completion.
+     * @param timeout Maximum time to wait for the bus and for the transfer.
      *
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error on error.
@@ -825,7 +864,7 @@ public:
      * @tparam Period Duration period type.
      *
      * @param data Bytes to transmit, written as a braced list.
-     * @param timeout Maximum time to wait for completion.
+     * @param timeout Maximum time to wait for the bus and for the transfer.
      *
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error on error.
@@ -892,7 +931,7 @@ public:
      * @tparam Period Duration period type.
      *
      * @param buffers Buffers to transmit, in order.
-     * @param timeout Maximum time to wait for completion.
+     * @param timeout Maximum time to wait for the bus and for the transfer.
      *
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error on error.
@@ -924,14 +963,14 @@ public:
      * @tparam Period Duration period type.
      *
      * @param data Data to transmit.
-     * @param timeout Maximum time to wait for completion.
+     * @param timeout Maximum time to wait for the bus and for the transfer.
      *
      * @return Success, or an error.
      */
     template<typename Rep, typename Period>
     [[nodiscard]] result<void>
     try_transmit(byte_view data, const std::chrono::duration<Rep, Period>& timeout) {
-        return _try_transmit(data, std::chrono::ceil<std::chrono::milliseconds>(timeout));
+        return _try_transmit(data, idfxx::detail::deadline_after(timeout));
     }
 
     /**
@@ -952,7 +991,7 @@ public:
      * @tparam Period Duration period type.
      *
      * @param data Bytes to transmit, written as a braced list.
-     * @param timeout Maximum time to wait for completion.
+     * @param timeout Maximum time to wait for the bus and for the transfer.
      *
      * @return Success, or an error.
      */
@@ -1006,7 +1045,7 @@ public:
      * @tparam Period Duration period type.
      *
      * @param buffers Buffers to transmit, in order.
-     * @param timeout Maximum time to wait for completion.
+     * @param timeout Maximum time to wait for the bus and for the transfer.
      *
      * @return Success, or an error.
      */
@@ -1015,9 +1054,7 @@ public:
         std::span<const byte_view> buffers,
         const std::chrono::duration<Rep, Period>& timeout
     ) {
-        return _try_multi_buffer_transmit(
-            buffers, std::chrono::ceil<std::chrono::milliseconds>(timeout)
-        );
+        return _try_multi_buffer_transmit(buffers, idfxx::detail::deadline_after(timeout));
     }
 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
@@ -1045,7 +1082,7 @@ public:
      * @tparam Period Duration period type.
      *
      * @param new_address The new device address.
-     * @param timeout Maximum time to wait for completion.
+     * @param timeout Maximum time to wait for the bus and for the transfer.
      *
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error with idfxx::errc::invalid_arg if @p new_address doesn't fit the
@@ -1084,7 +1121,7 @@ public:
      * @tparam Period Duration period type.
      *
      * @param new_address The new device address.
-     * @param timeout Maximum time to wait for completion.
+     * @param timeout Maximum time to wait for the bus and for the transfer.
      *
      * @return Success, or an error.
      * @retval idfxx::errc::invalid_arg @p new_address doesn't fit the device's addressing mode:
@@ -1094,9 +1131,7 @@ public:
     template<typename Rep, typename Period>
     [[nodiscard]] result<void>
     try_change_address(uint16_t new_address, const std::chrono::duration<Rep, Period>& timeout) {
-        return _try_change_address(
-            new_address, std::chrono::ceil<std::chrono::milliseconds>(timeout)
-        );
+        return _try_change_address(new_address, idfxx::detail::deadline_after(timeout));
     }
 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
@@ -1142,7 +1177,7 @@ public:
      * @tparam Period Duration period type.
      *
      * @param ops Operations to execute.
-     * @param timeout Maximum time to wait for completion.
+     * @param timeout Maximum time to wait for the bus and for the transfer.
      *
      * @note With ESP-IDF 6.1 or later and CONFIG_I2C_ISR_IRAM_SAFE enabled, receive buffers
      *       must reside in internal RAM (not PSRAM). Otherwise the call fails with
@@ -1188,7 +1223,7 @@ public:
      * @tparam Period Duration period type.
      *
      * @param ops Operations to execute.
-     * @param timeout Maximum time to wait for completion.
+     * @param timeout Maximum time to wait for the bus and for the transfer.
      *
      * @return Success, or an error.
      *
@@ -1201,7 +1236,7 @@ public:
         std::span<const operation> ops,
         const std::chrono::duration<Rep, Period>& timeout
     ) {
-        return _try_execute_operations(ops, std::chrono::ceil<std::chrono::milliseconds>(timeout));
+        return _try_execute_operations(ops, idfxx::detail::deadline_after(timeout));
     }
 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
@@ -1234,7 +1269,7 @@ public:
      * @tparam Period Duration period type.
      *
      * @param buf     Buffer for received data.
-     * @param timeout Maximum time to wait for completion.
+     * @param timeout Maximum time to wait for the bus and for the transfer.
      *
      * @note With ESP-IDF 6.1 or later and CONFIG_I2C_ISR_IRAM_SAFE enabled, receive buffers
      *       must reside in internal RAM (not PSRAM). Otherwise the call fails with
@@ -1277,7 +1312,7 @@ public:
      * @tparam Rep Duration arithmetic type.
      * @tparam Period Duration period type.
      *
-     * @param timeout Maximum time to wait for completion.
+     * @param timeout Maximum time to wait for the bus and for the transfer.
      *
      * @return The bytes received.
      *
@@ -1321,7 +1356,7 @@ public:
      * @tparam Period Duration period type.
      *
      * @param buf     Buffer for received data.
-     * @param timeout Maximum time to wait for completion.
+     * @param timeout Maximum time to wait for the bus and for the transfer.
      *
      * @return Success, or an error.
      *
@@ -1332,7 +1367,7 @@ public:
     template<typename Rep, typename Period>
     [[nodiscard]] result<void>
     try_receive(byte_span buf, const std::chrono::duration<Rep, Period>& timeout) {
-        return _try_receive(buf, std::chrono::ceil<std::chrono::milliseconds>(timeout));
+        return _try_receive(buf, idfxx::detail::deadline_after(timeout));
     }
 
     /**
@@ -1359,7 +1394,7 @@ public:
      * @tparam Rep Duration arithmetic type.
      * @tparam Period Duration period type.
      *
-     * @param timeout Maximum time to wait for completion.
+     * @param timeout Maximum time to wait for the bus and for the transfer.
      *
      * @return The bytes received, or an error.
      *
@@ -1401,7 +1436,7 @@ public:
      *
      * @param reg Register address, sent in the size set by config::register_address.
      * @param buf Data to write.
-     * @param timeout Maximum time to wait for completion.
+     * @param timeout Maximum time to wait for the bus and for the transfer.
      *
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error with idfxx::errc::invalid_arg if @p reg exceeds 0xFF on a device
@@ -1439,7 +1474,7 @@ public:
      *
      * @param reg     Register address, sent in the size set by config::register_address.
      * @param data    Bytes to write, written as a braced list.
-     * @param timeout Maximum time to wait for completion.
+     * @param timeout Maximum time to wait for the bus and for the transfer.
      *
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error with idfxx::errc::invalid_arg if @p reg exceeds 0xFF on a device
@@ -1474,7 +1509,7 @@ public:
      *
      * @param reg     Register address, sent in the size set by config::register_address.
      * @param value   Byte to write.
-     * @param timeout Maximum time to wait for completion.
+     * @param timeout Maximum time to wait for the bus and for the transfer.
      *
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error with idfxx::errc::invalid_arg if @p reg exceeds 0xFF on a device
@@ -1528,7 +1563,7 @@ public:
      * @param value   Value to write.
      * @param order   Byte order that the device expects: std::endian::big (most significant byte
      *                first) or std::endian::little.
-     * @param timeout Maximum time to wait for completion.
+     * @param timeout Maximum time to wait for the bus and for the transfer.
      *
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error with idfxx::errc::invalid_arg if @p reg exceeds 0xFF on a device
@@ -1586,7 +1621,7 @@ public:
      *
      * @param reg Register address, sent in the size set by config::register_address.
      * @param buf Data to write.
-     * @param timeout Maximum time to wait for completion.
+     * @param timeout Maximum time to wait for the bus and for the transfer.
      *
      * @return Success, or an error.
      * @retval idfxx::errc::invalid_arg @p reg exceeds 0xFF on a device using one-byte register
@@ -1598,7 +1633,7 @@ public:
         byte_view buf,
         const std::chrono::duration<Rep, Period>& timeout
     ) {
-        return _try_write_register(reg, buf, std::chrono::ceil<std::chrono::milliseconds>(timeout));
+        return _try_write_register(reg, buf, idfxx::detail::deadline_after(timeout));
     }
 
     /**
@@ -1624,7 +1659,7 @@ public:
      *
      * @param reg     Register address, sent in the size set by config::register_address.
      * @param data    Bytes to write, written as a braced list.
-     * @param timeout Maximum time to wait for completion.
+     * @param timeout Maximum time to wait for the bus and for the transfer.
      *
      * @return Success, or an error.
      * @retval idfxx::errc::invalid_arg @p reg exceeds 0xFF on a device using one-byte register
@@ -1661,7 +1696,7 @@ public:
      *
      * @param reg     Register address, sent in the size set by config::register_address.
      * @param value   Byte to write.
-     * @param timeout Maximum time to wait for completion.
+     * @param timeout Maximum time to wait for the bus and for the transfer.
      *
      * @return Success, or an error.
      * @retval idfxx::errc::invalid_arg @p reg exceeds 0xFF on a device using one-byte register
@@ -1674,7 +1709,7 @@ public:
         const std::chrono::duration<Rep, Period>& timeout
     ) {
         return _try_write_register(
-            reg, byte_view{&value, 1}, std::chrono::ceil<std::chrono::milliseconds>(timeout)
+            reg, byte_view{&value, 1}, idfxx::detail::deadline_after(timeout)
         );
     }
 
@@ -1714,7 +1749,7 @@ public:
      * @param value   Value to write.
      * @param order   Byte order that the device expects: std::endian::big (most significant byte
      *                first) or std::endian::little.
-     * @param timeout Maximum time to wait for completion.
+     * @param timeout Maximum time to wait for the bus and for the transfer.
      *
      * @return Success, or an error.
      * @retval idfxx::errc::invalid_arg @p reg exceeds 0xFF on a device using one-byte register
@@ -1729,7 +1764,7 @@ public:
     ) {
         std::array<uint8_t, sizeof(T)> buf;
         detail::encode_register_value<T>(value, order, buf);
-        return _try_write_register(reg, buf, std::chrono::ceil<std::chrono::milliseconds>(timeout));
+        return _try_write_register(reg, buf, idfxx::detail::deadline_after(timeout));
     }
 
     /** @cond INTERNAL */
@@ -1782,7 +1817,7 @@ public:
      *
      * @param registers Register addresses, each sent in the size set by config::register_address.
      * @param buf       Data to write to each register.
-     * @param timeout   Maximum time to wait for completion.
+     * @param timeout   Maximum time to wait for the bus and for all of the writes.
      *
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error with idfxx::errc::invalid_arg if a register in @p registers exceeds
@@ -1827,7 +1862,7 @@ public:
      *
      * @param registers Register addresses, each sent in the size set by config::register_address.
      * @param data      Bytes to write to each register, written as a braced list.
-     * @param timeout   Maximum time to wait for completion.
+     * @param timeout   Maximum time to wait for the bus and for all of the writes.
      *
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error with idfxx::errc::invalid_arg if a register in @p registers exceeds
@@ -1875,7 +1910,7 @@ public:
      *
      * @param registers Register addresses, each sent in the size set by config::register_address.
      * @param buf       Data to write to each register.
-     * @param timeout   Maximum time to wait for completion.
+     * @param timeout   Maximum time to wait for the bus and for all of the writes.
      *
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error with idfxx::errc::invalid_arg if a register in @p registers exceeds
@@ -1927,7 +1962,7 @@ public:
      *
      * @param registers Register addresses, each sent in the size set by config::register_address.
      * @param data      Bytes to write to each register, written as a braced list.
-     * @param timeout   Maximum time to wait for completion.
+     * @param timeout   Maximum time to wait for the bus and for all of the writes.
      *
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error with idfxx::errc::invalid_arg if a register in @p registers exceeds
@@ -1974,7 +2009,7 @@ public:
      *
      * @param registers Register addresses, each sent in the size set by config::register_address.
      * @param buf       Data to write to each register.
-     * @param timeout   Maximum time to wait for completion.
+     * @param timeout   Maximum time to wait for the bus and for all of the writes.
      *
      * @return Success, or an error.
      * @retval idfxx::errc::invalid_arg A register in @p registers exceeds 0xFF on a device using
@@ -1986,9 +2021,7 @@ public:
         byte_view buf,
         const std::chrono::duration<Rep, Period>& timeout
     ) {
-        return _try_write_registers(
-            registers, buf, std::chrono::ceil<std::chrono::milliseconds>(timeout)
-        );
+        return _try_write_registers(registers, buf, idfxx::detail::deadline_after(timeout));
     }
 
     /**
@@ -2022,7 +2055,7 @@ public:
      *
      * @param registers Register addresses, each sent in the size set by config::register_address.
      * @param data      Bytes to write to each register, written as a braced list.
-     * @param timeout   Maximum time to wait for completion.
+     * @param timeout   Maximum time to wait for the bus and for all of the writes.
      *
      * @return Success, or an error.
      * @retval idfxx::errc::invalid_arg A register in @p registers exceeds 0xFF on a device using
@@ -2071,7 +2104,7 @@ public:
      *
      * @param registers Register addresses, each sent in the size set by config::register_address.
      * @param buf       Data to write to each register.
-     * @param timeout   Maximum time to wait for completion.
+     * @param timeout   Maximum time to wait for the bus and for all of the writes.
      *
      * @return Success, or an error.
      * @retval idfxx::errc::invalid_arg A register in @p registers exceeds 0xFF on a device using
@@ -2121,7 +2154,7 @@ public:
      *
      * @param registers Register addresses, each sent in the size set by config::register_address.
      * @param data      Bytes to write to each register, written as a braced list.
-     * @param timeout   Maximum time to wait for completion.
+     * @param timeout   Maximum time to wait for the bus and for all of the writes.
      *
      * @return Success, or an error.
      * @retval idfxx::errc::invalid_arg A register in @p registers exceeds 0xFF on a device using
@@ -2178,7 +2211,7 @@ public:
      *
      * @param reg     Register address, sent in the size set by config::register_address.
      * @param buf     Buffer for received data.
-     * @param timeout Maximum time to wait for completion.
+     * @param timeout Maximum time to wait for the bus and for the transfer.
      *
      * @note With ESP-IDF 6.1 or later and CONFIG_I2C_ISR_IRAM_SAFE enabled, receive buffers
      *       must reside in internal RAM (not PSRAM). Otherwise the call fails with
@@ -2235,7 +2268,7 @@ public:
      * @tparam Period Duration period type.
      *
      * @param reg     Register address, sent in the size set by config::register_address.
-     * @param timeout Maximum time to wait for completion.
+     * @param timeout Maximum time to wait for the bus and for the transfer.
      *
      * @return The bytes read.
      *
@@ -2282,7 +2315,7 @@ public:
      * @tparam Period Duration period type.
      *
      * @param reg     Register address, sent in the size set by config::register_address.
-     * @param timeout Maximum time to wait for completion.
+     * @param timeout Maximum time to wait for the bus and for the transfer.
      *
      * @return The byte read.
      *
@@ -2347,7 +2380,7 @@ public:
      * @param reg     Register address, sent in the size set by config::register_address.
      * @param order   Byte order that the device sends: std::endian::big (most significant byte
      *                first) or std::endian::little.
-     * @param timeout Maximum time to wait for completion.
+     * @param timeout Maximum time to wait for the bus and for the transfer.
      *
      * @return The value read.
      *
@@ -2408,7 +2441,7 @@ public:
      *
      * @param reg     Register address, sent in the size set by config::register_address.
      * @param buf     Buffer for received data.
-     * @param timeout Maximum time to wait for completion.
+     * @param timeout Maximum time to wait for the bus and for the transfer.
      *
      * @return Success, or an error.
      * @retval idfxx::errc::invalid_arg @p reg exceeds 0xFF on a device using one-byte register
@@ -2424,7 +2457,7 @@ public:
         byte_span buf,
         const std::chrono::duration<Rep, Period>& timeout
     ) {
-        return _try_read_register(reg, buf, std::chrono::ceil<std::chrono::milliseconds>(timeout));
+        return _try_read_register(reg, buf, idfxx::detail::deadline_after(timeout));
     }
 
     /**
@@ -2462,7 +2495,7 @@ public:
      * @tparam Period Duration period type.
      *
      * @param reg     Register address, sent in the size set by config::register_address.
-     * @param timeout Maximum time to wait for completion.
+     * @param timeout Maximum time to wait for the bus and for the transfer.
      *
      * @return The bytes read, or an error.
      * @retval idfxx::errc::invalid_arg @p reg exceeds 0xFF on a device using one-byte register
@@ -2477,7 +2510,7 @@ public:
     [[nodiscard]] result<std::array<uint8_t, N>>
     try_read_register(uint16_t reg, const std::chrono::duration<Rep, Period>& timeout) {
         std::array<uint8_t, N> buf{};
-        return _try_read_register(reg, buf, std::chrono::ceil<std::chrono::milliseconds>(timeout))
+        return _try_read_register(reg, buf, idfxx::detail::deadline_after(timeout))
             .transform([&]() { return buf; });
     }
 
@@ -2511,7 +2544,7 @@ public:
      * @tparam Period Duration period type.
      *
      * @param reg     Register address, sent in the size set by config::register_address.
-     * @param timeout Maximum time to wait for completion.
+     * @param timeout Maximum time to wait for the bus and for the transfer.
      *
      * @return The byte read, or an error.
      * @retval idfxx::errc::invalid_arg @p reg exceeds 0xFF on a device using one-byte register
@@ -2569,7 +2602,7 @@ public:
      * @param reg     Register address, sent in the size set by config::register_address.
      * @param order   Byte order that the device sends: std::endian::big (most significant byte
      *                first) or std::endian::little.
-     * @param timeout Maximum time to wait for completion.
+     * @param timeout Maximum time to wait for the bus and for the transfer.
      *
      * @return The value read, or an error.
      * @retval idfxx::errc::invalid_arg @p reg exceeds 0xFF on a device using one-byte register
@@ -2605,28 +2638,42 @@ private:
     [[nodiscard]] result<void> _map_xfer_error(esp_err_t err, const char* op) const;
 
     [[nodiscard]] std::unique_lock<master_bus::bus_mutex>
-    _lock_bus(std::chrono::milliseconds timeout) const;
+    _lock_bus(std::chrono::steady_clock::time_point deadline) const;
 
-    [[nodiscard]] result<void> _try_transmit(byte_view data, std::chrono::milliseconds timeout);
+    // The bus lock of a transfer, and the timeout in milliseconds that the driver gets.
+    struct xfer;
+
+    // Takes the bus lock for a transfer that must end by the deadline. Fails with errc::timeout if
+    // the bus is not acquired in time, or if the deadline passes before the transfer can start.
+    [[nodiscard]] result<xfer> _begin_xfer(std::chrono::steady_clock::time_point deadline) const;
+
+    [[nodiscard]] result<void>
+    _try_transmit(byte_view data, std::chrono::steady_clock::time_point deadline);
     [[nodiscard]] result<void> _try_multi_buffer_transmit(
         std::span<const byte_view> buffers,
-        std::chrono::milliseconds timeout
+        std::chrono::steady_clock::time_point deadline
     );
     [[nodiscard]] result<void>
-    _try_change_address(uint16_t new_address, std::chrono::milliseconds timeout);
+    _try_change_address(uint16_t new_address, std::chrono::steady_clock::time_point deadline);
+    [[nodiscard]] result<void> _try_execute_operations(
+        std::span<const operation> ops,
+        std::chrono::steady_clock::time_point deadline
+    );
     [[nodiscard]] result<void>
-    _try_execute_operations(std::span<const operation> ops, std::chrono::milliseconds timeout);
-    [[nodiscard]] result<void> _try_receive(byte_span buf, std::chrono::milliseconds timeout);
+    _try_receive(byte_span buf, std::chrono::steady_clock::time_point deadline);
 
-    [[nodiscard]] result<void>
-    _try_write_register(uint16_t reg, byte_view buf, std::chrono::milliseconds timeout);
+    [[nodiscard]] result<void> _try_write_register(
+        uint16_t reg,
+        byte_view buf,
+        std::chrono::steady_clock::time_point deadline
+    );
     [[nodiscard]] result<void> _try_write_registers(
         std::span<const uint16_t> registers,
         byte_view buf,
-        std::chrono::milliseconds timeout
+        std::chrono::steady_clock::time_point deadline
     );
     [[nodiscard]] result<void>
-    _try_read_register(uint16_t reg, byte_span buf, std::chrono::milliseconds timeout);
+    _try_read_register(uint16_t reg, byte_span buf, std::chrono::steady_clock::time_point deadline);
 
     master_bus* _bus = nullptr;
     i2c_master_dev_handle_t _handle = nullptr;

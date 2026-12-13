@@ -11,6 +11,8 @@
 #include <driver/i2c_master.h>
 #include <esp_idf_version.h>
 #include <esp_log.h>
+#include <mutex>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -208,11 +210,10 @@ result<void> master_device::_map_xfer_error(esp_err_t err, const char* op) const
     return error(err);
 }
 
-// Takes the bus lock for a transfer, waiting at most the transfer's timeout. The driver call that
-// follows is given the caller's timeout unchanged.
+// Takes the bus lock for a transfer, waiting until the deadline at most.
 std::unique_lock<master_bus::bus_mutex>
-master_device::_lock_bus(std::chrono::milliseconds timeout) const {
-    auto lock = _bus->_lock_for(timeout);
+master_device::_lock_bus(std::chrono::steady_clock::time_point deadline) const {
+    auto lock = _bus->_lock_until(deadline);
     if (!lock.owns_lock()) {
         ESP_LOGD(
             TAG,
@@ -224,6 +225,31 @@ master_device::_lock_bus(std::chrono::milliseconds timeout) const {
     return lock;
 }
 
+struct master_device::xfer {
+    std::unique_lock<master_bus::bus_mutex> lock;
+    int timeout_ms;
+};
+
+// The deadline is checked while the bus lock is held.
+result<master_device::xfer>
+master_device::_begin_xfer(std::chrono::steady_clock::time_point deadline) const {
+    auto lock = _lock_bus(deadline);
+    if (!lock.owns_lock()) {
+        return error(errc::timeout);
+    }
+    auto timeout_ms = master_bus::_xfer_timeout_ms(deadline);
+    if (!timeout_ms) {
+        ESP_LOGD(
+            TAG,
+            "No time left for a transfer on bus port %d to device at address 0x%04X",
+            std::to_underlying(_bus->port()),
+            _address
+        );
+        return error(errc::timeout);
+    }
+    return xfer{.lock = std::move(lock), .timeout_ms = *timeout_ms};
+}
+
 // The driver takes byte buffers as uint8_t.
 static const uint8_t* as_u8(const std::byte* p) {
     return reinterpret_cast<const uint8_t*>(p);
@@ -233,29 +259,30 @@ static uint8_t* as_u8(std::byte* p) {
     return reinterpret_cast<uint8_t*>(p);
 }
 
-result<void> master_device::_try_transmit(byte_view data, std::chrono::milliseconds timeout) {
+result<void>
+master_device::_try_transmit(byte_view data, std::chrono::steady_clock::time_point deadline) {
     if (_handle == nullptr) {
         return error(errc::invalid_state);
     }
-    auto lock = _lock_bus(timeout);
-    if (!lock.owns_lock()) {
-        return error(errc::timeout);
+    auto x = _begin_xfer(deadline);
+    if (!x) {
+        return error(x.error());
     }
     return _map_xfer_error(
-        i2c_master_transmit(_handle, as_u8(data.data()), data.size(), timeout.count()), "transmit"
+        i2c_master_transmit(_handle, as_u8(data.data()), data.size(), x->timeout_ms), "transmit"
     );
 }
 
 result<void> master_device::_try_multi_buffer_transmit(
     std::span<const byte_view> buffers,
-    std::chrono::milliseconds timeout
+    std::chrono::steady_clock::time_point deadline
 ) {
     if (_handle == nullptr) {
         return error(errc::invalid_state);
     }
-    auto lock = _lock_bus(timeout);
-    if (!lock.owns_lock()) {
-        return error(errc::timeout);
+    auto x = _begin_xfer(deadline);
+    if (!x) {
+        return error(x.error());
     }
 
     constexpr size_t SBO_SIZE = 8;
@@ -278,13 +305,15 @@ result<void> master_device::_try_multi_buffer_transmit(
     }
 
     return _map_xfer_error(
-        i2c_master_multi_buffer_transmit(_handle, info, buffers.size(), timeout.count()),
+        i2c_master_multi_buffer_transmit(_handle, info, buffers.size(), x->timeout_ms),
         "multi_buffer_transmit"
     );
 }
 
-result<void>
-master_device::_try_change_address(uint16_t new_address, std::chrono::milliseconds timeout) {
+result<void> master_device::_try_change_address(
+    uint16_t new_address,
+    std::chrono::steady_clock::time_point deadline
+) {
     if (_handle == nullptr) {
         return error(errc::invalid_state);
     }
@@ -300,12 +329,12 @@ master_device::_try_change_address(uint16_t new_address, std::chrono::millisecon
         );
         return error(errc::invalid_arg);
     }
-    auto lock = _lock_bus(timeout);
-    if (!lock.owns_lock()) {
-        return error(errc::timeout);
+    auto x = _begin_xfer(deadline);
+    if (!x) {
+        return error(x.error());
     }
     auto r = _map_xfer_error(
-        i2c_master_device_change_address(_handle, new_address, timeout.count()), "change_address"
+        i2c_master_device_change_address(_handle, new_address, x->timeout_ms), "change_address"
     );
     if (r) {
         _address = new_address;
@@ -315,14 +344,14 @@ master_device::_try_change_address(uint16_t new_address, std::chrono::millisecon
 
 result<void> master_device::_try_execute_operations(
     std::span<const operation> ops,
-    std::chrono::milliseconds timeout
+    std::chrono::steady_clock::time_point deadline
 ) {
     if (_handle == nullptr) {
         return error(errc::invalid_state);
     }
-    auto lock = _lock_bus(timeout);
-    if (!lock.owns_lock()) {
-        return error(errc::timeout);
+    auto x = _begin_xfer(deadline);
+    if (!x) {
+        return error(x.error());
     }
 
     constexpr size_t SBO_SIZE = 8;
@@ -359,33 +388,37 @@ result<void> master_device::_try_execute_operations(
     }
 
     return _map_xfer_error(
-        i2c_master_execute_defined_operations(_handle, jobs, ops.size(), timeout.count()),
+        i2c_master_execute_defined_operations(_handle, jobs, ops.size(), x->timeout_ms),
         "execute_operations"
     );
 }
 
-result<void> master_device::_try_receive(byte_span buf, std::chrono::milliseconds timeout) {
+result<void>
+master_device::_try_receive(byte_span buf, std::chrono::steady_clock::time_point deadline) {
     if (_handle == nullptr) {
         return error(errc::invalid_state);
     }
-    auto lock = _lock_bus(timeout);
-    if (!lock.owns_lock()) {
-        return error(errc::timeout);
+    auto x = _begin_xfer(deadline);
+    if (!x) {
+        return error(x.error());
     }
     return _map_xfer_error(
-        i2c_master_receive(_handle, as_u8(buf.data()), buf.size(), timeout.count()), "receive"
+        i2c_master_receive(_handle, as_u8(buf.data()), buf.size(), x->timeout_ms), "receive"
     );
 }
 
-result<void>
-master_device::_try_write_register(uint16_t reg, byte_view buf, std::chrono::milliseconds timeout) {
-    return _try_write_registers(std::span<const uint16_t>(&reg, 1), buf, timeout);
+result<void> master_device::_try_write_register(
+    uint16_t reg,
+    byte_view buf,
+    std::chrono::steady_clock::time_point deadline
+) {
+    return _try_write_registers(std::span<const uint16_t>(&reg, 1), buf, deadline);
 }
 
 result<void> master_device::_try_write_registers(
     std::span<const uint16_t> registers,
     byte_view buf,
-    std::chrono::milliseconds timeout
+    std::chrono::steady_clock::time_point deadline
 ) {
     if (_handle == nullptr) {
         return error(errc::invalid_state);
@@ -395,8 +428,9 @@ result<void> master_device::_try_write_registers(
         })) {
         return error(errc::invalid_arg);
     }
-    // Held across every register so that no other transfer runs between the writes
-    auto lock = _lock_bus(timeout);
+    // Held across every register so that no other transfer runs between the writes. Every write
+    // shares the deadline.
+    auto lock = _lock_bus(deadline);
     if (!lock.owns_lock()) {
         return error(errc::timeout);
     }
@@ -407,15 +441,18 @@ result<void> master_device::_try_write_registers(
         uint8_t reg_bytes[2];
         auto reg_size = encode_register(_register_address, reg, reg_bytes);
         const std::array<byte_view, 2> buffers{byte_view{reg_bytes, reg_size}, buf};
-        if (auto r = _try_multi_buffer_transmit(buffers, timeout); !r) {
+        if (auto r = _try_multi_buffer_transmit(buffers, deadline); !r) {
             return r;
         }
     }
     return {};
 }
 
-result<void>
-master_device::_try_read_register(uint16_t reg, byte_span buf, std::chrono::milliseconds timeout) {
+result<void> master_device::_try_read_register(
+    uint16_t reg,
+    byte_span buf,
+    std::chrono::steady_clock::time_point deadline
+) {
     if (_handle == nullptr) {
         return error(errc::invalid_state);
     }
@@ -425,13 +462,13 @@ master_device::_try_read_register(uint16_t reg, byte_span buf, std::chrono::mill
 
     uint8_t reg_bytes[2];
     auto reg_size = encode_register(_register_address, reg, reg_bytes);
-    auto lock = _lock_bus(timeout);
-    if (!lock.owns_lock()) {
-        return error(errc::timeout);
+    auto x = _begin_xfer(deadline);
+    if (!x) {
+        return error(x.error());
     }
     return _map_xfer_error(
         i2c_master_transmit_receive(
-            _handle, reg_bytes, reg_size, as_u8(buf.data()), buf.size(), timeout.count()
+            _handle, reg_bytes, reg_size, as_u8(buf.data()), buf.size(), x->timeout_ms
         ),
         "read_register"
     );

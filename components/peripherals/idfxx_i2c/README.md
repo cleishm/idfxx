@@ -7,8 +7,8 @@ Type-safe I2C master bus driver for ESP32.
 ## Features
 
 - I2C bus and device lifecycle management
-- Thread-safe bus access with a `TimedLockable` interface. Each transfer waits for the bus for at
-  most its timeout
+- Thread-safe bus access with a `TimedLockable` interface. The timeout of each transfer covers both
+  the wait for the bus and the transfer
 - Device scanning and probing
 - Register-based read/write operations (one-byte or two-byte register addresses), including single
   bytes and multi-byte integer values in a chosen byte order
@@ -263,8 +263,21 @@ uint8_t value = device.read_register(0x00, 500ms);
 // Default timeout is 50ms (idfxx::i2c::DEFAULT_TIMEOUT)
 ```
 
-The timeout bounds both the wait for the bus lock and the transfer itself. A transfer that doesn't
-finish in time fails with `idfxx::errc::invalid_response`, so raise the timeout for long transfers.
+The timeout covers both the wait for the bus lock and the transfer itself:
+
+- A call that times out while it waits for the bus fails with `idfxx::errc::timeout`. It does not
+  start a transfer.
+- A call that acquires the bus with no time left also fails with `idfxx::errc::timeout`. It does not
+  start a transfer.
+- A transfer that doesn't finish in the time that remains fails with
+  `idfxx::errc::invalid_response`. The driver limits each step of the transfer to the time that
+  remained when the transfer started. As a result, a long transfer that progresses slowly can end
+  after the timeout. Raise the timeout for long transfers.
+- A zero or negative timeout does not wait for the bus. As a result, a call with such a timeout
+  always fails with `idfxx::errc::timeout`.
+- A timeout of `portMAX_DELAY - 1` ticks or longer, such as `std::chrono::milliseconds::max()`, has
+  no limit. A negative timeout, such as the `-1` that ESP-IDF uses for no limit, does not wait.
+  Before idfxx_i2c 3.0.2, a timeout of `-1ms` had no limit.
 
 ## API Overview
 
@@ -342,7 +355,8 @@ the exception-based methods).
   the bus (including clock stretching beyond `scl_wait_us`), or it didn't finish within the timeout.
   The driver can't tell these apart. They are reported the same way on every supported ESP-IDF
   version. For long transfers, raise the timeout.
-- `idfxx::errc::timeout` - The bus could not be acquired within the timeout
+- `idfxx::errc::timeout` - The bus could not be acquired within the timeout, or no time was left
+  after the bus was acquired. No transfer starts
 - `idfxx::errc::invalid_arg` - An argument was rejected before anything was sent: a register above
   0xFF with one-byte register addresses, an empty register read buffer, or an address that doesn't
   fit the device's 7-bit or 10-bit addressing in `change_address`
@@ -350,8 +364,8 @@ the exception-based methods).
 
 **Probing** (`probe`, `scan_devices`):
 - `idfxx::errc::not_found` - No device acknowledged
-- `idfxx::errc::timeout` - The bus could not be acquired in time, or the probe timed out on the bus
-  (for example, SCL held low). The driver reports both the same way
+- `idfxx::errc::timeout` - The bus could not be acquired in time, no time was left after the bus
+  was acquired, or the probe timed out on the bus (for example, SCL held low)
 
 **Construction** (`master_bus`, `master_device`):
 - `idfxx::errc::invalid_arg` - An unconnected SDA/SCL pin, a zero bus frequency, a non-positive
@@ -389,8 +403,8 @@ project via the ESP-IDF Component Manager or CMakeLists.txt.
 - Bus scanning probes addresses 0x08-0x77
 - Multiple devices can share the same bus
 - Every transfer finishes before the call that starts it returns
-- Bus access is thread-safe via an internal mutex. Each transfer waits for the mutex for at most its
-  timeout
+- Bus access is thread-safe via an internal mutex. The timeout of each transfer covers both the
+  wait for the mutex and the transfer
 - With ESP-IDF 6.1 or later and `CONFIG_I2C_ISR_IRAM_SAFE` enabled, buffers that receive data
   (`receive`, `read_register`, and read operations in `execute_operations`) must reside in internal
   RAM, not PSRAM. Otherwise the call fails with `idfxx::errc::invalid_arg`
