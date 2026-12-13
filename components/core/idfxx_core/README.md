@@ -386,7 +386,8 @@ be moved out with `std::move(cfg.callback).get()`.
 
 - `delay(duration)` - Delay for at least `duration`. Sub-tick durations busy-wait, and longer ones
   block
-- `delay_until(time_point)` - Delay until a time point (drift-free periodic loops)
+- `delay_until(time_point)` - Delay until a time point (drift-free periodic loops). A
+  `tick_clock` time point wakes on its tick, without a busy-wait
 - `delay(next_tick)` - Block until the next scheduler tick. Use it as the back-off in polling loops
 - `yield()` - Hand the CPU to ready tasks of equal priority without blocking
 - `yield_from_isr(woken)` - Request a context switch at the end of an ISR

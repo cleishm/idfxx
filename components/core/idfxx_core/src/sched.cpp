@@ -12,6 +12,7 @@
 #include <esp_rom_sys.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <limits>
 
 namespace {
 
@@ -74,6 +75,24 @@ void delay(const std::chrono::microseconds& duration) {
         remaining = std::chrono::ceil<std::chrono::microseconds>(
             deadline - std::chrono::steady_clock::now()
         );
+    }
+}
+
+void delay_until(const chrono::tick_clock::time_point& target) {
+    assert(!in_isr_context() && "delay_until() must not be called from ISR context");
+
+    // The 32-bit tick count that xTaskDelayUntil() works with is the low part of the
+    // tick_clock count. Each step waits at most half the 32-bit range, so that
+    // xTaskDelayUntil() can tell a future wake time from a past one.
+    constexpr auto max_step = tick_duration{std::numeric_limits<TickType_t>::max() / 2};
+    for (;;) {
+        const auto now = chrono::tick_clock::now();
+        const auto remaining = target - now;
+        if (remaining <= tick_duration::zero()) {
+            return;
+        }
+        auto previous = static_cast<TickType_t>(now.time_since_epoch().count());
+        xTaskDelayUntil(&previous, static_cast<TickType_t>(std::min(remaining, max_step).count()));
     }
 }
 

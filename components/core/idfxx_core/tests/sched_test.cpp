@@ -172,6 +172,36 @@ TEST_CASE("delay_until() with future time point delays", "[idfxx][sched]") {
     TEST_ASSERT_TRUE(idfxx::chrono::tick_clock::now() >= target);
 }
 
+// QEMU can stall the guest so that extra ticks pass after the wake-up, so each of the next two
+// tests passes when any attempt wakes on the target tick. An implementation that overshoots by a
+// tick never does.
+TEST_CASE("delay_until() with a tick_clock target wakes on the target tick", "[idfxx][sched]") {
+    using idfxx::chrono::tick_clock;
+    bool on_target = false;
+    for (int attempt = 0; attempt < 5 && !on_target; ++attempt) {
+        const auto target = tick_clock::now() + tick_clock::duration{3};
+        idfxx::delay_until(target);
+        const auto now = tick_clock::now();
+        TEST_ASSERT_TRUE(now >= target);
+        on_target = now == target;
+    }
+    TEST_ASSERT_TRUE(on_target);
+}
+
+TEST_CASE("delay_until() rounds a tick_clock target between ticks up to the next tick", "[idfxx][sched]") {
+    using idfxx::chrono::tick_clock;
+    bool on_target = false;
+    for (int attempt = 0; attempt < 5 && !on_target; ++attempt) {
+        // A quarter of a tick past a tick boundary, so the target falls between two ticks
+        const auto target = tick_clock::now() + tick_clock::duration{2} + tick / 4;
+        idfxx::delay_until(target);
+        const auto now = tick_clock::now();
+        TEST_ASSERT_TRUE(now >= target);
+        on_target = now == std::chrono::ceil<tick_clock::duration>(target);
+    }
+    TEST_ASSERT_TRUE(on_target);
+}
+
 TEST_CASE("delay_until() with current time returns immediately", "[idfxx][sched]") {
     auto now = idfxx::chrono::tick_clock::now();
     TEST_ASSERT_TRUE(returns_without_blocking([&] { idfxx::delay_until(now); }));

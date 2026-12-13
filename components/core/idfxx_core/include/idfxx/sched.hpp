@@ -20,6 +20,8 @@
  * @{
  */
 
+#include <idfxx/chrono>
+
 #include <chrono>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -70,16 +72,8 @@ void delay(const std::chrono::microseconds& duration);
  * remainders are handled). If the target time has already passed, returns
  * immediately without delaying.
  *
- * This is useful for periodic timing loops where execution time between
- * iterations should not cause drift:
- * @code
- * auto next = idfxx::chrono::tick_clock::now() + 100ms;
- * while (true) {
- *     idfxx::delay_until(next);
- *     next += 100ms;
- *     // Runs every 100ms regardless of execution time
- * }
- * @endcode
+ * A time point of `idfxx::chrono::tick_clock` uses a separate overload, which
+ * waits on the scheduler tick count instead.
  *
  * @tparam Clock The clock type (must provide `Clock::now()`).
  * @tparam Duration The duration type of the time point.
@@ -93,6 +87,39 @@ void delay_until(const std::chrono::time_point<Clock, Duration>& target) {
     if (remaining > decltype(remaining)::zero()) {
         delay(remaining);
     }
+}
+
+/// @cond INTERNAL
+void delay_until(const chrono::tick_clock::time_point& target);
+/// @endcond
+
+/**
+ * @brief Blocks the calling task until the tick count reaches the specified time point.
+ *
+ * The task blocks until `tick_clock::now()` reaches the target, and wakes on
+ * that tick. A target between two ticks is rounded up to the next tick. This
+ * overload never busy-waits. If the target has already passed, it returns
+ * immediately without delaying.
+ *
+ * Use it for periodic loops that run on a fixed tick cadence. Execution time
+ * between iterations does not cause drift:
+ * @code
+ * auto next = idfxx::chrono::tick_clock::now() + 100ms;
+ * while (true) {
+ *     idfxx::delay_until(next);
+ *     next += 100ms;
+ *     // Runs every 100ms regardless of execution time
+ * }
+ * @endcode
+ *
+ * @tparam Duration The duration type of the time point.
+ * @param target The time point to delay until.
+ *
+ * @note Must not be called from ISR context. Debug builds will assert on ISR context.
+ */
+template<typename Duration>
+void delay_until(const std::chrono::time_point<chrono::tick_clock, Duration>& target) {
+    delay_until(std::chrono::ceil<chrono::tick_clock::duration>(target));
 }
 
 /** @cond INTERNAL */
