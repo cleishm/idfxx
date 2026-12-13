@@ -11,7 +11,8 @@ allocators, and chrono utilities for modern C++ ESP-IDF development.
 - **ESP-IDF error code integration** via `idfxx::errc` enum
 - **Chrono utilities** — FreeRTOS tick conversions, `std::chrono` clocks over the tick count and the
   RTC timer, setting the system wall-clock time, and a `picoseconds` duration alias
-- **Scheduling utilities** — `delay()`, `delay_until()`, `delay(next_tick)`, `yield()`
+- **Scheduling utilities** — `delay()`, `delay_until()`, `delay(next_tick)`, `retry_for()`,
+  `retry_until()`, `yield()`
 - **Memory utilities** — capability flags, allocators, heap queries, walking, integrity checking
 - **System information** — reset reason, restart, shutdown handlers
 - **Application metadata** — version, project name, build timestamps, ELF hash
@@ -389,6 +390,10 @@ be moved out with `std::move(cfg.callback).get()`.
 - `delay_until(time_point)` - Delay until a time point (drift-free periodic loops). A
   `tick_clock` time point wakes on its tick, without a busy-wait
 - `delay(next_tick)` - Block until the next scheduler tick. Use it as the back-off in polling loops
+- `retry_for(timeout, fn)` / `retry_until(deadline, fn)` - Repeat a blocking attempt until it is
+  done or the timeout or deadline has passed. `fn(ticks)` makes one attempt that blocks for at most
+  `ticks` ticks. It returns true when it is done, and false when the attempt timed out. As a result,
+  an attempt that times out does not return before the timeout or deadline
 - `yield()` - Hand the CPU to ready tasks of equal priority without blocking
 - `yield_from_isr(woken)` - Request a context switch at the end of an ISR
 

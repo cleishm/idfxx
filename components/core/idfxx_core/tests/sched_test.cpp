@@ -11,7 +11,9 @@
 #include <chrono>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <limits>
 #include <utility>
+#include <vector>
 
 using namespace std::chrono_literals;
 
@@ -205,6 +207,187 @@ TEST_CASE("delay_until() rounds a tick_clock target between ticks up to the next
 TEST_CASE("delay_until() with current time returns immediately", "[idfxx][sched]") {
     auto now = idfxx::chrono::tick_clock::now();
     TEST_ASSERT_TRUE(returns_without_blocking([&] { idfxx::delay_until(now); }));
+}
+
+// =============================================================================
+// retry_for / retry_until tests
+// =============================================================================
+
+// The tick conversion rounds up, is at least one tick, and never overflows
+static_assert(idfxx::detail::retry_ticks(1ns) == 1);
+static_assert(idfxx::detail::retry_ticks(idfxx::chrono::tick_clock::duration{1}) == 1);
+static_assert(idfxx::detail::retry_ticks(idfxx::chrono::tick_clock::duration{1} + 1ns) == 2);
+static_assert(idfxx::detail::retry_ticks(idfxx::chrono::tick_clock::duration{3} - 1ns) == 3);
+static_assert(idfxx::detail::retry_ticks(1s) == configTICK_RATE_HZ);
+static_assert(idfxx::detail::retry_ticks(std::chrono::duration<double>(1e-9)) == 1);
+static_assert(idfxx::detail::retry_ticks(std::chrono::duration<double>(1.0)) == configTICK_RATE_HZ);
+static_assert(idfxx::detail::retry_ticks(std::chrono::nanoseconds::max()) == portMAX_DELAY - 1);
+static_assert(idfxx::detail::retry_ticks(std::chrono::milliseconds::max()) == portMAX_DELAY - 1);
+static_assert(idfxx::detail::retry_ticks(std::chrono::hours::max()) == portMAX_DELAY - 1);
+static_assert(idfxx::detail::retry_ticks(std::chrono::duration<double>(1e300)) == portMAX_DELAY - 1);
+// A unit of two thirds of a tick, which converts to ticks with a multiplication at any tick rate
+using two_thirds_tick = std::chrono::duration<int64_t, std::ratio<2, 3 * configTICK_RATE_HZ>>;
+static_assert(idfxx::detail::retry_ticks(two_thirds_tick{1}) == 1);
+static_assert(idfxx::detail::retry_ticks(two_thirds_tick{3}) == 2);
+static_assert(idfxx::detail::retry_ticks(two_thirds_tick{4}) == 3);
+static_assert(idfxx::detail::retry_ticks(two_thirds_tick::max()) == portMAX_DELAY - 1);
+static_assert(idfxx::detail::retry_ticks(std::chrono::duration<uint64_t, std::nano>::max()) == portMAX_DELAY - 1);
+static_assert(idfxx::detail::retry_ticks(std::chrono::duration<double>(std::numeric_limits<double>::infinity()))
+    == portMAX_DELAY - 1);
+static_assert(idfxx::detail::retry_ticks(std::chrono::duration<double>(std::numeric_limits<double>::quiet_NaN()))
+    == portMAX_DELAY - 1);
+
+namespace {
+
+// Asserts that `calls` ends with exactly one attempt of 0 ticks, and that every earlier attempt
+// received at least one tick.
+void assert_final_poll(const std::vector<TickType_t>& calls) {
+    TEST_ASSERT_GREATER_OR_EQUAL(1, calls.size());
+    TEST_ASSERT_EQUAL_UINT32(0, calls.back());
+    for (size_t i = 0; i + 1 < calls.size(); ++i) {
+        TEST_ASSERT_GREATER_OR_EQUAL_UINT32(1, calls[i]);
+    }
+}
+
+} // namespace
+
+TEST_CASE("retry_for() with a zero timeout makes one attempt of 0 ticks", "[idfxx][sched][retry]") {
+    for (const bool done : {false, true}) {
+        std::vector<TickType_t> calls;
+        const bool result = idfxx::retry_for(0ms, [&](TickType_t ticks) {
+            calls.push_back(ticks);
+            return done;
+        });
+        TEST_ASSERT_EQUAL(done, result);
+        TEST_ASSERT_EQUAL(1, calls.size());
+        TEST_ASSERT_EQUAL_UINT32(0, calls[0]);
+    }
+}
+
+TEST_CASE("retry_for() with a negative timeout makes one attempt of 0 ticks", "[idfxx][sched][retry]") {
+    for (const bool done : {false, true}) {
+        std::vector<TickType_t> calls;
+        const bool result = idfxx::retry_for(-100ms, [&](TickType_t ticks) {
+            calls.push_back(ticks);
+            return done;
+        });
+        TEST_ASSERT_EQUAL(done, result);
+        TEST_ASSERT_EQUAL(1, calls.size());
+        TEST_ASSERT_EQUAL_UINT32(0, calls[0]);
+    }
+}
+
+TEST_CASE("retry_for() with a NaN timeout makes one attempt of 0 ticks", "[idfxx][sched][retry]") {
+    std::vector<TickType_t> calls;
+    const auto timeout = std::chrono::duration<double>(std::numeric_limits<double>::quiet_NaN());
+    const bool result = idfxx::retry_for(timeout, [&](TickType_t ticks) {
+        calls.push_back(ticks);
+        return false;
+    });
+    TEST_ASSERT_FALSE(result);
+    TEST_ASSERT_EQUAL(1, calls.size());
+    TEST_ASSERT_EQUAL_UINT32(0, calls[0]);
+}
+
+TEST_CASE("retry_until() with a passed deadline makes one attempt of 0 ticks", "[idfxx][sched][retry]") {
+    using std::chrono::steady_clock;
+    for (const auto deadline : {steady_clock::now() - 100ms, steady_clock::now(), steady_clock::time_point::min()}) {
+        for (const bool done : {false, true}) {
+            std::vector<TickType_t> calls;
+            const bool result = idfxx::retry_until(deadline, [&](TickType_t ticks) {
+                calls.push_back(ticks);
+                return done;
+            });
+            TEST_ASSERT_EQUAL(done, result);
+            TEST_ASSERT_EQUAL(1, calls.size());
+            TEST_ASSERT_EQUAL_UINT32(0, calls[0]);
+        }
+    }
+}
+
+TEST_CASE("retry_for() stops when the attempt is done", "[idfxx][sched][retry]") {
+    std::vector<TickType_t> calls;
+    const bool result = idfxx::retry_for(100ms, [&](TickType_t ticks) {
+        calls.push_back(ticks);
+        return true;
+    });
+    TEST_ASSERT_TRUE(result);
+    TEST_ASSERT_EQUAL(1, calls.size());
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(1, calls[0]);
+}
+
+TEST_CASE("retry_for() with a sub-tick timeout waits until the timeout has passed", "[idfxx][sched][retry]") {
+    for (const auto timeout : {std::chrono::microseconds(1ms), std::chrono::microseconds(5ms)}) {
+        std::vector<TickType_t> calls;
+        bool result = true;
+        const auto elapsed = measure([&] {
+            result = idfxx::retry_for(timeout, [&](TickType_t ticks) {
+                calls.push_back(ticks);
+                vTaskDelay(ticks);
+                return false;
+            });
+        }).first;
+        TEST_ASSERT_FALSE(result);
+        TEST_ASSERT_TRUE(elapsed >= timeout);
+        TEST_ASSERT_TRUE(elapsed <= timeout + 2 * tick + 50ms);
+        TEST_ASSERT_GREATER_OR_EQUAL(2, calls.size());
+        assert_final_poll(calls);
+    }
+}
+
+TEST_CASE("retry_for() tries again after an attempt that ends early", "[idfxx][sched][retry]") {
+    // The first attempt returns at once, as a wait that wakes early does
+    const auto timeout = 30ms;
+    std::vector<TickType_t> calls;
+    bool result = true;
+    const auto elapsed = measure([&] {
+        result = idfxx::retry_for(timeout, [&](TickType_t ticks) {
+            calls.push_back(ticks);
+            if (calls.size() > 1) {
+                vTaskDelay(ticks);
+            }
+            return false;
+        });
+    }).first;
+    TEST_ASSERT_FALSE(result);
+    TEST_ASSERT_TRUE(elapsed >= timeout);
+    TEST_ASSERT_TRUE(elapsed <= timeout + 2 * tick + 50ms);
+    TEST_ASSERT_GREATER_OR_EQUAL(3, calls.size());
+    assert_final_poll(calls);
+}
+
+TEST_CASE("retry_until() with a tick_clock deadline waits until the deadline", "[idfxx][sched][retry]") {
+    using idfxx::chrono::tick_clock;
+    const auto deadline = tick_clock::now() + tick_clock::duration{3};
+    std::vector<TickType_t> calls;
+    const bool result = idfxx::retry_until(deadline, [&](TickType_t ticks) {
+        calls.push_back(ticks);
+        vTaskDelay(ticks);
+        return false;
+    });
+    TEST_ASSERT_FALSE(result);
+    TEST_ASSERT_TRUE(tick_clock::now() >= deadline);
+    assert_final_poll(calls);
+}
+
+TEST_CASE("retry_for() and retry_until() pass the longest finite wait for a far deadline", "[idfxx][sched][retry]") {
+    std::vector<TickType_t> calls;
+    auto attempt = [&](TickType_t ticks) {
+        calls.push_back(ticks);
+        return true;
+    };
+
+    TEST_ASSERT_TRUE(idfxx::retry_for(std::chrono::milliseconds::max(), attempt));
+    TEST_ASSERT_TRUE(idfxx::retry_for(std::chrono::hours::max(), attempt));
+    TEST_ASSERT_TRUE(idfxx::retry_for(std::chrono::duration<double>(1e300), attempt));
+    TEST_ASSERT_TRUE(idfxx::retry_until(std::chrono::steady_clock::time_point::max(), attempt));
+    TEST_ASSERT_TRUE(idfxx::retry_until(std::chrono::system_clock::time_point::max(), attempt));
+    TEST_ASSERT_TRUE(idfxx::retry_until(idfxx::chrono::tick_clock::time_point::max(), attempt));
+
+    TEST_ASSERT_EQUAL(6, calls.size());
+    for (const auto ticks : calls) {
+        TEST_ASSERT_EQUAL_UINT32(portMAX_DELAY - 1, ticks);
+    }
 }
 
 // =============================================================================

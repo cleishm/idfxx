@@ -11,11 +11,12 @@
  * @addtogroup idfxx_core
  * @{
  * @defgroup idfxx_core_sched Scheduling Utilities
- * @brief Delay and yield functions for task scheduling.
+ * @brief Delay, retry and yield functions for task scheduling.
  *
  * Provides scheduling primitives for the current task context:
  * - delay() and delay_until() for time-based suspension
  * - delay(next_tick) for the shortest blocking delay, as the back-off in polling loops
+ * - retry_for() and retry_until() for blocking waits that last until a timeout or deadline
  * - yield() and yield_from_isr() for cooperative scheduling
  * @{
  */
@@ -23,8 +24,13 @@
 #include <idfxx/chrono>
 
 #include <chrono>
+#include <concepts>
+#include <cstdint>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <functional>
+#include <ratio>
+#include <type_traits>
 
 namespace idfxx {
 
@@ -120,6 +126,178 @@ void delay_until(const chrono::tick_clock::time_point& target);
 template<typename Duration>
 void delay_until(const std::chrono::time_point<chrono::tick_clock, Duration>& target) {
     delay_until(std::chrono::ceil<chrono::tick_clock::duration>(target));
+}
+
+/** @cond INTERNAL */
+namespace detail {
+
+// Converts the time that remains until a deadline to a wait in ticks. The time is rounded up to
+// whole ticks. The result is at least 1 and at most portMAX_DELAY - 1. The remaining time must be
+// greater than zero.
+template<typename Rep, typename Period>
+[[nodiscard]] constexpr TickType_t
+retry_ticks(const std::chrono::duration<Rep, Period>& remaining) {
+    using tick_period = chrono::tick_clock::period;
+    using tick_duration = std::chrono::duration<int64_t, tick_period>;
+    constexpr int64_t max_ticks = static_cast<int64_t>(portMAX_DELAY) - 1;
+
+    // A remaining time that is longer than max_ticks gives max_ticks. The check comes before any
+    // multiplication, so that the conversion to ticks cannot overflow.
+    int64_t n = 0;
+    if constexpr (std::chrono::treat_as_floating_point_v<Rep>) {
+        // The check treats infinity and NaN as too long.
+        const double t = std::chrono::duration<double, tick_period>(remaining).count();
+        if (!(t < static_cast<double>(max_ticks))) {
+            return static_cast<TickType_t>(max_ticks);
+        }
+        n = std::chrono::ceil<tick_duration>(remaining).count();
+    } else {
+        // The remaining time is count * num / den ticks. The count is split into a multiple of
+        // den and a remainder that is less than den. As a result, only the multiple can be large,
+        // and it is compared with the limit before it is multiplied.
+        using ratio = std::ratio_divide<Period, tick_period>;
+        using count_type = std::common_type_t<Rep, intmax_t>;
+        const count_type count = remaining.count();
+        const count_type whole = count / ratio::den;
+        const count_type rest = count % ratio::den;
+        if (whole > static_cast<count_type>(max_ticks / ratio::num)) {
+            return static_cast<TickType_t>(max_ticks);
+        }
+        n = static_cast<int64_t>(
+            whole * ratio::num + (rest * ratio::num + ratio::den - 1) / ratio::den
+        );
+    }
+    if (n < 1) {
+        return 1;
+    }
+    if (n > max_ticks) {
+        return static_cast<TickType_t>(max_ticks);
+    }
+    return static_cast<TickType_t>(n);
+}
+
+} // namespace detail
+/** @endcond */
+
+/**
+ * @brief Repeats a blocking attempt until it is done or a deadline has passed.
+ *
+ * A FreeRTOS wait of n ticks ends on the n-th tick interrupt. As a result, it can end almost one
+ * tick before n tick periods have passed. retry_until() calls @p fn again until the deadline has
+ * passed. As a result, an attempt that times out does not return before the deadline.
+ *
+ * Each call `fn(ticks)` makes one attempt that blocks for at most `ticks` ticks:
+ * - @p fn returns true when it is done. Done means success, or a failure that is not a timeout.
+ * - @p fn returns false when the attempt timed out.
+ * - @p fn stores the outcome of the attempt itself, for example in a variable that it captures.
+ *
+ * While the deadline is in the future, @p fn receives the remaining time, rounded up to whole
+ * ticks. This value is at least 1 and at most `portMAX_DELAY - 1`. @p fn never receives
+ * `portMAX_DELAY`, which means to wait without a limit. When the deadline has passed, @p fn
+ * receives 0 for one last attempt, which must not block. As a result:
+ * - A deadline that has already passed gives exactly one call, with 0 ticks.
+ * - After the last attempt that times out, one more call with 0 ticks follows.
+ *
+ * @p fn can be called again after it returns false. An attempt that times out must therefore leave
+ * no effect that a second attempt would repeat.
+ *
+ * The deadline can use any clock, for example `std::chrono::steady_clock`,
+ * `std::chrono::system_clock` or `idfxx::chrono::tick_clock`.
+ *
+ * @code
+ * auto deadline = std::chrono::steady_clock::now() + 50ms;
+ * uint32_t value = 0;
+ * bool received = idfxx::retry_until(deadline, [&](TickType_t ticks) {
+ *     value = ulTaskNotifyTake(pdTRUE, ticks);
+ *     return value != 0;
+ * });
+ * @endcode
+ *
+ * @tparam Clock The clock of the deadline.
+ * @tparam Duration The duration type of the deadline.
+ * @tparam Fn The type of the attempt. It is callable with a `TickType_t` and returns a value that
+ *            converts to bool.
+ * @param deadline The time point after which no attempt blocks.
+ * @param fn The attempt. It receives the largest number of ticks that it can block for.
+ * @return true if @p fn returned true. false if the deadline passed and the last attempt timed
+ *         out.
+ *
+ * @note Must not be called from ISR context.
+ */
+template<typename Clock, typename Duration, typename Fn>
+    requires std::predicate<Fn&, TickType_t>
+bool retry_until(const std::chrono::time_point<Clock, Duration>& deadline, Fn&& fn) {
+    auto now = Clock::now();
+    for (;;) {
+        // The comparison comes before the subtraction, which overflows for a deadline far in the
+        // past.
+        if (deadline <= now) {
+            return static_cast<bool>(std::invoke(fn, TickType_t{0}));
+        }
+        if (std::invoke(fn, detail::retry_ticks(deadline - now))) {
+            return true;
+        }
+        now = Clock::now();
+    }
+}
+
+/**
+ * @brief Repeats a blocking attempt until it is done or a timeout has passed.
+ *
+ * A FreeRTOS wait of n ticks ends on the n-th tick interrupt. As a result, it can end almost one
+ * tick before n tick periods have passed. retry_for() calls @p fn again until the timeout has
+ * passed. As a result, an attempt that times out does not return before the timeout.
+ *
+ * Each call `fn(ticks)` makes one attempt that blocks for at most `ticks` ticks:
+ * - @p fn returns true when it is done. Done means success, or a failure that is not a timeout.
+ * - @p fn returns false when the attempt timed out.
+ * - @p fn stores the outcome of the attempt itself, for example in a variable that it captures.
+ *
+ * While the timeout has not passed, @p fn receives the remaining time, rounded up to whole ticks.
+ * This value is at least 1 and at most `portMAX_DELAY - 1`. @p fn never receives
+ * `portMAX_DELAY`, which means to wait without a limit. When the timeout has passed, @p fn
+ * receives 0 for one last attempt, which must not block. As a result:
+ * - A zero or negative timeout gives exactly one call, with 0 ticks.
+ * - After the last attempt that times out, one more call with 0 ticks follows.
+ *
+ * @p fn can be called again after it returns false. An attempt that times out must therefore leave
+ * no effect that a second attempt would repeat.
+ *
+ * The function measures the timeout with `std::chrono::steady_clock`. A timeout of
+ * `portMAX_DELAY - 1` ticks or longer lasts until `std::chrono::steady_clock::time_point::max()`.
+ *
+ * @code
+ * uint32_t value = 0;
+ * bool received = idfxx::retry_for(50ms, [&](TickType_t ticks) {
+ *     value = ulTaskNotifyTake(pdTRUE, ticks);
+ *     return value != 0;
+ * });
+ * @endcode
+ *
+ * @tparam Rep The representation type of the timeout.
+ * @tparam Period The period type of the timeout.
+ * @tparam Fn The type of the attempt. It is callable with a `TickType_t` and returns a value that
+ *            converts to bool.
+ * @param timeout The time after which no attempt blocks.
+ * @param fn The attempt. It receives the largest number of ticks that it can block for.
+ * @return true if @p fn returned true. false if the timeout passed and the last attempt timed
+ *         out.
+ *
+ * @note Must not be called from ISR context.
+ */
+template<typename Rep, typename Period, typename Fn>
+    requires std::predicate<Fn&, TickType_t>
+bool retry_for(const std::chrono::duration<Rep, Period>& timeout, Fn&& fn) {
+    using clock = std::chrono::steady_clock;
+    if (!(timeout > timeout.zero())) {
+        return static_cast<bool>(std::invoke(fn, TickType_t{0}));
+    }
+    // A timeout this long cannot be added to the current time without overflow. The attempts
+    // continue until the latest time point instead.
+    if (chrono::ticks(timeout) >= portMAX_DELAY - 1) {
+        return retry_until(clock::time_point::max(), fn);
+    }
+    return retry_until(clock::now() + std::chrono::ceil<clock::duration>(timeout), fn);
 }
 
 /** @cond INTERNAL */
