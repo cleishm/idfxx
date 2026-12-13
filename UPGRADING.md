@@ -17,6 +17,10 @@ not yet released are under Unreleased.
   `xTaskGetTickCount()` returns.
 - `tick_clock::now_from_isr()` is removed. In an ISR, use `std::chrono::steady_clock`,
   `rtc_clock` or `esp_timer_get_time()`.
+- `chrono::ticks()` gives 0 for a zero or negative duration. It gives `portMAX_DELAY - 1` for a
+  duration that is longer than the longest finite wait. In 1.x, a negative timeout waited almost
+  without a limit, and a duration above about 71 minutes at 1000 Hz gave a short or arbitrary
+  wait. A call that is given a negative timeout now returns at once.
 
 ## v2026.12.06
 

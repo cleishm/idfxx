@@ -147,6 +147,19 @@ TEST_CASE("queue receive from empty queue times out", "[idfxx][queue]") {
     TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), recv_result.error().value());
 }
 
+TEST_CASE("queue receive with a negative timeout returns at once", "[idfxx][queue]") {
+    auto result = queue<int>::make(1);
+    TEST_ASSERT_TRUE(result.has_value());
+    auto& q = *result;
+
+    const auto start = xTaskGetTickCount();
+    auto recv_result = q.try_receive(-1s);
+    const auto elapsed = xTaskGetTickCount() - start;
+    TEST_ASSERT_FALSE(recv_result.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), recv_result.error().value());
+    TEST_ASSERT_LESS_OR_EQUAL(2, elapsed);
+}
+
 TEST_CASE("queue send and receive struct type", "[idfxx][queue]") {
     auto result = queue<sensor_data>::make(5);
     TEST_ASSERT_TRUE(result.has_value());

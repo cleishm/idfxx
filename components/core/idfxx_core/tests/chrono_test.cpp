@@ -38,6 +38,38 @@ static_assert(std::is_same_v<decltype(ticks(1ms)), TickType_t>);
 static_assert(std::is_same_v<decltype(ticks(1s)), TickType_t>);
 static_assert(std::is_same_v<decltype(ticks(std::chrono::microseconds(1))), TickType_t>);
 
+// ticks() gives 0 for a zero or negative duration
+static_assert(ticks(-1ms) == 0);
+static_assert(ticks(-1s) == 0);
+static_assert(ticks(std::chrono::milliseconds::min()) == 0);
+static_assert(ticks(std::chrono::seconds::min()) == 0);
+static_assert(ticks(0s) == 0);
+static_assert(ticks(std::chrono::duration<double>(-0.5)) == 0);
+
+// ticks() rounds up to whole milliseconds, then down to whole ticks
+static_assert(ticks(std::chrono::microseconds(1)) == ticks(1ms));
+static_assert(ticks(1000ms) == configTICK_RATE_HZ);
+static_assert(ticks(1s) == configTICK_RATE_HZ);
+
+// ticks() gives portMAX_DELAY - 1 for a duration longer than the longest finite wait
+static_assert(ticks(24h * 365 * 10) == portMAX_DELAY - 1); // ten years: over the limit at 100 Hz and up
+static_assert(ticks(std::chrono::milliseconds::max()) == portMAX_DELAY - 1);
+static_assert(ticks(std::chrono::seconds::max()) == portMAX_DELAY - 1);
+static_assert(ticks(std::chrono::hours::max()) == portMAX_DELAY - 1);
+static_assert(ticks(std::chrono::duration<uint32_t, std::ratio<60>>(UINT32_MAX)) == portMAX_DELAY - 1);
+static_assert(ticks(std::chrono::minutes(2)) == configTICK_RATE_HZ * 120);
+static_assert(ticks(std::chrono::nanoseconds::max()) < portMAX_DELAY);
+static_assert(ticks(std::chrono::duration<uint64_t, std::milli>(UINT64_MAX)) == portMAX_DELAY - 1);
+static_assert(
+    ticks(std::chrono::duration<uint64_t, std::milli>(uint64_t{INT64_MAX} + 5)) == portMAX_DELAY - 1
+);
+static_assert(ticks(std::chrono::duration<uint64_t, std::micro>(UINT64_MAX)) == portMAX_DELAY - 1);
+
+// ticks() accepts floating-point durations
+static_assert(ticks(std::chrono::duration<double>(1.5)) == configTICK_RATE_HZ * 3 / 2);
+static_assert(ticks(std::chrono::duration<float, std::milli>(0.5f)) == ticks(1ms));
+static_assert(ticks(std::chrono::duration<double>(1e30)) == portMAX_DELAY - 1);
+
 // =============================================================================
 // Runtime tests (Unity TEST_CASE)
 // =============================================================================

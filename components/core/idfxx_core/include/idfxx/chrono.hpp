@@ -51,11 +51,51 @@ namespace idfxx::chrono {
 using picoseconds = std::chrono::duration<int64_t, std::pico>;
 
 /**
- * @brief Converts a std::chrono duration to TickType_t ticks.
+ * @brief Converts a std::chrono duration to FreeRTOS ticks.
+ *
+ * The function rounds the duration up to whole milliseconds. It then rounds the result down to
+ * whole ticks.
+ *
+ * A zero or negative duration gives 0. A duration that is longer than the longest finite wait
+ * gives `portMAX_DELAY - 1`. As a result, a finite duration never gives `portMAX_DELAY`, which
+ * means to wait without a limit.
+ *
+ * @tparam Rep The representation type of the duration.
+ * @tparam Period The period type of the duration.
+ * @param d The duration to convert.
+ * @return The number of ticks, from 0 to `portMAX_DELAY - 1`.
  */
 template<class Rep, class Period>
 [[nodiscard]] constexpr TickType_t ticks(const std::chrono::duration<Rep, Period>& d) {
-    return pdMS_TO_TICKS(std::chrono::ceil<std::chrono::milliseconds>(d).count());
+    constexpr int64_t max_ticks = static_cast<int64_t>(portMAX_DELAY) - 1;
+    constexpr int64_t hz = static_cast<int64_t>(configTICK_RATE_HZ);
+    // The least number of milliseconds that gives max_ticks.
+    constexpr int64_t max_ms = (max_ticks * 1000 + hz - 1) / hz;
+
+    if (!(d > d.zero())) {
+        return 0;
+    }
+    // A duration that is longer than max_ms gives max_ticks. For floating-point durations and
+    // durations in milliseconds or coarser units, the check comes before the conversion to
+    // milliseconds, so that the conversion cannot overflow. Integer durations are compared
+    // without floating-point math.
+    if constexpr (std::chrono::treat_as_floating_point_v<Rep>) {
+        if (std::chrono::duration<double, std::milli>(d).count() > static_cast<double>(max_ms)) {
+            return static_cast<TickType_t>(max_ticks);
+        }
+    } else if constexpr (!std::ratio_less_v<Period, std::milli>) {
+        constexpr auto limit = std::chrono::floor<std::chrono::duration<int64_t, Period>>(
+            std::chrono::milliseconds(max_ms)
+        );
+        if (d > limit) {
+            return static_cast<TickType_t>(max_ticks);
+        }
+    }
+    const int64_t ms = std::chrono::ceil<std::chrono::milliseconds>(d).count();
+    if (ms >= max_ms) {
+        return static_cast<TickType_t>(max_ticks);
+    }
+    return static_cast<TickType_t>(ms * hz / 1000);
 }
 
 /**
