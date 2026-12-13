@@ -168,8 +168,9 @@ See [examples/light_sleep_demo](examples/light_sleep_demo/README.md) and
 Errors are reported as `idfxx::result<T>` (result-based API) or `std::system_error` (exception-based
 API):
 
-- `idfxx::errc::invalid_state` — sleep was rejected, e.g. a wake-up source triggered before sleep
-  was entered (`ESP_ERR_SLEEP_REJECT`), or a source being disarmed was never armed
+- `idfxx::errc::invalid_state` — sleep was rejected, e.g. a wake-up source triggered or a short
+  timer expired before sleep was entered (`ESP_ERR_SLEEP_REJECT`), or a source being disarmed was
+  never armed
 - `idfxx::errc::invalid_arg` — negative duration, unconnected pin, a pin that is not capable of the
   requested wake-up, a pull on a pin without internal pulls, or a timer wake-up too short to enter
   sleep
@@ -221,6 +222,11 @@ API):
   of EXT1 pins. Arming an `ext0_wake` or an `ext1_wake` releases the hold of its pins before it sets
   the pulls. When a light-sleep call
   disarms an `ext1_wake` on return, it also releases the hold. The pulls stay set.
+- **A short light-sleep timer can fail in two ways.** When the duration, minus the estimated time
+  to enter and leave sleep, is shorter than the chip's minimum sleep time, the call fails with
+  `errc::invalid_arg`. When the estimate is too low, the timer expires before sleep is entered, and
+  sleep is rejected with `errc::invalid_state`. The estimate is least accurate for the first light
+  sleep after boot, which can reject a 10 ms timer.
 - **Deep sleep does not return.** All RAM state is lost except RTC memory (`RTC_DATA_ATTR`). The
   application restarts in `app_main`.
 

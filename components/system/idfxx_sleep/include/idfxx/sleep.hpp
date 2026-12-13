@@ -502,6 +502,13 @@ template<wake_spec... Sources>
  * @return The source that woke the chip.
  *
  * @note At least one wake-up source must be armed, or sleep is rejected.
+ * @note A short timer can fail in two ways. When the duration, minus the
+ *       estimated time to enter and leave sleep, is shorter than the chip's
+ *       minimum sleep time, the call fails with idfxx::errc::invalid_arg. When
+ *       the estimate is too low, the timer expires before sleep is entered,
+ *       and sleep is rejected with idfxx::errc::invalid_state. The estimate is
+ *       least accurate for the first light sleep after boot, which can reject a
+ *       10 ms timer.
  * @note With ESP-IDF 6.1 or later, sleep is also rejected when the calling
  *       task's stack is in PSRAM. Call from a task whose stack is in internal
  *       RAM.
@@ -547,11 +554,19 @@ template<wake_spec... Sources>
  *         unconnected pin, a pull on a pin without internal pulls, a negative
  *         duration, or a timer too short to enter sleep at all).
  * @retval idfxx::errc::invalid_state if sleep was rejected (e.g. a wake-up
- *         source triggered before sleep was entered).
+ *         source triggered before sleep was entered, or a short timer expired
+ *         before sleep was entered).
  * @retval idfxx::errc::not_allowed if the calling task's stack is in PSRAM
  *         (ESP-IDF 6.1 or later).
  *
  * @note At least one wake-up source must be armed, or sleep is rejected.
+ * @note A short timer can fail in two ways. When the duration, minus the
+ *       estimated time to enter and leave sleep, is shorter than the chip's
+ *       minimum sleep time, the call fails with idfxx::errc::invalid_arg. When
+ *       the estimate is too low, the timer expires before sleep is entered,
+ *       and sleep is rejected with idfxx::errc::invalid_state. The estimate is
+ *       least accurate for the first light sleep after boot, which can reject a
+ *       10 ms timer.
  * @note With ESP-IDF 6.1 or later, sleep is rejected when the calling task's
  *       stack is in PSRAM. Call from a task whose stack is in internal RAM.
  */
@@ -578,6 +593,13 @@ template<wake_spec... Sources>
  * @return The source that woke the chip (normally
  *         @ref wakeup_source::timer).
  *
+ * @note A short timer can fail in two ways. When the duration, minus the
+ *       estimated time to enter and leave sleep, is shorter than the chip's
+ *       minimum sleep time, the call fails with idfxx::errc::invalid_arg. When
+ *       the estimate is too low, the timer expires before sleep is entered,
+ *       and sleep is rejected with idfxx::errc::invalid_state. The estimate is
+ *       least accurate for the first light sleep after boot, which can reject a
+ *       10 ms timer.
  * @note With ESP-IDF 6.1 or later, sleep is also rejected when the calling
  *       task's stack is in PSRAM. Call from a task whose stack is in internal
  *       RAM.
@@ -600,10 +622,18 @@ template<wake_spec... Sources>
  * @retval idfxx::errc::invalid_arg if the duration is negative or too short
  *         to enter sleep at all.
  * @retval idfxx::errc::invalid_state if sleep was rejected (e.g. a wake-up
- *         source triggered before sleep was entered).
+ *         source triggered before sleep was entered, or a short timer expired
+ *         before sleep was entered).
  * @retval idfxx::errc::not_allowed if the calling task's stack is in PSRAM
  *         (ESP-IDF 6.1 or later).
  *
+ * @note A short timer can fail in two ways. When the duration, minus the
+ *       estimated time to enter and leave sleep, is shorter than the chip's
+ *       minimum sleep time, the call fails with idfxx::errc::invalid_arg. When
+ *       the estimate is too low, the timer expires before sleep is entered,
+ *       and sleep is rejected with idfxx::errc::invalid_state. The estimate is
+ *       least accurate for the first light sleep after boot, which can reject a
+ *       10 ms timer.
  * @note With ESP-IDF 6.1 or later, sleep is rejected when the calling task's
  *       stack is in PSRAM. Call from a task whose stack is in internal RAM.
  */
