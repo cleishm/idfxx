@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Chris Leishman
 
+#include <idfxx/chrono>
+#include <idfxx/net/detail/select_wait.hpp>
 #include <idfxx/net/listener>
 #include <idfxx/net/stream_socket>
 
@@ -25,6 +27,28 @@ static_assert(std::is_move_assignable_v<stream_socket>);
 
 static_assert(!std::is_copy_constructible_v<listener>);
 static_assert(std::is_move_constructible_v<listener>);
+
+// A socket wait has no limit only for the timeout that a timeout of portMAX_DELAY - 1 ticks or
+// longer converts to. A shorter timeout that is longer than one select() call waits in slices.
+namespace {
+using idfxx::chrono::detail::max_timeout;
+using idfxx::chrono::detail::timeout_milliseconds;
+using idfxx::net::detail::max_select_wait;
+using idfxx::net::detail::select_wait;
+constexpr std::chrono::milliseconds int_max_ms{std::numeric_limits<int>::max()};
+} // namespace
+static_assert(max_select_wait == int_max_ms);
+static_assert(select_wait(std::chrono::milliseconds{-5}) == std::chrono::milliseconds::zero());
+static_assert(select_wait(std::chrono::milliseconds::zero()) == std::chrono::milliseconds::zero());
+static_assert(select_wait(std::chrono::milliseconds{1500}) == std::chrono::milliseconds{1500});
+static_assert(select_wait(int_max_ms - std::chrono::milliseconds{1}) == int_max_ms - std::chrono::milliseconds{1});
+static_assert(select_wait(int_max_ms) == int_max_ms);
+static_assert(select_wait(int_max_ms + std::chrono::milliseconds{1}) == int_max_ms);
+static_assert(select_wait(max_timeout - std::chrono::milliseconds{1}) == int_max_ms);
+static_assert(!select_wait(max_timeout));
+static_assert(!select_wait(std::chrono::milliseconds::max()));
+static_assert(select_wait(timeout_milliseconds(idfxx::chrono::tick_clock::duration{portMAX_DELAY - 2})) == int_max_ms);
+static_assert(!select_wait(timeout_milliseconds(idfxx::chrono::tick_clock::duration{portMAX_DELAY - 1})));
 
 TEST_CASE("tcp loopback: bind, accept, send, recv, close", "[net]") {
     auto srv = listener::make({ipv4_addr(127, 0, 0, 1), 0}, {.reuse_address = true});
