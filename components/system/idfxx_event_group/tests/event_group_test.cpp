@@ -541,6 +541,83 @@ TEST_CASE("event_group try_sync_until with a passed steady_clock deadline return
 }
 
 // =============================================================================
+// ISR operation tests
+// =============================================================================
+
+namespace {
+
+// Flag enums with internal linkage. The members of an event group of such an enum also have
+// internal linkage. Only the first test below uses sample_event, so the ISR methods of its event
+// group are unused in this file.
+enum class sample_event : uint32_t {
+    ready = 1u << 0,
+};
+
+enum class local_event : uint32_t {
+    first = 1u << 0,
+    second = 1u << 1,
+};
+
+} // namespace
+
+template<>
+inline constexpr bool idfxx::enable_flags_operators<sample_event> = true;
+template<>
+inline constexpr bool idfxx::enable_flags_operators<local_event> = true;
+
+// The test app builds with -Werror=unused-function. This test fails to build if the header gives a
+// false "declared 'static' but never defined" warning for the ISR methods that it does not call.
+TEST_CASE(
+    "event_group of an internal-linkage enum builds without its ISR methods",
+    "[idfxx][event_group]"
+) {
+    event_group<sample_event> eg;
+
+    eg.set(sample_event::ready);
+    TEST_ASSERT_TRUE(eg.get().contains(sample_event::ready));
+}
+
+// Member pointers to the ISR methods, for an enum with internal linkage and for an enum with
+// external linkage. They are mutable and outside the anonymous namespace, so that the compiler
+// cannot replace a call through them with a direct call. As a result, the compiler emits each ISR
+// method out of line for both enums. The test below fails to build if those copies are put in one
+// section ("section type conflict").
+namespace event_group_isr_test {
+
+auto local_set = &event_group<local_event>::set_from_isr;
+auto local_clear = &event_group<local_event>::clear_from_isr;
+auto local_get = &event_group<local_event>::get_from_isr;
+auto test_set = &event_group<test_event>::set_from_isr;
+auto test_clear = &event_group<test_event>::clear_from_isr;
+auto test_get = &event_group<test_event>::get_from_isr;
+
+} // namespace event_group_isr_test
+
+TEST_CASE("event_group ISR methods work through member pointers", "[idfxx][event_group]") {
+    using namespace event_group_isr_test;
+
+    event_group<local_event> local_eg;
+    event_group<test_event> test_eg;
+
+    // The set and the clear are deferred to the timer daemon task.
+    TEST_ASSERT_TRUE((local_eg.*local_set)(local_event::first | local_event::second).success);
+    TEST_ASSERT_TRUE((test_eg.*test_set)(test_event::event_a | test_event::event_b).success);
+    idfxx::delay(20ms);
+    TEST_ASSERT_TRUE((local_eg.*local_get)().contains(local_event::first | local_event::second));
+    TEST_ASSERT_TRUE((test_eg.*test_get)().contains(test_event::event_a | test_event::event_b));
+
+    auto local_before = (local_eg.*local_clear)(local_event::first);
+    TEST_ASSERT_TRUE(local_before.contains(local_event::first));
+    auto test_before = (test_eg.*test_clear)(test_event::event_a);
+    TEST_ASSERT_TRUE(test_before.contains(test_event::event_a));
+    idfxx::delay(20ms);
+    TEST_ASSERT_FALSE((local_eg.*local_get)().contains(local_event::first));
+    TEST_ASSERT_TRUE((local_eg.*local_get)().contains(local_event::second));
+    TEST_ASSERT_FALSE((test_eg.*test_get)().contains(test_event::event_a));
+    TEST_ASSERT_TRUE((test_eg.*test_get)().contains(test_event::event_b));
+}
+
+// =============================================================================
 // Destructor test
 // =============================================================================
 

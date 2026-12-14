@@ -89,6 +89,10 @@ endforeach()
 
 target_compile_options(${COMPONENT_LIB} PRIVATE -std=gnu++23)
 
+# An unused-function warning fails the build. Some tests check that a header gives no such
+# warning, because the warning breaks the build of a user who builds with -Werror.
+target_compile_options(${COMPONENT_LIB} PRIVATE -Werror=unused-function)
+
 # Raw FAT image for the idfxx_fatfs image tests. `idf.py flash` writes it to the fatimg partition,
 # and the merged QEMU flash image includes it. fatfs_create_rawflash_image is only defined when the
 # fatfs component is in the build. A group app or a filtered test app may not include the fatfs

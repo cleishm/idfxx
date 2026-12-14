@@ -51,6 +51,9 @@ namespace idfxx {
  * negative timeout, or a deadline that has passed, tries once without
  * waiting.
  *
+ * The compiler inlines each `*_from_isr` method into its caller. In an `IRAM_ATTR` ISR, the
+ * method's code is in IRAM.
+ *
  * This type is non-copyable and move-only. A moved-from
  * object must not be used: any operation other than destruction or
  * assignment is undefined behavior.
@@ -624,7 +627,7 @@ public:
      * }
      * @endcode
      */
-    [[nodiscard]] isr_send_result IRAM_ATTR send_from_isr(const T& item) noexcept {
+    [[nodiscard, gnu::always_inline]] isr_send_result send_from_isr(const T& item) noexcept {
         if (_handle == nullptr) {
             return {false, false};
         }
@@ -650,7 +653,8 @@ public:
      * }
      * @endcode
      */
-    [[nodiscard]] isr_send_result IRAM_ATTR send_to_front_from_isr(const T& item) noexcept {
+    [[nodiscard, gnu::always_inline]] isr_send_result
+    send_to_front_from_isr(const T& item) noexcept {
         if (_handle == nullptr) {
             return {false, false};
         }
@@ -685,7 +689,7 @@ public:
      * }
      * @endcode
      */
-    [[nodiscard]] bool IRAM_ATTR overwrite_from_isr(const T& item) noexcept {
+    [[nodiscard, gnu::always_inline]] bool overwrite_from_isr(const T& item) noexcept {
         if (_handle == nullptr) {
             return false;
         }
@@ -713,7 +717,7 @@ public:
      * }
      * @endcode
      */
-    [[nodiscard]] isr_receive_result IRAM_ATTR receive_from_isr() noexcept {
+    [[nodiscard, gnu::always_inline]] isr_receive_result receive_from_isr() noexcept {
         if (_handle == nullptr) {
             return {std::nullopt, false};
         }
@@ -738,7 +742,7 @@ public:
      * }
      * @endcode
      */
-    [[nodiscard]] std::optional<T> IRAM_ATTR peek_from_isr() const noexcept {
+    [[nodiscard, gnu::always_inline]] std::optional<T> peek_from_isr() const noexcept {
         if (_handle == nullptr) {
             return std::nullopt;
         }

@@ -58,6 +58,9 @@ enum class wait_mode {
  * or a deadline that has passed, checks once without waiting. A sync with a
  * timeout or a deadline can return up to two ticks after it (see try_sync()).
  *
+ * The compiler inlines each `*_from_isr` method into its caller. In an `IRAM_ATTR` ISR, the
+ * method's code is in IRAM.
+ *
  * This type is non-copyable and move-only. A moved-from
  * object must not be used: any operation other than destruction or
  * assignment is undefined behavior.
@@ -633,7 +636,7 @@ public:
      * }
      * @endcode
      */
-    [[nodiscard]] isr_set_result IRAM_ATTR set_from_isr(flags<E> bits) noexcept {
+    [[nodiscard, gnu::always_inline]] isr_set_result set_from_isr(flags<E> bits) noexcept {
         if (_handle == nullptr) {
             return {false, false};
         }
@@ -654,7 +657,7 @@ public:
      * @note The clear is deferred to the timer daemon task. The bits may not
      *       be cleared immediately.
      */
-    [[nodiscard]] flags<E> IRAM_ATTR clear_from_isr(flags<E> bits) noexcept {
+    [[nodiscard, gnu::always_inline]] flags<E> clear_from_isr(flags<E> bits) noexcept {
         if (_handle == nullptr) {
             return {};
         }
@@ -666,7 +669,7 @@ public:
      *
      * @return The current event group bits.
      */
-    [[nodiscard]] flags<E> IRAM_ATTR get_from_isr() const noexcept {
+    [[nodiscard, gnu::always_inline]] flags<E> get_from_isr() const noexcept {
         if (_handle == nullptr) {
             return {};
         }
