@@ -31,7 +31,6 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <functional>
-#include <limits>
 #include <optional>
 #include <ratio>
 #include <type_traits>
@@ -44,32 +43,16 @@ namespace detail {
 
 // Converts a duration for delay(), or another wait that takes microseconds, to whole
 // microseconds, rounded up. A zero, negative or NaN duration gives 0. A duration longer than
-// chrono::detail::max_timeout gives max_timeout. The checks come before the conversion, so that the
-// conversion cannot overflow.
+// chrono::detail::max_timeout gives max_timeout.
 template<typename Rep, typename Period>
 [[nodiscard]] constexpr std::chrono::microseconds
 delay_microseconds(const std::chrono::duration<Rep, Period>& duration) {
     constexpr std::chrono::microseconds max_us = chrono::detail::max_timeout;
-    if (!(duration > duration.zero())) {
+    const auto us = chrono::detail::saturating_ceil<std::chrono::microseconds>(duration);
+    if (us <= us.zero()) {
         return std::chrono::microseconds::zero();
     }
-    if constexpr (std::chrono::treat_as_floating_point_v<Rep>) {
-        // The check treats infinity as too long.
-        if (!(std::chrono::duration<double, std::micro>(duration).count() <
-              static_cast<double>(max_us.count()))) {
-            return max_us;
-        }
-    } else if constexpr (std::ratio_greater_v<Period, std::micro>) {
-        // The comparison is in the duration's own period, in a type that is at least 64 bits
-        // wide. A duration that is not longer than the limit in that period converts without
-        // overflow.
-        using wide = std::chrono::duration<std::common_type_t<Rep, int64_t>, Period>;
-        if (wide{duration} > std::chrono::floor<wide>(chrono::detail::max_timeout)) {
-            return max_us;
-        }
-    }
-    // A duration with a period as fine as a microsecond, or finer, converts without overflow.
-    return std::min(std::chrono::ceil<std::chrono::microseconds>(duration), max_us);
+    return std::min(us, max_us);
 }
 
 // True when Duration is an integral duration with a longer period than the clock's duration.
@@ -237,55 +220,20 @@ void delay_until(const std::chrono::time_point<chrono::tick_clock, Duration>& ta
 namespace detail {
 
 // Converts the time that remains until a deadline to a wait in ticks. The time is rounded up to
-// whole ticks. The result is at least 1 and at most portMAX_DELAY - 1. The remaining time must be
-// greater than zero.
+// whole ticks. The result is at least 1 and at most portMAX_DELAY - 1, which NaN also gives. The
+// remaining time must be greater than zero.
 template<typename Rep, typename Period>
 [[nodiscard]] constexpr TickType_t
 retry_ticks(const std::chrono::duration<Rep, Period>& remaining) {
-    using tick_period = chrono::tick_clock::period;
-    using tick_duration = std::chrono::duration<int64_t, tick_period>;
+    using tick_duration = std::chrono::duration<int64_t, chrono::tick_clock::period>;
     constexpr int64_t max_ticks = static_cast<int64_t>(portMAX_DELAY) - 1;
 
-    // A remaining time that is longer than max_ticks gives max_ticks. The check comes before any
-    // multiplication, so that the conversion to ticks cannot overflow.
-    int64_t n = 0;
     if constexpr (std::chrono::treat_as_floating_point_v<Rep>) {
-        // The check treats infinity and NaN as too long.
-        const double t = std::chrono::duration<double, tick_period>(remaining).count();
-        if (!(t < static_cast<double>(max_ticks))) {
+        if (remaining.count() != remaining.count()) {
             return static_cast<TickType_t>(max_ticks);
         }
-        n = std::chrono::ceil<tick_duration>(remaining).count();
-    } else {
-        // The remaining time is count * num / den ticks. The count is split into a multiple of
-        // den and a remainder that is less than den. As a result, only the multiple can be large,
-        // and it is compared with the limit before it is multiplied.
-        using ratio = std::ratio_divide<Period, tick_period>;
-        using count_type = std::common_type_t<Rep, intmax_t>;
-        const count_type count = remaining.count();
-        if constexpr (ratio::num == 1 &&
-                      std::cmp_less_equal(
-                          ratio::den, std::numeric_limits<count_type>::max() / (max_ticks + 1)
-                      )) {
-            // The remaining time is count / den ticks. (max_ticks + 1) * den fits in count_type.
-            // As a result, a count that is not above max_ticks * den is rounded up without
-            // overflow.
-            constexpr count_type limit = static_cast<count_type>(max_ticks) * ratio::den;
-            if (count > limit) {
-                return static_cast<TickType_t>(max_ticks);
-            }
-            n = static_cast<int64_t>((count + ratio::den - 1) / ratio::den);
-        } else {
-            const count_type whole = count / ratio::den;
-            const count_type rest = count % ratio::den;
-            if (whole > static_cast<count_type>(max_ticks / ratio::num)) {
-                return static_cast<TickType_t>(max_ticks);
-            }
-            n = static_cast<int64_t>(
-                whole * ratio::num + (rest * ratio::num + ratio::den - 1) / ratio::den
-            );
-        }
     }
+    const int64_t n = chrono::detail::saturating_ceil<tick_duration>(remaining).count();
     if (n < 1) {
         return 1;
     }
