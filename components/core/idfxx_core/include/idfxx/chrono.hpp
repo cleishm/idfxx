@@ -206,15 +206,6 @@ timeout_milliseconds(const std::chrono::duration<Rep, Period>& timeout) {
     return ms;
 }
 
-// Converts a duration to a whole number of units of ToPeriod, rounded up, for code that passes the
-// count as an integer of type Int. A duration below the range of Int gives the lowest value of
-// Int, and a duration above the range gives the highest value. NaN gives 0. Other durations keep
-// their sign.
-template<std::integral Int, class ToPeriod = std::milli, class Rep, class Period>
-[[nodiscard]] constexpr Int clamped_count(const std::chrono::duration<Rep, Period>& d) {
-    return saturating_ceil<std::chrono::duration<Int, ToPeriod>>(d).count();
-}
-
 } // namespace detail
 /** @endcond */
 

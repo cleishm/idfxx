@@ -393,7 +393,7 @@ public:
      */
     template<typename Rep, typename Period>
     void set_timeout(const std::chrono::duration<Rep, Period>& timeout) {
-        _set_timeout(std::chrono::milliseconds(idfxx::chrono::detail::clamped_count<int>(timeout)));
+        _set_timeout(idfxx::chrono::detail::saturating_ceil<std::chrono::milliseconds>(timeout));
     }
 
     // =========================================================================

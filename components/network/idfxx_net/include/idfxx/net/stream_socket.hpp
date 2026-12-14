@@ -767,9 +767,7 @@ public:
      */
     template<typename Rep, typename Period>
     void set_keep_idle(const std::chrono::duration<Rep, Period>& t) noexcept {
-        _set_keep_idle(
-            std::chrono::seconds(idfxx::chrono::detail::clamped_count<int, std::ratio<1>>(t))
-        );
+        _set_keep_idle(idfxx::chrono::detail::saturating_ceil<std::chrono::seconds>(t));
     }
 
     /**
@@ -782,9 +780,7 @@ public:
      */
     template<typename Rep, typename Period>
     void set_keep_interval(const std::chrono::duration<Rep, Period>& t) noexcept {
-        _set_keep_interval(
-            std::chrono::seconds(idfxx::chrono::detail::clamped_count<int, std::ratio<1>>(t))
-        );
+        _set_keep_interval(idfxx::chrono::detail::saturating_ceil<std::chrono::seconds>(t));
     }
 
     /**

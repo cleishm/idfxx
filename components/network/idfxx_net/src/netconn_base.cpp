@@ -7,6 +7,9 @@
 
 #include <idfxx/net/netconn/detail/base_channel.hpp>
 
+#include <algorithm>
+#include <cstdint>
+#include <limits>
 #include <lwip/api.h>
 #include <lwip/ip_addr.h>
 #include <lwip/opt.h>
@@ -133,7 +136,13 @@ void base_channel::_set_recv_timeout(std::chrono::milliseconds t) noexcept {
     if (_conn == nullptr) {
         return;
     }
-    netconn_set_recvtimeout(_conn, static_cast<int>(t.count()));
+    // lwIP takes the timeout as an int.
+    netconn_set_recvtimeout(
+        _conn,
+        static_cast<int>(std::clamp<int64_t>(
+            t.count(), std::numeric_limits<int>::min(), std::numeric_limits<int>::max()
+        ))
+    );
 }
 
 int base_channel::get_recv_timeout() const noexcept {

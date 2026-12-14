@@ -129,7 +129,7 @@ public:
      */
     template<typename Rep, typename Period>
     void set_send_timeout(const std::chrono::duration<Rep, Period>& t) noexcept {
-        _set_send_timeout(std::chrono::milliseconds(idfxx::chrono::detail::clamped_count<int>(t)));
+        _set_send_timeout(idfxx::chrono::detail::saturating_ceil<std::chrono::milliseconds>(t));
     }
 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
