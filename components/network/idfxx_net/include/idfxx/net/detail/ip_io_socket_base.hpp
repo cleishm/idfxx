@@ -129,15 +129,15 @@ public:
      */
     template<typename Rep, typename Period>
     void set_send_timeout(const std::chrono::duration<Rep, Period>& t) noexcept {
-        _set_send_timeout(std::chrono::milliseconds(idfxx::chrono::detail::clamped_count<int>(t)));
+        _set_send_timeout(idfxx::chrono::detail::saturating_ceil<std::chrono::milliseconds>(t));
     }
 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
     /**
      * @brief Waits until the socket is writable or the timeout expires.
      *
-     * @param timeout Maximum time to wait. Sub-millisecond resolutions are rounded up. A zero
-     *                or negative timeout does not wait. A timeout of `INT_MAX` milliseconds or
+     * @param timeout Maximum time to wait. Sub-millisecond resolutions are rounded up. A zero or
+     *                negative timeout does not wait. A timeout of `portMAX_DELAY - 1` ticks or
      *                longer has no limit.
      *
      * @note Only available when `CONFIG_COMPILER_CXX_EXCEPTIONS` is enabled.
@@ -152,8 +152,8 @@ public:
     /**
      * @brief Waits until the socket is writable or the timeout expires.
      *
-     * @param timeout Maximum time to wait. Sub-millisecond resolutions are rounded up. A zero
-     *                or negative timeout does not wait. A timeout of `INT_MAX` milliseconds or
+     * @param timeout Maximum time to wait. Sub-millisecond resolutions are rounded up. A zero or
+     *                negative timeout does not wait. A timeout of `portMAX_DELAY - 1` ticks or
      *                longer has no limit.
      * @return Success when writable, `errc::timed_out` when not.
      */

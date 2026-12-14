@@ -326,9 +326,9 @@ public:
      * @tparam Period Duration period.
      * @param  host    Host name or numeric address.
      * @param  port    Port number in host byte order.
-     * @param  timeout Per-attempt timeout. Sub-millisecond resolutions are rounded up. A zero
-     *                 or negative timeout does not wait. A timeout of `INT_MAX` milliseconds
-     *                 or longer has no limit.
+     * @param  timeout Per-attempt timeout. Sub-millisecond resolutions are rounded up. A zero or
+     *                 negative timeout does not wait. A timeout of `portMAX_DELAY - 1` ticks or
+     *                 longer has no limit.
      *
      * @note Only available when `CONFIG_COMPILER_CXX_EXCEPTIONS` is enabled.
      * @throws std::system_error on resolution failure or if every candidate fails to connect.
@@ -356,9 +356,9 @@ public:
      * @tparam Period Duration period.
      * @param  host    Host name or numeric address.
      * @param  port    Port number in host byte order.
-     * @param  timeout Per-attempt timeout. Sub-millisecond resolutions are rounded up. A zero
-     *                 or negative timeout does not wait. A timeout of `INT_MAX` milliseconds
-     *                 or longer has no limit.
+     * @param  timeout Per-attempt timeout. Sub-millisecond resolutions are rounded up. A zero or
+     *                 negative timeout does not wait. A timeout of `portMAX_DELAY - 1` ticks or
+     *                 longer has no limit.
      * @param  cfg     Socket configuration (`cfg.family` is overridden per candidate).
      * @param  opts    Resolver options.
      *
@@ -387,9 +387,9 @@ public:
      * @tparam Period Duration period.
      * @param  host    Host name or numeric address.
      * @param  port    Port number in host byte order.
-     * @param  timeout Per-attempt timeout. Sub-millisecond resolutions are rounded up. A zero
-     *                 or negative timeout does not wait. A timeout of `INT_MAX` milliseconds
-     *                 or longer has no limit.
+     * @param  timeout Per-attempt timeout. Sub-millisecond resolutions are rounded up. A zero or
+     *                 negative timeout does not wait. A timeout of `portMAX_DELAY - 1` ticks or
+     *                 longer has no limit.
      * @return The connected socket, or an error such as `errc::timed_out`.
      */
     template<typename Rep, typename Period>
@@ -412,9 +412,9 @@ public:
      * @tparam Period Duration period.
      * @param  host    Host name or numeric address.
      * @param  port    Port number in host byte order.
-     * @param  timeout Per-attempt timeout. Sub-millisecond resolutions are rounded up. A zero
-     *                 or negative timeout does not wait. A timeout of `INT_MAX` milliseconds
-     *                 or longer has no limit.
+     * @param  timeout Per-attempt timeout. Sub-millisecond resolutions are rounded up. A zero or
+     *                 negative timeout does not wait. A timeout of `portMAX_DELAY - 1` ticks or
+     *                 longer has no limit.
      * @param  cfg     Socket configuration (`cfg.family` is overridden per candidate).
      * @param  opts    Resolver options.
      * @return The connected socket, or an error such as `errc::timed_out`.
@@ -439,9 +439,9 @@ public:
      * @brief Connects the socket with a bounded timeout.
      *
      * @param peer    Remote endpoint to connect to.
-     * @param timeout Maximum time to wait for the handshake. Sub-millisecond
-     *                resolutions are rounded up. A zero or negative timeout does not
-     *                wait. A timeout of `INT_MAX` milliseconds or longer has no limit.
+     * @param timeout Maximum time to wait for the handshake. Sub-millisecond resolutions are
+     *                rounded up. A zero or negative timeout does not wait. A timeout of
+     *                `portMAX_DELAY - 1` ticks or longer has no limit.
      *
      * @note Only available when `CONFIG_COMPILER_CXX_EXCEPTIONS` is enabled.
      * @throws std::system_error if the timeout expires or on other failure.
@@ -459,9 +459,9 @@ public:
      * the connection attempt fails.
      *
      * @param peer    Remote endpoint to connect to.
-     * @param timeout Maximum time to wait for the handshake. Sub-millisecond
-     *                resolutions are rounded up. A zero or negative timeout does not
-     *                wait. A timeout of `INT_MAX` milliseconds or longer has no limit.
+     * @param timeout Maximum time to wait for the handshake. Sub-millisecond resolutions are
+     *                rounded up. A zero or negative timeout does not wait. A timeout of
+     *                `portMAX_DELAY - 1` ticks or longer has no limit.
      * @return Success, or an error such as `errc::timed_out`.
      */
     template<typename Rep, typename Period>
@@ -767,9 +767,7 @@ public:
      */
     template<typename Rep, typename Period>
     void set_keep_idle(const std::chrono::duration<Rep, Period>& t) noexcept {
-        _set_keep_idle(
-            std::chrono::seconds(idfxx::chrono::detail::clamped_count<int, std::ratio<1>>(t))
-        );
+        _set_keep_idle(idfxx::chrono::detail::saturating_ceil<std::chrono::seconds>(t));
     }
 
     /**
@@ -782,9 +780,7 @@ public:
      */
     template<typename Rep, typename Period>
     void set_keep_interval(const std::chrono::duration<Rep, Period>& t) noexcept {
-        _set_keep_interval(
-            std::chrono::seconds(idfxx::chrono::detail::clamped_count<int, std::ratio<1>>(t))
-        );
+        _set_keep_interval(idfxx::chrono::detail::saturating_ceil<std::chrono::seconds>(t));
     }
 
     /**

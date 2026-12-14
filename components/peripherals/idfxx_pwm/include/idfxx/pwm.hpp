@@ -953,7 +953,7 @@ public:
         }
         return _try_fade_to_duty(
             static_cast<uint32_t>(std::clamp(target, 0.0f, 1.0f) * static_cast<float>(ticks_max())),
-            std::chrono::milliseconds(idfxx::chrono::detail::clamped_count<uint32_t>(duration)),
+            idfxx::chrono::detail::saturating_ceil<std::chrono::milliseconds>(duration),
             mode
         );
     }
@@ -1009,7 +1009,7 @@ public:
     ) {
         return _try_fade_to_duty(
             target_duty,
-            std::chrono::milliseconds(idfxx::chrono::detail::clamped_count<uint32_t>(duration)),
+            idfxx::chrono::detail::saturating_ceil<std::chrono::milliseconds>(duration),
             mode
         );
     }
@@ -1070,7 +1070,7 @@ public:
     ) {
         return _try_fade_to_pulse_width(
             std::chrono::ceil<std::chrono::nanoseconds>(target_width),
-            std::chrono::milliseconds(idfxx::chrono::detail::clamped_count<uint32_t>(duration)),
+            idfxx::chrono::detail::saturating_ceil<std::chrono::milliseconds>(duration),
             mode
         );
     }
@@ -1254,9 +1254,7 @@ public:
             start_duty,
             end_duty,
             linear_phases,
-            std::chrono::milliseconds(
-                idfxx::chrono::detail::clamped_count<uint32_t>(max_fade_time)
-            ),
+            idfxx::chrono::detail::saturating_ceil<std::chrono::milliseconds>(max_fade_time),
             gamma_correction
         );
     }

@@ -307,6 +307,14 @@ static bool set_and_not_positive(const std::optional<T>& value) {
     return value && *value <= T{};
 }
 
+// Converts a timeout to the int milliseconds that the driver takes. A timeout outside the range
+// of int is clamped to that range.
+static int timeout_ms(std::chrono::milliseconds timeout) {
+    return static_cast<int>(std::clamp<int64_t>(
+        timeout.count(), std::numeric_limits<int>::min(), std::numeric_limits<int>::max()
+    ));
+}
+
 esp_err_t client::_crt_bundle_trampoline(void* conf) {
     auto res = invoke_guarded(TAG, "Certificate bundle attach callback", [&] {
         return tls_active_client->_crt_bundle_attach(conf);
@@ -350,9 +358,7 @@ result<esp_http_client_handle_t> client::_init_client(
     }
     esp_cfg.method = static_cast<esp_http_client_method_t>(cfg.method);
     esp_cfg.transport_type = static_cast<esp_http_client_transport_t>(cfg.transport_type);
-    esp_cfg.timeout_ms = static_cast<int>(std::min<int64_t>(
-        cfg.timeout.value_or(std::chrono::milliseconds{0}).count(), std::numeric_limits<int>::max()
-    ));
+    esp_cfg.timeout_ms = timeout_ms(cfg.timeout.value_or(std::chrono::milliseconds{0}));
 
     if (!cfg.username.empty()) {
         esp_cfg.username = cfg.username.c_str();
@@ -626,7 +632,7 @@ void client::_set_timeout(std::chrono::milliseconds timeout) {
     if (!_handle) {
         return;
     }
-    esp_http_client_set_timeout_ms(_handle, static_cast<int>(timeout.count()));
+    esp_http_client_set_timeout_ms(_handle, timeout_ms(timeout));
 }
 
 // =========================================================================

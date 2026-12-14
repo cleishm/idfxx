@@ -648,6 +648,16 @@ static_assert(idfxx::detail::delay_microseconds(std::chrono::duration<double>(1e
               idfxx::chrono::detail::max_timeout);
 static_assert(idfxx::detail::delay_microseconds(std::chrono::duration<double>(std::numeric_limits<double>::infinity())) ==
               idfxx::chrono::detail::max_timeout);
+// An unsigned count above the range of std::chrono::microseconds, and a floating-point count that
+// overflows when converted to microseconds, are as long as the longest delay
+static_assert(idfxx::detail::delay_microseconds(std::chrono::duration<uint64_t, std::micro>::max()) ==
+              idfxx::chrono::detail::max_timeout);
+static_assert(idfxx::detail::delay_microseconds(std::chrono::duration<uint64_t, std::micro>(1ULL << 63)) ==
+              idfxx::chrono::detail::max_timeout);
+static_assert(idfxx::detail::delay_microseconds(std::chrono::duration<double, std::ratio<3600>>(1e300)) ==
+              idfxx::chrono::detail::max_timeout);
+static_assert(idfxx::detail::delay_microseconds(std::chrono::duration<float, std::milli>(3e38f)) ==
+              idfxx::chrono::detail::max_timeout);
 
 TEST_CASE("delay() with a negative or NaN duration returns immediately", "[idfxx][sched]") {
     TEST_ASSERT_TRUE(returns_without_blocking([] { idfxx::delay(std::chrono::hours::min()); }));

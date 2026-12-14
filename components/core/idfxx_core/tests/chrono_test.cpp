@@ -20,6 +20,13 @@
 
 using namespace idfxx::chrono;
 using namespace std::chrono_literals;
+using idfxx::chrono::detail::saturating_ceil;
+
+// The count of a duration converted with detail::saturating_ceil() to a count type of Int
+template<class Int, class ToPeriod = std::milli, class Rep, class Period>
+constexpr Int count_of(const std::chrono::duration<Rep, Period>& d) {
+    return saturating_ceil<std::chrono::duration<Int, ToPeriod>>(d).count();
+}
 
 // =============================================================================
 // Compile-time tests (static_assert)
@@ -71,13 +78,13 @@ static_assert(ticks(std::chrono::duration<double>(1.5)) == configTICK_RATE_HZ * 
 static_assert(ticks(std::chrono::duration<float, std::milli>(0.5f)) == ticks(1ms));
 static_assert(ticks(std::chrono::duration<double>(1e30)) == portMAX_DELAY - 1);
 
-// detail::clamped_count() rounds up and keeps the sign
-static_assert(idfxx::chrono::detail::clamped_count<int>(1500us) == 2);
-static_assert(idfxx::chrono::detail::clamped_count<int>(-1500us) == -1);
-static_assert(idfxx::chrono::detail::clamped_count<int>(0ms) == 0);
-static_assert(idfxx::chrono::detail::clamped_count<int>(-5s) == -5000);
-static_assert(idfxx::chrono::detail::clamped_count<int>(std::chrono::duration<double>(0.0005)) == 1);
-static_assert(idfxx::chrono::detail::clamped_count<int, std::ratio<1>>(1500ms) == 2);
+// detail::saturating_ceil() rounds up and keeps the sign
+static_assert(count_of<int>(1500us) == 2);
+static_assert(count_of<int>(-1500us) == -1);
+static_assert(count_of<int>(0ms) == 0);
+static_assert(count_of<int>(-5s) == -5000);
+static_assert(count_of<int>(std::chrono::duration<double>(0.0005)) == 1);
+static_assert(count_of<int, std::ratio<1>>(1500ms) == 2);
 
 // detail::timeout_milliseconds() rounds up, gives 0 for a zero, negative or NaN timeout, and
 // shortens a timeout of portMAX_DELAY - 1 ticks or longer to detail::max_timeout
@@ -101,27 +108,53 @@ static_assert(idfxx::chrono::detail::timeout_milliseconds(std::chrono::hours::ma
 static_assert(idfxx::chrono::detail::timeout_milliseconds(std::chrono::duration<double>(1e300)) ==
               idfxx::chrono::detail::max_timeout);
 
-// detail::clamped_count() limits the count to the range of the integer type
-static_assert(idfxx::chrono::detail::clamped_count<int>(std::chrono::hours::max()) == INT32_MAX);
-static_assert(idfxx::chrono::detail::clamped_count<int>(std::chrono::hours::min()) == INT32_MIN);
-static_assert(idfxx::chrono::detail::clamped_count<int>(std::chrono::milliseconds::max()) == INT32_MAX);
-static_assert(idfxx::chrono::detail::clamped_count<int>(std::chrono::nanoseconds::max()) == INT32_MAX);
-static_assert(idfxx::chrono::detail::clamped_count<int>(std::chrono::milliseconds(INT32_MAX)) == INT32_MAX);
-static_assert(idfxx::chrono::detail::clamped_count<int>(std::chrono::milliseconds(INT32_MAX - 1)) == INT32_MAX - 1);
-static_assert(idfxx::chrono::detail::clamped_count<int>(std::chrono::duration<double>(1e300)) == INT32_MAX);
-static_assert(idfxx::chrono::detail::clamped_count<int>(std::chrono::duration<double>(-1e300)) == INT32_MIN);
+// detail::saturating_ceil() limits the count to the range of the count type
+static_assert(count_of<int>(std::chrono::hours::max()) == INT32_MAX);
+static_assert(count_of<int>(std::chrono::hours::min()) == INT32_MIN);
+static_assert(count_of<int>(std::chrono::milliseconds::max()) == INT32_MAX);
+static_assert(count_of<int>(std::chrono::nanoseconds::max()) == INT32_MAX);
+static_assert(count_of<int>(std::chrono::milliseconds(INT32_MAX)) == INT32_MAX);
+static_assert(count_of<int>(std::chrono::milliseconds(INT32_MAX - 1)) == INT32_MAX - 1);
+static_assert(count_of<int>(std::chrono::duration<double>(1e300)) == INT32_MAX);
+static_assert(count_of<int>(std::chrono::duration<double>(-1e300)) == INT32_MIN);
 static_assert(
-    idfxx::chrono::detail::clamped_count<int>(std::chrono::duration<double>(std::numeric_limits<double>::infinity())) ==
+    count_of<int>(std::chrono::duration<double>(std::numeric_limits<double>::infinity())) ==
     INT32_MAX
 );
 static_assert(
-    idfxx::chrono::detail::clamped_count<int>(std::chrono::duration<double>(std::numeric_limits<double>::quiet_NaN())) ==
+    count_of<int>(std::chrono::duration<double>(std::numeric_limits<double>::quiet_NaN())) ==
     0
 );
-static_assert(idfxx::chrono::detail::clamped_count<uint32_t>(-1ms) == 0);
-static_assert(idfxx::chrono::detail::clamped_count<uint32_t>(std::chrono::hours::max()) == UINT32_MAX);
-static_assert(idfxx::chrono::detail::clamped_count<uint32_t>(std::chrono::duration<uint64_t, std::milli>(UINT64_MAX)) == UINT32_MAX);
-static_assert(idfxx::chrono::detail::clamped_count<int, std::ratio<1>>(std::chrono::hours::max()) == INT32_MAX);
+static_assert(count_of<uint32_t>(-1ms) == 0);
+static_assert(count_of<uint32_t>(std::chrono::hours::max()) == UINT32_MAX);
+static_assert(count_of<uint32_t>(std::chrono::duration<uint64_t, std::milli>(UINT64_MAX)) == UINT32_MAX);
+static_assert(count_of<int, std::ratio<1>>(std::chrono::hours::max()) == INT32_MAX);
+
+// detail::saturating_ceil() limits the count to the range of a 64-bit count type
+static_assert(saturating_ceil<std::chrono::milliseconds>(std::chrono::hours::max()) == std::chrono::milliseconds::max());
+static_assert(saturating_ceil<std::chrono::milliseconds>(std::chrono::hours::min()) == std::chrono::milliseconds::min());
+static_assert(saturating_ceil<std::chrono::nanoseconds>(std::chrono::duration<uint64_t, std::nano>::max()) ==
+              std::chrono::nanoseconds::max());
+static_assert(saturating_ceil<std::chrono::nanoseconds>(std::chrono::duration<double>(1e300)) ==
+              std::chrono::nanoseconds::max());
+static_assert(saturating_ceil<std::chrono::nanoseconds>(std::chrono::duration<double>(-1e300)) ==
+              std::chrono::nanoseconds::min());
+static_assert(saturating_ceil<std::chrono::nanoseconds>(std::chrono::duration<float, std::ratio<3600>>(3e38f)) ==
+              std::chrono::nanoseconds::max());
+// detail::saturating_ceil() rounds up at any ratio of the periods, and for a positive duration
+// that is too small to convert without rounding to zero
+using two_thirds = std::chrono::duration<int64_t, std::ratio<2, 3>>;
+static_assert(saturating_ceil<std::chrono::seconds>(two_thirds{4}) == 3s);
+static_assert(saturating_ceil<std::chrono::seconds>(two_thirds{-4}) == -2s);
+static_assert(saturating_ceil<std::chrono::seconds>(two_thirds::max()) == std::chrono::seconds(INT64_MAX / 3 * 2 + 1));
+static_assert(saturating_ceil<std::chrono::milliseconds>(
+                  std::chrono::duration<double, std::pico>(std::numeric_limits<double>::denorm_min())
+              ) == 1ms);
+static_assert(saturating_ceil<std::chrono::duration<uint32_t, std::milli>>(
+                  std::chrono::duration<double, std::pico>(std::numeric_limits<double>::denorm_min())
+              ) == std::chrono::duration<uint32_t, std::milli>(1));
+// ticks() converts an integer period that is not a whole fraction of a millisecond without overflow
+static_assert(ticks(std::chrono::duration<int64_t, std::ratio<1, 10007>>::max()) == portMAX_DELAY - 1);
 
 // =============================================================================
 // Runtime tests (Unity TEST_CASE)

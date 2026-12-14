@@ -232,8 +232,8 @@ public:
     /**
      * @brief Accepts a single connection within the given timeout.
      *
-     * @param timeout Maximum time to wait. Sub-millisecond resolutions are rounded up. A zero
-     *                or negative timeout does not wait. A timeout of `INT_MAX` milliseconds or
+     * @param timeout Maximum time to wait. Sub-millisecond resolutions are rounded up. A zero or
+     *                negative timeout does not wait. A timeout of `portMAX_DELAY - 1` ticks or
      *                longer has no limit.
      *
      * @note Only available when `CONFIG_COMPILER_CXX_EXCEPTIONS` is enabled.
@@ -280,8 +280,8 @@ public:
     /**
      * @brief Accepts a single connection within the given timeout.
      *
-     * @param timeout Maximum time to wait. Sub-millisecond resolutions are rounded up. A zero
-     *                or negative timeout does not wait. A timeout of `INT_MAX` milliseconds or
+     * @param timeout Maximum time to wait. Sub-millisecond resolutions are rounded up. A zero or
+     *                negative timeout does not wait. A timeout of `portMAX_DELAY - 1` ticks or
      *                longer has no limit.
      * @return The connected socket, or an error such as `errc::timed_out`.
      */
