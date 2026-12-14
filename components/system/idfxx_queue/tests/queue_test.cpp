@@ -813,6 +813,103 @@ TEST_CASE("queue of a type without copy assignment uses timeouts and deadlines",
 }
 
 // =============================================================================
+// ISR operation tests
+// =============================================================================
+
+namespace {
+
+// Message types with internal linkage. The members of a queue of such a type also have internal
+// linkage. Only the first test below uses local_sample, so the ISR methods of its queue are unused
+// in this file.
+struct local_sample {
+    int value;
+};
+
+struct local_point {
+    int x;
+    int y;
+};
+
+} // namespace
+
+// The test app builds with -Werror=unused-function. This test fails to build if the header gives a
+// false "declared 'static' but never defined" warning for the ISR methods that it does not call.
+TEST_CASE("queue of an internal-linkage type builds without its ISR methods", "[idfxx][queue]") {
+    auto result = queue<local_sample>::make(1);
+    TEST_ASSERT_TRUE(result.has_value());
+    auto& q = *result;
+
+    TEST_ASSERT_TRUE(q.try_send(local_sample{7}).has_value());
+    auto recv_result = q.try_receive(0ms);
+    TEST_ASSERT_TRUE(recv_result.has_value());
+    TEST_ASSERT_EQUAL(7, recv_result->value);
+}
+
+// Member pointers to the ISR methods, for a type with internal linkage and for a type with
+// external linkage. They are mutable and outside the anonymous namespace, so that the compiler
+// cannot replace a call through them with a direct call. As a result, the compiler emits each ISR
+// method out of line for both types. The test below fails to build if those copies are put in one
+// section ("section type conflict").
+namespace queue_isr_test {
+
+auto local_send = &queue<local_point>::send_from_isr;
+auto local_send_to_front = &queue<local_point>::send_to_front_from_isr;
+auto local_overwrite = &queue<local_point>::overwrite_from_isr;
+auto local_receive = &queue<local_point>::receive_from_isr;
+auto local_peek = &queue<local_point>::peek_from_isr;
+auto point_send = &queue<point>::send_from_isr;
+auto point_send_to_front = &queue<point>::send_to_front_from_isr;
+auto point_overwrite = &queue<point>::overwrite_from_isr;
+auto point_receive = &queue<point>::receive_from_isr;
+auto point_peek = &queue<point>::peek_from_isr;
+
+} // namespace queue_isr_test
+
+TEST_CASE("queue ISR methods work through member pointers", "[idfxx][queue]") {
+    using namespace queue_isr_test;
+
+    auto local_result = queue<local_point>::make(1);
+    TEST_ASSERT_TRUE(local_result.has_value());
+    auto& local_q = *local_result;
+    auto point_result = queue<point>::make(2);
+    TEST_ASSERT_TRUE(point_result.has_value());
+    auto& point_q = *point_result;
+
+    TEST_ASSERT_TRUE((local_q.*local_send)(local_point{1, 1}).success);
+    TEST_ASSERT_FALSE((local_q.*local_send_to_front)(local_point{2, 2}).success);
+    (void)(local_q.*local_overwrite)(local_point{3, 3});
+    auto local_peeked = (local_q.*local_peek)();
+    TEST_ASSERT_TRUE(local_peeked.has_value());
+    TEST_ASSERT_EQUAL(3, local_peeked->x);
+    auto local_received = (local_q.*local_receive)();
+    TEST_ASSERT_TRUE(local_received.item.has_value());
+    TEST_ASSERT_EQUAL(3, local_received.item->x);
+    TEST_ASSERT_FALSE((local_q.*local_receive)().item.has_value());
+
+    TEST_ASSERT_TRUE((point_q.*point_send)(point{1, 1}).success);
+    TEST_ASSERT_TRUE((point_q.*point_send_to_front)(point{2, 2}).success);
+    auto point_peeked = (point_q.*point_peek)();
+    TEST_ASSERT_TRUE(point_peeked.has_value());
+    TEST_ASSERT_EQUAL(2, point_peeked->x);
+    auto point_received = (point_q.*point_receive)();
+    TEST_ASSERT_TRUE(point_received.item.has_value());
+    TEST_ASSERT_EQUAL(2, point_received.item->x);
+    point_received = (point_q.*point_receive)();
+    TEST_ASSERT_TRUE(point_received.item.has_value());
+    TEST_ASSERT_EQUAL(1, point_received.item->x);
+
+    auto single_result = queue<point>::make(1);
+    TEST_ASSERT_TRUE(single_result.has_value());
+    auto& single_q = *single_result;
+    (void)(single_q.*point_overwrite)(point{4, 4});
+    (void)(single_q.*point_overwrite)(point{5, 5});
+    TEST_ASSERT_EQUAL(1, single_q.size());
+    auto single_received = (single_q.*point_receive)();
+    TEST_ASSERT_TRUE(single_received.item.has_value());
+    TEST_ASSERT_EQUAL(5, single_received.item->x);
+}
+
+// =============================================================================
 // Exception-based API tests
 // =============================================================================
 
