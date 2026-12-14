@@ -14,6 +14,7 @@
 #include <esp_attr.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <limits>
 #include <type_traits>
 #include <utility>
 
@@ -69,6 +70,58 @@ static_assert(ticks(std::chrono::duration<uint64_t, std::micro>(UINT64_MAX)) == 
 static_assert(ticks(std::chrono::duration<double>(1.5)) == configTICK_RATE_HZ * 3 / 2);
 static_assert(ticks(std::chrono::duration<float, std::milli>(0.5f)) == ticks(1ms));
 static_assert(ticks(std::chrono::duration<double>(1e30)) == portMAX_DELAY - 1);
+
+// detail::clamped_count() rounds up and keeps the sign
+static_assert(idfxx::chrono::detail::clamped_count<int>(1500us) == 2);
+static_assert(idfxx::chrono::detail::clamped_count<int>(-1500us) == -1);
+static_assert(idfxx::chrono::detail::clamped_count<int>(0ms) == 0);
+static_assert(idfxx::chrono::detail::clamped_count<int>(-5s) == -5000);
+static_assert(idfxx::chrono::detail::clamped_count<int>(std::chrono::duration<double>(0.0005)) == 1);
+static_assert(idfxx::chrono::detail::clamped_count<int, std::ratio<1>>(1500ms) == 2);
+
+// detail::timeout_milliseconds() rounds up, gives 0 for a zero, negative or NaN timeout, and
+// shortens a timeout of portMAX_DELAY - 1 ticks or longer to detail::max_timeout
+static_assert(idfxx::chrono::detail::max_timeout == std::chrono::hours(24 * 365 * 100));
+static_assert(idfxx::chrono::detail::timeout_milliseconds(1500us) == 2ms);
+static_assert(idfxx::chrono::detail::timeout_milliseconds(0ms) == 0ms);
+static_assert(idfxx::chrono::detail::timeout_milliseconds(-5s) == 0ms);
+static_assert(idfxx::chrono::detail::timeout_milliseconds(std::chrono::hours::min()) == 0ms);
+static_assert(
+    idfxx::chrono::detail::timeout_milliseconds(std::chrono::duration<double>(std::numeric_limits<double>::quiet_NaN())) ==
+    0ms
+);
+static_assert(idfxx::chrono::detail::timeout_milliseconds(tick_clock::duration{portMAX_DELAY - 2}) ==
+              std::chrono::ceil<std::chrono::milliseconds>(tick_clock::duration{portMAX_DELAY - 2}));
+static_assert(idfxx::chrono::detail::timeout_milliseconds(tick_clock::duration{portMAX_DELAY - 1}) ==
+              idfxx::chrono::detail::max_timeout);
+static_assert(idfxx::chrono::detail::timeout_milliseconds(std::chrono::milliseconds::max()) ==
+              idfxx::chrono::detail::max_timeout);
+static_assert(idfxx::chrono::detail::timeout_milliseconds(std::chrono::hours::max()) ==
+              idfxx::chrono::detail::max_timeout);
+static_assert(idfxx::chrono::detail::timeout_milliseconds(std::chrono::duration<double>(1e300)) ==
+              idfxx::chrono::detail::max_timeout);
+
+// detail::clamped_count() limits the count to the range of the integer type
+static_assert(idfxx::chrono::detail::clamped_count<int>(std::chrono::hours::max()) == INT32_MAX);
+static_assert(idfxx::chrono::detail::clamped_count<int>(std::chrono::hours::min()) == INT32_MIN);
+static_assert(idfxx::chrono::detail::clamped_count<int>(std::chrono::milliseconds::max()) == INT32_MAX);
+static_assert(idfxx::chrono::detail::clamped_count<int>(std::chrono::nanoseconds::max()) == INT32_MAX);
+static_assert(idfxx::chrono::detail::clamped_count<int>(std::chrono::milliseconds(INT32_MAX)) == INT32_MAX);
+static_assert(idfxx::chrono::detail::clamped_count<int>(std::chrono::milliseconds(INT32_MAX - 1)) == INT32_MAX - 1);
+static_assert(idfxx::chrono::detail::clamped_count<int>(std::chrono::duration<double>(1e300)) == INT32_MAX);
+static_assert(idfxx::chrono::detail::clamped_count<int>(std::chrono::duration<double>(-1e300)) == INT32_MIN);
+static_assert(
+    idfxx::chrono::detail::clamped_count<int>(std::chrono::duration<double>(std::numeric_limits<double>::infinity())) ==
+    INT32_MAX
+);
+static_assert(
+    idfxx::chrono::detail::clamped_count<int>(std::chrono::duration<double>(std::numeric_limits<double>::quiet_NaN())) ==
+    0
+);
+static_assert(idfxx::chrono::detail::clamped_count<uint32_t>(-1ms) == 0);
+static_assert(idfxx::chrono::detail::clamped_count<uint32_t>(std::chrono::hours::max()) == UINT32_MAX);
+static_assert(idfxx::chrono::detail::clamped_count<uint32_t>(std::chrono::duration<uint64_t, std::milli>(UINT64_MAX)) == UINT32_MAX);
+static_assert(idfxx::chrono::detail::clamped_count<int, std::ratio<1>>(std::chrono::hours::max()) == INT32_MAX);
 
 // =============================================================================
 // Runtime tests (Unity TEST_CASE)

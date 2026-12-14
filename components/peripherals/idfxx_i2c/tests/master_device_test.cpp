@@ -4,13 +4,20 @@
 // Unit tests for idfxx::i2c::master_device
 // Uses ESP-IDF Unity test framework with compile-time static_asserts
 
+#include "bus_timing.hpp"
 #include "idfxx/i2c/master"
 #include "test_cleanup.hpp"
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
+#include <climits>
 #include <concepts>
+#include <cstdint>
+#include <freertos/FreeRTOS.h>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -893,6 +900,217 @@ TEST_CASE("master_device transfer fails with timeout while another task holds th
     TEST_ASSERT_TRUE_MESSAGE(device_created, "Failed to create I2C bus or device");
     TEST_ASSERT_TRUE_MESSAGE(transmit_ec == idfxx::errc::timeout, transmit_ec.message().c_str());
     TEST_ASSERT_TRUE_MESSAGE(read_ec == idfxx::errc::timeout, read_ec.message().c_str());
+}
+
+namespace {
+
+// Returns how long a call takes.
+template<typename F>
+std::chrono::microseconds time_call(F&& attempt) {
+    const auto start = std::chrono::steady_clock::now();
+    attempt();
+    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
+}
+
+} // namespace
+
+TEST_CASE("master_device transfer that times out waiting for the bus returns after its timeout", "[idfxx][i2c][master_device]") {
+    bool device_created = false;
+    std::error_code ec;
+    std::chrono::microseconds elapsed{};
+    {
+        auto& bus_result = make_test_bus();
+        if (bus_result.has_value()) {
+            auto& device_result = held_device().emplace(master_device::make(*bus_result, 0x50));
+            if (device_result.has_value()) {
+                device_created = true;
+                elapsed = time_while_held(*bus_result, std::chrono::milliseconds(400), [&]() {
+                    ec = error_of(device_result->try_transmit({0xAB}, std::chrono::milliseconds(50)));
+                });
+            }
+        }
+    }
+    TEST_ASSERT_TRUE_MESSAGE(device_created, "Failed to create I2C bus or device");
+    TEST_ASSERT_TRUE_MESSAGE(ec == idfxx::errc::timeout, ec.message().c_str());
+    TEST_ASSERT_GREATER_OR_EQUAL_INT32(50000, to_us(elapsed));
+    // The transfer does not start after the other task releases the bus
+    TEST_ASSERT_LESS_THAN_INT32(300000, to_us(elapsed));
+}
+
+TEST_CASE("master_device transfer timeout covers the wait for the bus", "[idfxx][i2c][master_device]") {
+    // The transfer gets the time that is left after the wait for the bus. QEMU's I2C model times out the transfer on
+    // the bus, so the transfer lasts until the timeout. A real bus answers earlier with a NACK.
+    bool device_created = false;
+    std::error_code transmit_ec, read_ec;
+    std::chrono::microseconds transmit_elapsed{}, read_elapsed{};
+    {
+        auto& bus_result = make_test_bus();
+        if (bus_result.has_value()) {
+            auto& device_result = held_device().emplace(master_device::make(*bus_result, 0x50));
+            if (device_result.has_value()) {
+                device_created = true;
+                auto& device = *device_result;
+                transmit_elapsed = time_while_held(*bus_result, std::chrono::milliseconds(200), [&]() {
+                    transmit_ec = error_of(device.try_transmit({0xAB}, std::chrono::milliseconds(400)));
+                });
+                read_elapsed = time_while_held(*bus_result, std::chrono::milliseconds(200), [&]() {
+                    read_ec = error_of(device.try_read_register<2>(0x10, std::chrono::milliseconds(400)));
+                });
+            }
+        }
+    }
+    TEST_ASSERT_TRUE_MESSAGE(device_created, "Failed to create I2C bus or device");
+    TEST_ASSERT_TRUE_MESSAGE(transmit_ec == idfxx::errc::invalid_response, transmit_ec.message().c_str());
+    TEST_ASSERT_TRUE_MESSAGE(read_ec == idfxx::errc::invalid_response, read_ec.message().c_str());
+#ifdef CONFIG_IDF_TARGET_QEMU
+    TEST_ASSERT_GREATER_OR_EQUAL_INT32(400000, to_us(transmit_elapsed));
+    TEST_ASSERT_GREATER_OR_EQUAL_INT32(400000, to_us(read_elapsed));
+#endif
+    TEST_ASSERT_LESS_OR_EQUAL_INT32(400000 + after_timeout_us, to_us(transmit_elapsed));
+    TEST_ASSERT_LESS_OR_EQUAL_INT32(400000 + after_timeout_us, to_us(read_elapsed));
+}
+
+TEST_CASE("master_device transfer that times out on the bus lasts at least its timeout", "[idfxx][i2c][master_device]") {
+    // QEMU's I2C model times out every transfer on the bus. A real bus without a device answers earlier with a NACK,
+    // so the lower limit is only checked in QEMU. 15 ms is not a whole number of ticks at 100 Hz.
+    bool device_created = false;
+    std::error_code transmit_ec, receive_ec, read_ec;
+    int32_t shortest_us = INT32_MAX;
+    {
+        auto& bus_result = make_test_bus();
+        if (bus_result.has_value()) {
+            auto& device_result = held_device().emplace(master_device::make(*bus_result, 0x50));
+            if (device_result.has_value()) {
+                device_created = true;
+                auto& device = *device_result;
+                constexpr auto timeout = std::chrono::milliseconds(15);
+                for (int i = 0; i < 3; ++i) {
+                    shortest_us = std::min(shortest_us, to_us(time_call([&]() {
+                        transmit_ec = error_of(device.try_transmit({0xAB}, timeout));
+                    })));
+                    shortest_us = std::min(shortest_us, to_us(time_call([&]() {
+                        receive_ec = error_of(device.try_receive<1>(timeout));
+                    })));
+                    shortest_us = std::min(shortest_us, to_us(time_call([&]() {
+                        read_ec = error_of(device.try_read_register<1>(0x10, timeout));
+                    })));
+                }
+            }
+        }
+    }
+    TEST_ASSERT_TRUE_MESSAGE(device_created, "Failed to create I2C bus or device");
+    TEST_ASSERT_TRUE_MESSAGE(transmit_ec == idfxx::errc::invalid_response, transmit_ec.message().c_str());
+    TEST_ASSERT_TRUE_MESSAGE(receive_ec == idfxx::errc::invalid_response, receive_ec.message().c_str());
+    TEST_ASSERT_TRUE_MESSAGE(read_ec == idfxx::errc::invalid_response, read_ec.message().c_str());
+#ifdef CONFIG_IDF_TARGET_QEMU
+    TEST_ASSERT_GREATER_OR_EQUAL_INT32(15000, shortest_us);
+#else
+    (void)shortest_us;
+#endif
+}
+
+TEST_CASE("master_device transfer with a zero or negative timeout fails at once", "[idfxx][i2c][master_device]") {
+    bool device_created = false;
+    std::error_code zero_ec, negative_ec, read_ec, write_ec, nan_ec;
+    std::chrono::microseconds elapsed{};
+    {
+        auto& bus_result = make_test_bus();
+        if (bus_result.has_value()) {
+            auto& device_result = held_device().emplace(master_device::make(*bus_result, 0x50));
+            if (device_result.has_value()) {
+                device_created = true;
+                auto& device = *device_result;
+                elapsed = time_call([&]() {
+                    zero_ec = error_of(device.try_transmit({0xAB}, std::chrono::milliseconds(0)));
+                    negative_ec = error_of(device.try_transmit({0xAB}, std::chrono::milliseconds(-1)));
+                    read_ec = error_of(device.try_read_register<2>(0x10, std::chrono::seconds(-5)));
+                    write_ec = error_of(device.try_write_registers({0x10, 0x11}, {0xAB}, std::chrono::milliseconds(-1)));
+                    nan_ec = error_of(device.try_receive<1>(std::chrono::duration<double>(std::numeric_limits<double>::quiet_NaN())));
+                });
+            }
+        }
+    }
+    TEST_ASSERT_TRUE_MESSAGE(device_created, "Failed to create I2C bus or device");
+    TEST_ASSERT_TRUE_MESSAGE(zero_ec == idfxx::errc::timeout, zero_ec.message().c_str());
+    TEST_ASSERT_TRUE_MESSAGE(negative_ec == idfxx::errc::timeout, negative_ec.message().c_str());
+    TEST_ASSERT_TRUE_MESSAGE(read_ec == idfxx::errc::timeout, read_ec.message().c_str());
+    TEST_ASSERT_TRUE_MESSAGE(write_ec == idfxx::errc::timeout, write_ec.message().c_str());
+    TEST_ASSERT_TRUE_MESSAGE(nan_ec == idfxx::errc::timeout, nan_ec.message().c_str());
+    TEST_ASSERT_LESS_OR_EQUAL_INT32(at_once_us, to_us(elapsed));
+}
+
+TEST_CASE("master_device transfer with a negative timeout while another task holds the bus fails at once", "[idfxx][i2c][master_device]") {
+    bool device_created = false;
+    std::error_code ec;
+    std::chrono::microseconds elapsed{};
+    {
+        auto& bus_result = make_test_bus();
+        if (bus_result.has_value()) {
+            auto& device_result = held_device().emplace(master_device::make(*bus_result, 0x50));
+            if (device_result.has_value()) {
+                device_created = true;
+                elapsed = time_while_held(*bus_result, std::chrono::milliseconds(300), [&]() {
+                    ec = error_of(device_result->try_transmit({0xAB}, std::chrono::milliseconds(-10)));
+                });
+            }
+        }
+    }
+    TEST_ASSERT_TRUE_MESSAGE(device_created, "Failed to create I2C bus or device");
+    TEST_ASSERT_TRUE_MESSAGE(ec == idfxx::errc::timeout, ec.message().c_str());
+    TEST_ASSERT_LESS_OR_EQUAL_INT32(at_once_us, to_us(elapsed));
+}
+
+TEST_CASE("master_device calls with huge timeouts that are rejected before the bus return at once", "[idfxx][i2c][master_device]") {
+    // A transfer without a limit never ends in QEMU, whose I2C model times out every transfer on the bus. These
+    // calls convert the timeout and then fail before they take the bus.
+    bool device_created = false;
+    std::error_code read_ec, write_ec, empty_ec, change_ec;
+    std::chrono::microseconds elapsed{};
+    {
+        auto& bus_result = make_test_bus();
+        if (bus_result.has_value()) {
+            auto& device_result = held_device().emplace(master_device::make(*bus_result, 0x50));
+            if (device_result.has_value()) {
+                device_created = true;
+                auto& device = *device_result;
+                std::array<uint8_t, 2> buffer{};
+                std::span<uint8_t> empty;
+                elapsed = time_call([&]() {
+                    read_ec = error_of(device.try_read_register(0x100, buffer, std::chrono::hours::max()));
+                    write_ec = error_of(device.try_write_register(0x100, buffer, std::chrono::duration<double>(1e300)));
+                    empty_ec = error_of(device.try_read_register(0x10, empty, std::chrono::nanoseconds::max()));
+                    change_ec = error_of(device.try_change_address(0x80, std::chrono::duration<double>(std::numeric_limits<double>::infinity())));
+                });
+            }
+        }
+    }
+    TEST_ASSERT_TRUE_MESSAGE(device_created, "Failed to create I2C bus or device");
+    TEST_ASSERT_TRUE_MESSAGE(read_ec == idfxx::errc::invalid_arg, read_ec.message().c_str());
+    TEST_ASSERT_TRUE_MESSAGE(write_ec == idfxx::errc::invalid_arg, write_ec.message().c_str());
+    TEST_ASSERT_TRUE_MESSAGE(empty_ec == idfxx::errc::invalid_arg, empty_ec.message().c_str());
+    TEST_ASSERT_TRUE_MESSAGE(change_ec == idfxx::errc::invalid_arg, change_ec.message().c_str());
+    TEST_ASSERT_LESS_OR_EQUAL_INT32(at_once_us, to_us(elapsed));
+}
+
+TEST_CASE("master_device transfer with a huge timeout on a free bus returns", "[idfxx][i2c][master_device][hw]") {
+    // Needs a real bus with pull-ups, which NACKs the absent device: QEMU's I2C model times out the transfer on the
+    // bus, and a transfer without a limit never times out
+    bool device_created = false;
+    std::error_code hours_ec, double_ec;
+    {
+        auto& bus_result = make_test_bus();
+        if (bus_result.has_value()) {
+            auto& device_result = held_device().emplace(master_device::make(*bus_result, 0x50));
+            if (device_result.has_value()) {
+                device_created = true;
+                hours_ec = error_of(device_result->try_transmit({0xAB}, std::chrono::hours::max()));
+                double_ec = error_of(device_result->try_read_register<1>(0x10, std::chrono::duration<double>(1e300)));
+            }
+        }
+    }
+    TEST_ASSERT_TRUE_MESSAGE(device_created, "Failed to create I2C bus or device");
+    TEST_ASSERT_TRUE_MESSAGE(hours_ec == idfxx::errc::invalid_response, hours_ec.message().c_str());
+    TEST_ASSERT_TRUE_MESSAGE(double_ec == idfxx::errc::invalid_response, double_ec.message().c_str());
 }
 
 TEST_CASE("master_device change_address rejects an address that doesn't fit the addressing mode", "[idfxx][i2c][master_device]") {

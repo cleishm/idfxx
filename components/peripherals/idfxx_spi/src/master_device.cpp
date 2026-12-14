@@ -2,6 +2,8 @@
 // Copyright 2026 Chris Leishman
 
 #include <idfxx/chrono>
+#include <idfxx/detail/cv_wait.hpp>
+#include <idfxx/sched>
 #include <idfxx/spi/master>
 
 #include <algorithm>
@@ -30,14 +32,6 @@ struct pool_slot {
     std::shared_ptr<std::atomic<bool>> done_flag;
 };
 
-// The number of ticks to wait for the time that remains until a deadline. chrono::ticks() rounds
-// down to whole ticks, and a wait of n ticks can end up to one tick early. Each wait is at least
-// one tick, and the caller waits again until the deadline has passed.
-TickType_t wait_ticks(std::chrono::steady_clock::duration remaining) {
-    const TickType_t ticks = idfxx::chrono::ticks(remaining);
-    return ticks == 0 ? 1 : ticks;
-}
-
 // A mutex with a wait that ends at a deadline. A std::unique_lock can hold it.
 class wait_mutex {
 public:
@@ -57,16 +51,7 @@ public:
 
     // Waits until deadline at the latest, and does not give up before it.
     [[nodiscard]] bool try_lock_until(std::chrono::steady_clock::time_point deadline) {
-        auto now = std::chrono::steady_clock::now();
-        for (;;) {
-            if (deadline <= now) {
-                return try_lock(0);
-            }
-            if (try_lock(wait_ticks(deadline - now))) {
-                return true;
-            }
-            now = std::chrono::steady_clock::now();
-        }
+        return idfxx::retry_until(deadline, [this](TickType_t ticks) { return try_lock(ticks); });
     }
 
     void unlock() { (void)xSemaphoreGive(_handle); }
@@ -463,10 +448,11 @@ result<void> master_device::try_polling_transmit(const transaction& trans) {
 result<uint16_t> master_device::_acquire_slot(std::optional<std::chrono::milliseconds> timeout) {
     std::unique_lock lk(_async->pool_mtx);
     if (timeout) {
-        auto deadline = std::chrono::steady_clock::now() + *timeout;
-        if (!_async->pool_cv.wait_until(lk, deadline, [&]() {
-                return !_async->free_list.empty();
-            })) {
+        if (!idfxx::detail::cv_wait_until(
+                _async->pool_cv, lk, idfxx::detail::deadline_after(*timeout), [&]() {
+                    return !_async->free_list.empty();
+                }
+            )) {
             return error(errc::timeout);
         }
     } else {
@@ -535,10 +521,8 @@ result<void> master_device::_try_wait_for(
         return error(errc::invalid_state);
     }
     using clock = std::chrono::steady_clock;
-    // A longer timeout would overflow the deadline, so it is shortened to this.
-    static constexpr std::chrono::milliseconds max_timeout = std::chrono::hours(24 * 365 * 100);
     std::optional<clock::time_point> deadline =
-        timeout.transform([](auto t) { return clock::now() + std::min(t, max_timeout); });
+        timeout.transform([](auto t) { return idfxx::detail::deadline_after(t); });
 
     if (done_flag->load(std::memory_order_acquire)) {
         return {};
@@ -555,23 +539,23 @@ result<void> master_device::_try_wait_for(
         return done_flag->load(std::memory_order_acquire) ? result<void>{} : error(errc::timeout);
     }
 
-    while (!done_flag->load(std::memory_order_acquire)) {
-        TickType_t ticks = portMAX_DELAY;
-        if (deadline) {
-            auto now = clock::now();
-            if (now >= *deadline) {
-                return error(errc::timeout);
-            }
-            ticks = wait_ticks(*deadline - now);
+    // Takes one completed transaction from the driver, waiting at most the given number of ticks.
+    // The completion can belong to another transaction. Returns true when this transaction is
+    // done or the driver failed. Returns false when the wait timed out or this transaction is
+    // still in flight.
+    result<void> res;
+    const auto drain_one = [&](TickType_t ticks) {
+        if (done_flag->load(std::memory_order_acquire)) {
+            return true;
         }
-
         spi_transaction_t* idf_trans = nullptr;
         auto err = spi_device_get_trans_result(_handle, &idf_trans, ticks);
-        if (err == ESP_ERR_TIMEOUT && deadline) {
-            continue;
+        if (err == ESP_ERR_TIMEOUT) {
+            return false;
         }
         if (err != ESP_OK) {
-            return error(err);
+            res = error(err);
+            return true;
         }
         auto* completed_slot = static_cast<pool_slot*>(idf_trans->user);
         // Move the done_flag out of the slot BEFORE releasing it: once the slot
@@ -583,8 +567,18 @@ result<void> master_device::_try_wait_for(
         if (completed_df) {
             completed_df->store(true, std::memory_order_release);
         }
+        return done_flag->load(std::memory_order_acquire);
+    };
+
+    if (!deadline) {
+        while (!drain_one(portMAX_DELAY)) {
+        }
+        return res;
     }
-    return {};
+    if (!idfxx::retry_until(*deadline, drain_one)) {
+        return error(errc::timeout);
+    }
+    return res;
 }
 
 // =============================================================================

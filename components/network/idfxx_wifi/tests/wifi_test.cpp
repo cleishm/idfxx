@@ -46,6 +46,10 @@ static_assert(std::is_same_v<
 // connect() only initiates the connection. connect(timeout) waits for the address and returns it
 static_assert(std::is_same_v<decltype(try_connect()), idfxx::result<void>>);
 static_assert(std::is_same_v<decltype(try_connect(std::chrono::seconds{30})), idfxx::result<idfxx::net::ipv4_info>>);
+static_assert(std::is_same_v<decltype(try_connect(std::chrono::hours::max())), idfxx::result<idfxx::net::ipv4_info>>);
+static_assert(
+    std::is_same_v<decltype(try_connect(std::chrono::duration<double>(1e300))), idfxx::result<idfxx::net::ipv4_info>>
+);
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
 static_assert(std::is_same_v<decltype(connect()), void>);
 static_assert(std::is_same_v<decltype(connect(std::chrono::seconds{30})), idfxx::net::ipv4_info>);
@@ -507,9 +511,14 @@ void start_missing_ap_station() {
     TEST_ASSERT_TRUE(try_start().has_value());
 }
 
-// Starts try_connect(30s) on a station whose SSID does not exist. Another thread calls end after
-// 3 s. Checks that the wait ends early with the expected error.
-void check_call_ends_wait(idfxx::result<void> (*end)(), errc expected) {
+// Starts try_connect(timeout) on a station whose SSID does not exist. Another thread calls end
+// after 3 s. Checks that the wait ends early with the expected error.
+template<typename Rep = int64_t, typename Period = std::ratio<1>>
+void check_call_ends_wait(
+    idfxx::result<void> (*end)(),
+    errc expected,
+    std::chrono::duration<Rep, Period> timeout = std::chrono::seconds(30)
+) {
     using namespace std::chrono_literals;
     start_missing_ap_station();
 
@@ -519,12 +528,13 @@ void check_call_ends_wait(idfxx::result<void> (*end)(), errc expected) {
     });
 
     auto start = std::chrono::steady_clock::now();
-    auto r = try_connect(30s);
+    auto r = try_connect(timeout);
     auto elapsed = std::chrono::steady_clock::now() - start;
     other.join();
 
     TEST_ASSERT_FALSE(r.has_value());
     TEST_ASSERT_TRUE(r.error() == expected);
+    TEST_ASSERT_TRUE(elapsed >= 2s);
     TEST_ASSERT_TRUE(elapsed < 15s);
 }
 
@@ -596,4 +606,16 @@ TEST_CASE(
     "wifi try_connect(timeout) stops when try_set_roles removes the station", "[idfxx][wifi][hw]"
 ) {
     check_call_ends_wait([] { return try_set_roles(role::ap); }, errc::mode);
+}
+
+TEST_CASE("wifi try_connect with a huge timeout waits until another task ends it", "[idfxx][wifi][hw]") {
+    check_call_ends_wait([] { return try_disconnect(); }, errc::not_connect, std::chrono::hours::max());
+}
+
+TEST_CASE("wifi try_connect with a timeout of milliseconds::max() waits until another task ends it", "[idfxx][wifi][hw]") {
+    check_call_ends_wait([] { return try_disconnect(); }, errc::not_connect, std::chrono::milliseconds::max());
+}
+
+TEST_CASE("wifi try_connect with a huge floating-point timeout waits until another task ends it", "[idfxx][wifi][hw]") {
+    check_call_ends_wait([] { return try_disconnect(); }, errc::not_connect, std::chrono::duration<double>(1e300));
 }

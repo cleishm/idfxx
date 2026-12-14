@@ -27,6 +27,7 @@
 #include <idfxx/flags>
 #include <idfxx/mac>
 #include <idfxx/net>
+#include <idfxx/sched>
 
 #include <array>
 #include <chrono>
@@ -1234,12 +1235,16 @@ void deinit();
 
 /** @cond INTERNAL */
 namespace detail {
-[[nodiscard]] bool sync_wait_ms(std::chrono::milliseconds timeout);
+// Waits at most the given number of ticks for synchronization. Returns the ESP-IDF result.
+[[nodiscard]] esp_err_t sync_wait_ticks(TickType_t ticks);
 } // namespace detail
 /** @endcond */
 
 /**
  * @brief Waits for SNTP time synchronization to complete.
+ *
+ * A wait that does not see a synchronization returns after the timeout has
+ * passed, not before. A zero or negative timeout checks once without waiting.
  *
  * @tparam Rep Duration representation type.
  * @tparam Period Duration period type.
@@ -1248,7 +1253,14 @@ namespace detail {
  */
 template<typename Rep, typename Period>
 [[nodiscard]] bool sync_wait(const std::chrono::duration<Rep, Period>& timeout) {
-    return detail::sync_wait_ms(std::chrono::ceil<std::chrono::milliseconds>(timeout));
+    // A wait that times out consumes nothing, so it can be repeated. Any other result ends the
+    // waits.
+    esp_err_t err = ESP_ERR_TIMEOUT;
+    retry_for(timeout, [&](TickType_t ticks) {
+        err = detail::sync_wait_ticks(ticks);
+        return err != ESP_ERR_TIMEOUT;
+    });
+    return err == ESP_OK;
 }
 
 } // namespace sntp

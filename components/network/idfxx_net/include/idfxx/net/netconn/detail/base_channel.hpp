@@ -10,6 +10,7 @@
 
 #include "sdkconfig.h"
 
+#include <idfxx/chrono>
 #include <idfxx/net/endpoint>
 #include <idfxx/net/error>
 
@@ -74,11 +75,12 @@ public:
     /**
      * @brief Sets the maximum time `recv` will block waiting for data.
      *
-     * @param t Receive timeout. Sub-millisecond resolutions are rounded up.
+     * @param t Receive timeout. Sub-millisecond resolutions are rounded up. Values larger than
+     *          `INT_MAX` milliseconds are clamped to `INT_MAX` milliseconds.
      */
     template<typename Rep, typename Period>
     void set_recv_timeout(const std::chrono::duration<Rep, Period>& t) noexcept {
-        _set_recv_timeout(std::chrono::ceil<std::chrono::milliseconds>(t));
+        _set_recv_timeout(std::chrono::milliseconds(idfxx::chrono::detail::clamped_count<int>(t)));
     }
 
     /**

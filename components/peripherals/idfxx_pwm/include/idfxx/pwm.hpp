@@ -23,6 +23,7 @@
 
 #include "sdkconfig.h"
 
+#include <idfxx/chrono>
 #include <idfxx/error>
 #include <idfxx/gpio>
 #include <idfxx/intr_alloc>
@@ -906,7 +907,9 @@ public:
      * @tparam Period Duration period type.
      * @param target Duty ratio in range [0.0, 1.0]. A value outside this range is clamped to it.
      *               NaN is rejected.
-     * @param duration Fade duration.
+     * @param duration Fade duration, rounded up to whole milliseconds. A negative duration is
+     *                 treated as zero. A duration longer than the driver supports is clamped to
+     *                 the longest duration that it supports.
      * @param mode Whether to block until the fade completes.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
      * @throws std::system_error on failure.
@@ -930,7 +933,9 @@ public:
      * @tparam Period Duration period type.
      * @param target Duty ratio in range [0.0, 1.0]. A value outside this range is clamped to it.
      *               NaN is rejected.
-     * @param duration Fade duration.
+     * @param duration Fade duration, rounded up to whole milliseconds. A negative duration is
+     *                 treated as zero. A duration longer than the driver supports is clamped to
+     *                 the longest duration that it supports.
      * @param mode Whether to block until the fade completes.
      * @return Success, or an error.
      *
@@ -948,7 +953,7 @@ public:
         }
         return _try_fade_to_duty(
             static_cast<uint32_t>(std::clamp(target, 0.0f, 1.0f) * static_cast<float>(ticks_max())),
-            std::chrono::ceil<std::chrono::milliseconds>(duration),
+            std::chrono::milliseconds(idfxx::chrono::detail::clamped_count<uint32_t>(duration)),
             mode
         );
     }
@@ -962,7 +967,9 @@ public:
      * @tparam Rep Duration representation type.
      * @tparam Period Duration period type.
      * @param target_duty Duty in ticks, in range [0, ticks_max()].
-     * @param duration Fade duration.
+     * @param duration Fade duration, rounded up to whole milliseconds. A negative duration is
+     *                 treated as zero. A duration longer than the driver supports is clamped to
+     *                 the longest duration that it supports.
      * @param mode Whether to block until the fade completes.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
      * @throws std::system_error on failure.
@@ -985,7 +992,9 @@ public:
      * @tparam Rep Duration representation type.
      * @tparam Period Duration period type.
      * @param target_duty Duty in ticks, in range [0, ticks_max()].
-     * @param duration Fade duration.
+     * @param duration Fade duration, rounded up to whole milliseconds. A negative duration is
+     *                 treated as zero. A duration longer than the driver supports is clamped to
+     *                 the longest duration that it supports.
      * @param mode Whether to block until the fade completes.
      * @return Success, or an error.
      *
@@ -999,7 +1008,9 @@ public:
         enum fade_mode mode = fade_mode::no_wait
     ) {
         return _try_fade_to_duty(
-            target_duty, std::chrono::ceil<std::chrono::milliseconds>(duration), mode
+            target_duty,
+            std::chrono::milliseconds(idfxx::chrono::detail::clamped_count<uint32_t>(duration)),
+            mode
         );
     }
 
@@ -1014,7 +1025,9 @@ public:
      * @tparam Rep2 Duration representation type.
      * @tparam Period2 Duration period type.
      * @param target_width Target pulse width.
-     * @param duration Fade duration.
+     * @param duration Fade duration, rounded up to whole milliseconds. A negative duration is
+     *                 treated as zero. A duration longer than the driver supports is clamped to
+     *                 the longest duration that it supports.
      * @param mode Whether to block until the fade completes.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
      * @throws std::system_error on failure.
@@ -1039,7 +1052,9 @@ public:
      * @tparam Rep2 Duration representation type.
      * @tparam Period2 Duration period type.
      * @param target_width Target pulse width.
-     * @param duration Fade duration.
+     * @param duration Fade duration, rounded up to whole milliseconds. A negative duration is
+     *                 treated as zero. A duration longer than the driver supports is clamped to
+     *                 the longest duration that it supports.
      * @param mode Whether to block until the fade completes.
      * @return Success, or an error.
      *
@@ -1055,7 +1070,7 @@ public:
     ) {
         return _try_fade_to_pulse_width(
             std::chrono::ceil<std::chrono::nanoseconds>(target_width),
-            std::chrono::ceil<std::chrono::milliseconds>(duration),
+            std::chrono::milliseconds(idfxx::chrono::detail::clamped_count<uint32_t>(duration)),
             mode
         );
     }
@@ -1186,7 +1201,9 @@ public:
      * @param start_duty Starting duty (non-gamma-corrected) [0, 2^duty_resolution].
      * @param end_duty Ending duty (non-gamma-corrected) [0, 2^duty_resolution].
      * @param linear_phases Number of linear segments (1 to SOC_LEDC_GAMMA_CURVE_FADE_RANGE_MAX).
-     * @param max_fade_time Maximum fade duration (rounded up to whole milliseconds).
+     * @param max_fade_time Maximum fade duration, rounded up to whole milliseconds. A negative
+     *                      duration is treated as zero. A duration longer than the driver
+     *                      supports is clamped to the longest duration that it supports.
      * @param gamma_correction Gamma correction function mapping duty to corrected duty.
      *
      * @return Vector of fade parameters.
@@ -1218,7 +1235,9 @@ public:
      * @param start_duty Starting duty (non-gamma-corrected) [0, 2^duty_resolution].
      * @param end_duty Ending duty (non-gamma-corrected) [0, 2^duty_resolution].
      * @param linear_phases Number of linear segments (1 to SOC_LEDC_GAMMA_CURVE_FADE_RANGE_MAX).
-     * @param max_fade_time Maximum fade duration (rounded up to whole milliseconds).
+     * @param max_fade_time Maximum fade duration, rounded up to whole milliseconds. A negative
+     *                      duration is treated as zero. A duration longer than the driver
+     *                      supports is clamped to the longest duration that it supports.
      * @param gamma_correction Gamma correction function mapping duty to corrected duty.
      *
      * @return Vector of fade parameters, or an error.
@@ -1235,7 +1254,9 @@ public:
             start_duty,
             end_duty,
             linear_phases,
-            std::chrono::ceil<std::chrono::milliseconds>(max_fade_time),
+            std::chrono::milliseconds(
+                idfxx::chrono::detail::clamped_count<uint32_t>(max_fade_time)
+            ),
             gamma_correction
         );
     }

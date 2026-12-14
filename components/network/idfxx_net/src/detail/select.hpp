@@ -32,6 +32,9 @@ namespace idfxx::net::detail {
 ///   - {} when an event occurs
 ///   - errc::timed_out if the timeout expires
 ///   - some other error otherwise
+///
+/// A zero or negative timeout does not wait. A timeout of INT_MAX milliseconds or longer has no
+/// limit.
 [[nodiscard]] idfxx::result<void>
 wait(int fd, idfxx::flags<wait_for> what, std::chrono::milliseconds timeout) noexcept;
 

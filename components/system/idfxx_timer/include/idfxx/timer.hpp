@@ -21,6 +21,7 @@
 
 #include <idfxx/chrono>
 #include <idfxx/error>
+#include <idfxx/sched>
 
 #include <algorithm>
 #include <chrono>
@@ -1119,6 +1120,7 @@ public:
      * not run again until the timer is restarted. The timer is disarmed so
      * that no further callbacks are dispatched. Then, if the callback is
      * currently executing, this waits up to @p timeout for it to return.
+     * A call that times out returns after @p timeout has passed, not before.
      *
      * Unlike stop(), stopping a timer that is not running succeeds.
      *
@@ -1202,7 +1204,8 @@ public:
      * On success, the callback is not running and will not run again until
      * the timer is restarted. The timer is disarmed so that no further
      * callbacks are dispatched. Then, if the callback is currently executing,
-     * this waits up to @p timeout for it to return.
+     * this waits up to @p timeout for it to return. A call that times out
+     * returns after @p timeout has passed, not before.
      *
      * Unlike try_stop(), stopping a timer that is not running succeeds.
      *
@@ -1232,7 +1235,12 @@ public:
         if (_handle == nullptr) {
             return error(errc::invalid_state);
         }
-        return wrap(esp_timer_stop_blocking(_handle, chrono::ticks(timeout)));
+        // A wait of n ticks can end almost one tick early, so the call repeats until the timeout
+        // has passed. A call that times out has disarmed the timer. A second call finds the timer
+        // disarmed and only waits for the callback.
+        return idfxx::detail::retry_result(timeout, [this](TickType_t ticks) {
+            return wrap(esp_timer_stop_blocking(_handle, ticks));
+        });
     }
 #endif
 

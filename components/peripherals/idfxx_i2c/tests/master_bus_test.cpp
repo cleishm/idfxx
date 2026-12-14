@@ -4,15 +4,20 @@
 // Unit tests for idfxx::i2c::master_bus
 // Uses ESP-IDF Unity test framework with compile-time static_asserts
 
+#include "bus_timing.hpp"
 #include "idfxx/i2c/master"
 #include "test_cleanup.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <climits>
 #include <concepts>
 #include <cstdint>
 #include <freertos/FreeRTOS.h>
 #include <functional>
 #include <idfxx/chrono>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <system_error>
@@ -379,13 +384,6 @@ contention contend(const std::function<bool(master_bus&)>& attempt) {
     return result;
 }
 
-// The longest time that a call that returns at once can take: two ticks.
-constexpr int32_t at_once_us = 2 * 1000000 / configTICK_RATE_HZ;
-
-int32_t to_us(std::chrono::microseconds d) {
-    return static_cast<int32_t>(d.count());
-}
-
 } // namespace
 
 TEST_CASE("master_bus try_lock_until with a past tick_clock deadline returns at once", "[idfxx][i2c][master_bus]") {
@@ -479,6 +477,151 @@ TEST_CASE("master_bus lock is recursive and releases for other tasks", "[idfxx][
     TEST_ASSERT_TRUE(nested);
     TEST_ASSERT_TRUE(blocked);
     TEST_ASSERT_TRUE(acquired);
+}
+
+namespace {
+
+// The result of a call that this task makes while another task holds the bus.
+struct held_call {
+    bool created = false;
+    std::error_code ec;
+    std::chrono::microseconds elapsed{};
+};
+
+// Holds the bus in another task for the given time while this task calls attempt, and measures
+// how long the call takes. The other task takes the bus before the call starts.
+held_call call_while_held(std::chrono::milliseconds hold, const std::function<idfxx::result<void>(master_bus&)>& attempt) {
+    held_call result;
+    auto& bus_result = hold_bus(master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, 100_kHz));
+    if (!bus_result.has_value()) {
+        return result;
+    }
+    result.created = true;
+    auto& bus = *bus_result;
+    result.elapsed = time_while_held(bus, hold, [&]() { result.ec = error_of(attempt(bus)); });
+    return result;
+}
+
+} // namespace
+
+TEST_CASE("master_bus try_probe that times out waiting for the bus returns after its timeout", "[idfxx][i2c][master_bus]") {
+    auto r = call_while_held(std::chrono::milliseconds(400), [](master_bus& bus) {
+        return bus.try_probe(0x50, std::chrono::milliseconds(50));
+    });
+    TEST_ASSERT_TRUE_MESSAGE(r.created, "Failed to create I2C bus");
+    TEST_ASSERT_TRUE_MESSAGE(r.ec == idfxx::errc::timeout, r.ec.message().c_str());
+    TEST_ASSERT_GREATER_OR_EQUAL_INT32(50000, to_us(r.elapsed));
+    // The probe does not start after the other task releases the bus
+    TEST_ASSERT_LESS_THAN_INT32(300000, to_us(r.elapsed));
+}
+
+TEST_CASE("master_bus try_probe timeout covers the wait for the bus", "[idfxx][i2c][master_bus]") {
+    // The probe gets the time that is left after the wait for the bus. QEMU's I2C model times out the probe on the
+    // bus, so the probe lasts until the timeout. A real bus can answer earlier.
+    auto r = call_while_held(std::chrono::milliseconds(200), [](master_bus& bus) {
+        return bus.try_probe(0x50, std::chrono::milliseconds(400));
+    });
+    TEST_ASSERT_TRUE_MESSAGE(r.created, "Failed to create I2C bus");
+    TEST_ASSERT_TRUE_MESSAGE(static_cast<bool>(r.ec), "Probe of an absent device succeeded");
+    if (r.ec == idfxx::errc::timeout) {
+        TEST_ASSERT_GREATER_OR_EQUAL_INT32(400000, to_us(r.elapsed));
+    }
+    TEST_ASSERT_LESS_OR_EQUAL_INT32(400000 + after_timeout_us, to_us(r.elapsed));
+}
+
+TEST_CASE("master_bus try_probe that times out on the bus lasts at least its timeout", "[idfxx][i2c][master_bus]") {
+    // QEMU's I2C model times out every probe on the bus. A real bus without a device answers with a NACK.
+    // 15 ms is not a whole number of ticks at 100 Hz.
+    bool created = false;
+    int32_t shortest_timeout_us = INT32_MAX;
+    {
+        auto& bus_result = hold_bus(master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, 100_kHz));
+        if (bus_result.has_value()) {
+            created = true;
+            for (int i = 0; i < 5; ++i) {
+                const auto start = std::chrono::steady_clock::now();
+                auto ec = error_of(bus_result->try_probe(0x50, std::chrono::milliseconds(15)));
+                const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
+                if (ec == idfxx::errc::timeout) {
+                    shortest_timeout_us = std::min(shortest_timeout_us, to_us(elapsed));
+                }
+            }
+        }
+    }
+    TEST_ASSERT_TRUE_MESSAGE(created, "Failed to create I2C bus");
+    if (shortest_timeout_us != INT32_MAX) {
+        TEST_ASSERT_GREATER_OR_EQUAL_INT32(15000, shortest_timeout_us);
+    }
+}
+
+TEST_CASE("master_bus try_probe with a zero or negative timeout fails at once", "[idfxx][i2c][master_bus]") {
+    bool created = false;
+    std::error_code zero_ec, negative_ec, negative_double_ec, nan_ec;
+    std::chrono::microseconds elapsed{};
+    {
+        auto& bus_result = hold_bus(master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, 100_kHz));
+        if (bus_result.has_value()) {
+            created = true;
+            auto& bus = *bus_result;
+            const auto start = std::chrono::steady_clock::now();
+            zero_ec = error_of(bus.try_probe(0x50, std::chrono::milliseconds(0)));
+            negative_ec = error_of(bus.try_probe(0x50, std::chrono::milliseconds(-10)));
+            negative_double_ec = error_of(bus.try_probe(0x50, std::chrono::duration<double>(-1.0)));
+            nan_ec = error_of(bus.try_probe(0x50, std::chrono::duration<double>(std::numeric_limits<double>::quiet_NaN())));
+            elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
+        }
+    }
+    TEST_ASSERT_TRUE_MESSAGE(created, "Failed to create I2C bus");
+    TEST_ASSERT_TRUE_MESSAGE(zero_ec == idfxx::errc::timeout, zero_ec.message().c_str());
+    TEST_ASSERT_TRUE_MESSAGE(negative_ec == idfxx::errc::timeout, negative_ec.message().c_str());
+    TEST_ASSERT_TRUE_MESSAGE(negative_double_ec == idfxx::errc::timeout, negative_double_ec.message().c_str());
+    TEST_ASSERT_TRUE_MESSAGE(nan_ec == idfxx::errc::timeout, nan_ec.message().c_str());
+    TEST_ASSERT_LESS_OR_EQUAL_INT32(at_once_us, to_us(elapsed));
+}
+
+TEST_CASE("master_bus try_probe with a negative timeout while another task holds the bus fails at once", "[idfxx][i2c][master_bus]") {
+    auto r = call_while_held(std::chrono::milliseconds(300), [](master_bus& bus) {
+        return bus.try_probe(0x50, std::chrono::milliseconds(-10));
+    });
+    TEST_ASSERT_TRUE_MESSAGE(r.created, "Failed to create I2C bus");
+    TEST_ASSERT_TRUE_MESSAGE(r.ec == idfxx::errc::timeout, r.ec.message().c_str());
+    TEST_ASSERT_LESS_OR_EQUAL_INT32(at_once_us, to_us(r.elapsed));
+}
+
+TEST_CASE("master_bus scan_devices with a negative timeout returns at once", "[idfxx][i2c][master_bus]") {
+    bool created = false;
+    size_t count = 1;
+    std::chrono::microseconds elapsed{};
+    {
+        auto& bus_result = hold_bus(master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, 100_kHz));
+        if (bus_result.has_value()) {
+            created = true;
+            const auto start = std::chrono::steady_clock::now();
+            count = bus_result->scan_devices(std::chrono::milliseconds(-1)).size();
+            elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
+        }
+    }
+    TEST_ASSERT_TRUE_MESSAGE(created, "Failed to create I2C bus");
+    TEST_ASSERT_EQUAL(0, count);
+    TEST_ASSERT_LESS_OR_EQUAL_INT32(at_once_us, to_us(elapsed));
+}
+
+TEST_CASE("master_bus try_probe with a huge timeout on a free bus returns", "[idfxx][i2c][master_bus][hw]") {
+    // Needs a real bus with pull-ups: QEMU's I2C model times out the probe on the bus, and a probe without a limit
+    // never times out
+    bool created = false;
+    std::error_code hours_ec, double_ec;
+    {
+        auto& bus_result = hold_bus(master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, 100_kHz));
+        if (bus_result.has_value()) {
+            created = true;
+            hours_ec = error_of(bus_result->try_probe(0x50, std::chrono::hours::max()));
+            double_ec = error_of(bus_result->try_probe(0x50, std::chrono::duration<double>(1e300)));
+        }
+    }
+    TEST_ASSERT_TRUE_MESSAGE(created, "Failed to create I2C bus");
+    TEST_ASSERT_TRUE_MESSAGE(hours_ec == idfxx::errc::not_found, hours_ec.message().c_str());
+    TEST_ASSERT_TRUE_MESSAGE(double_ec == idfxx::errc::not_found, double_ec.message().c_str());
 }
 
 TEST_CASE("master_bus frequency accessor works", "[idfxx][i2c][master_bus]") {

@@ -76,9 +76,11 @@ public:
         bool non_blocking = false;
         /// Maximum time `recv` will block waiting for data before failing with
         /// `errc::timed_out`.
+        /// Values larger than `INT_MAX` milliseconds are clamped to `INT_MAX` milliseconds.
         std::optional<std::chrono::milliseconds> recv_timeout = std::nullopt;
         /// Maximum time `send` will block waiting for buffer space before failing with
         /// `errc::timed_out`.
+        /// Values larger than `INT_MAX` milliseconds are clamped to `INT_MAX` milliseconds.
         std::optional<std::chrono::milliseconds> send_timeout = std::nullopt;
         /// Allow `bind` to reuse a local address that is still in `TIME_WAIT`. Equivalent
         /// to the POSIX `SO_REUSEADDR` socket option.
@@ -90,10 +92,12 @@ public:
         /// to the POSIX `SO_KEEPALIVE` option.
         bool keep_alive = false;
         /// Time the connection must be idle before keep-alive probes start. Equivalent to
-        /// the POSIX `TCP_KEEPIDLE` option.
+        /// the POSIX `TCP_KEEPIDLE` option. Values larger than `UINT32_MAX` milliseconds
+        /// (about 49.7 days) are clamped to that value.
         std::optional<std::chrono::seconds> keep_idle = std::nullopt;
         /// Interval between successive keep-alive probes. Equivalent to the POSIX
-        /// `TCP_KEEPINTVL` option.
+        /// `TCP_KEEPINTVL` option. Values larger than `UINT32_MAX` milliseconds (about 49.7
+        /// days) are clamped to that value.
         std::optional<std::chrono::seconds> keep_interval = std::nullopt;
         /// Maximum number of unacknowledged keep-alive probes before the connection is
         /// dropped. Equivalent to the POSIX `TCP_KEEPCNT` option.
@@ -322,7 +326,9 @@ public:
      * @tparam Period Duration period.
      * @param  host    Host name or numeric address.
      * @param  port    Port number in host byte order.
-     * @param  timeout Per-attempt timeout. Sub-millisecond resolutions are rounded up.
+     * @param  timeout Per-attempt timeout. Sub-millisecond resolutions are rounded up. A zero
+     *                 or negative timeout does not wait. A timeout of `INT_MAX` milliseconds
+     *                 or longer has no limit.
      *
      * @note Only available when `CONFIG_COMPILER_CXX_EXCEPTIONS` is enabled.
      * @throws std::system_error on resolution failure or if every candidate fails to connect.
@@ -350,7 +356,9 @@ public:
      * @tparam Period Duration period.
      * @param  host    Host name or numeric address.
      * @param  port    Port number in host byte order.
-     * @param  timeout Per-attempt timeout. Sub-millisecond resolutions are rounded up.
+     * @param  timeout Per-attempt timeout. Sub-millisecond resolutions are rounded up. A zero
+     *                 or negative timeout does not wait. A timeout of `INT_MAX` milliseconds
+     *                 or longer has no limit.
      * @param  cfg     Socket configuration (`cfg.family` is overridden per candidate).
      * @param  opts    Resolver options.
      *
@@ -379,7 +387,9 @@ public:
      * @tparam Period Duration period.
      * @param  host    Host name or numeric address.
      * @param  port    Port number in host byte order.
-     * @param  timeout Per-attempt timeout. Sub-millisecond resolutions are rounded up.
+     * @param  timeout Per-attempt timeout. Sub-millisecond resolutions are rounded up. A zero
+     *                 or negative timeout does not wait. A timeout of `INT_MAX` milliseconds
+     *                 or longer has no limit.
      * @return The connected socket, or an error such as `errc::timed_out`.
      */
     template<typename Rep, typename Period>
@@ -402,7 +412,9 @@ public:
      * @tparam Period Duration period.
      * @param  host    Host name or numeric address.
      * @param  port    Port number in host byte order.
-     * @param  timeout Per-attempt timeout. Sub-millisecond resolutions are rounded up.
+     * @param  timeout Per-attempt timeout. Sub-millisecond resolutions are rounded up. A zero
+     *                 or negative timeout does not wait. A timeout of `INT_MAX` milliseconds
+     *                 or longer has no limit.
      * @param  cfg     Socket configuration (`cfg.family` is overridden per candidate).
      * @param  opts    Resolver options.
      * @return The connected socket, or an error such as `errc::timed_out`.
@@ -416,7 +428,7 @@ public:
         const resolver_options& opts = {}
     ) {
         return _connect_to_for(
-            host, port, std::chrono::ceil<std::chrono::milliseconds>(timeout), cfg, opts
+            host, port, idfxx::chrono::detail::timeout_milliseconds(timeout), cfg, opts
         );
     }
 
@@ -428,16 +440,15 @@ public:
      *
      * @param peer    Remote endpoint to connect to.
      * @param timeout Maximum time to wait for the handshake. Sub-millisecond
-     *                resolutions are rounded up.
+     *                resolutions are rounded up. A zero or negative timeout does not
+     *                wait. A timeout of `INT_MAX` milliseconds or longer has no limit.
      *
      * @note Only available when `CONFIG_COMPILER_CXX_EXCEPTIONS` is enabled.
      * @throws std::system_error if the timeout expires or on other failure.
      */
     template<typename Rep, typename Period>
     void connect_for(const endpoint& peer, const std::chrono::duration<Rep, Period>& timeout) {
-        idfxx::unwrap(
-            _try_connect_for(peer, std::chrono::ceil<std::chrono::milliseconds>(timeout))
-        );
+        idfxx::unwrap(_try_connect_for(peer, idfxx::chrono::detail::timeout_milliseconds(timeout)));
     }
 #endif
 
@@ -449,13 +460,14 @@ public:
      *
      * @param peer    Remote endpoint to connect to.
      * @param timeout Maximum time to wait for the handshake. Sub-millisecond
-     *                resolutions are rounded up.
+     *                resolutions are rounded up. A zero or negative timeout does not
+     *                wait. A timeout of `INT_MAX` milliseconds or longer has no limit.
      * @return Success, or an error such as `errc::timed_out`.
      */
     template<typename Rep, typename Period>
     [[nodiscard]] result<void>
     try_connect_for(const endpoint& peer, const std::chrono::duration<Rep, Period>& timeout) {
-        return _try_connect_for(peer, std::chrono::ceil<std::chrono::milliseconds>(timeout));
+        return _try_connect_for(peer, idfxx::chrono::detail::timeout_milliseconds(timeout));
     }
 
     // ----- send -----
@@ -748,24 +760,31 @@ public:
     /**
      * @brief Sets the time the connection must be idle before keep-alive probes start.
      *        Equivalent to the POSIX `TCP_KEEPIDLE` option. Sub-second resolutions are
-     *        rounded up.
+     *        rounded up. Values larger than `UINT32_MAX` milliseconds (about 49.7 days)
+     *        are clamped to that value.
      *
      * @param t Idle time.
      */
     template<typename Rep, typename Period>
     void set_keep_idle(const std::chrono::duration<Rep, Period>& t) noexcept {
-        _set_keep_idle(std::chrono::ceil<std::chrono::seconds>(t));
+        _set_keep_idle(
+            std::chrono::seconds(idfxx::chrono::detail::clamped_count<int, std::ratio<1>>(t))
+        );
     }
 
     /**
      * @brief Sets the interval between successive keep-alive probes. Equivalent to the
-     *        POSIX `TCP_KEEPINTVL` option. Sub-second resolutions are rounded up.
+     *        POSIX `TCP_KEEPINTVL` option. Sub-second resolutions are rounded up. Values
+     *        larger than `UINT32_MAX` milliseconds (about 49.7 days) are clamped to that
+     *        value.
      *
      * @param t Interval between probes.
      */
     template<typename Rep, typename Period>
     void set_keep_interval(const std::chrono::duration<Rep, Period>& t) noexcept {
-        _set_keep_interval(std::chrono::ceil<std::chrono::seconds>(t));
+        _set_keep_interval(
+            std::chrono::seconds(idfxx::chrono::detail::clamped_count<int, std::ratio<1>>(t))
+        );
     }
 
     /**

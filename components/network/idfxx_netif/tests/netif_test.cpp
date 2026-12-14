@@ -3,7 +3,11 @@
 
 #include <idfxx/netif>
 
+#include <chrono>
 #include <esp_netif.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <idfxx/chrono>
 #include <limits>
 #include <string>
 #include <type_traits>
@@ -12,6 +16,8 @@
 #ifdef CONFIG_LWIP_DHCPS
 #include <dhcpserver/dhcpserver.h>
 #endif
+
+using namespace std::chrono_literals;
 
 // =============================================================================
 // Static assertions — type properties
@@ -82,6 +88,49 @@ TEST_CASE("netif init is idempotent", "[netif]") {
     // so this verifies that re-initialization succeeds
     auto r = idfxx::netif::try_init();
     TEST_ASSERT_TRUE(r.has_value());
+}
+
+TEST_CASE("sntp sync_wait with a short timeout waits until the timeout has passed", "[netif]") {
+    TEST_ASSERT_TRUE(idfxx::netif::try_init().has_value());
+    idfxx::netif::sntp::deinit();
+    // The client is not started, so it never synchronizes
+    TEST_ASSERT_TRUE(idfxx::netif::sntp::try_init({.start = false, .servers = {"192.0.2.1"}}).has_value());
+
+    // Timeouts shorter than one tick, and between two ticks
+    for (const auto timeout : {1ms, 5ms, 15ms}) {
+        const auto start = std::chrono::steady_clock::now();
+        const bool synced = idfxx::netif::sntp::sync_wait(timeout);
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        TEST_ASSERT_FALSE(synced);
+        TEST_ASSERT_TRUE(elapsed >= timeout);
+        TEST_ASSERT_TRUE(elapsed <= timeout + idfxx::chrono::tick_clock::duration{2} + 50ms);
+    }
+
+    idfxx::netif::sntp::deinit();
+}
+
+TEST_CASE("sntp sync_wait with a zero timeout returns at once", "[netif]") {
+    TEST_ASSERT_TRUE(idfxx::netif::try_init().has_value());
+    idfxx::netif::sntp::deinit();
+    TEST_ASSERT_TRUE(idfxx::netif::sntp::try_init({.start = false, .servers = {"192.0.2.1"}}).has_value());
+
+    const auto start = xTaskGetTickCount();
+    const bool synced = idfxx::netif::sntp::sync_wait(0ms);
+    const auto elapsed = xTaskGetTickCount() - start;
+    TEST_ASSERT_FALSE(synced);
+    TEST_ASSERT_LESS_OR_EQUAL(2, elapsed);
+
+    idfxx::netif::sntp::deinit();
+}
+
+TEST_CASE("sntp sync_wait without an initialized client returns false at once", "[netif]") {
+    idfxx::netif::sntp::deinit();
+
+    const auto start = xTaskGetTickCount();
+    const bool synced = idfxx::netif::sntp::sync_wait(10s);
+    const auto elapsed = xTaskGetTickCount() - start;
+    TEST_ASSERT_FALSE(synced);
+    TEST_ASSERT_LESS_OR_EQUAL(2, elapsed);
 }
 
 TEST_CASE("netif error category name", "[netif]") {

@@ -22,6 +22,7 @@
 #include "sdkconfig.h"
 
 #include <idfxx/byte_view>
+#include <idfxx/chrono>
 #include <idfxx/cpu>
 #include <idfxx/error>
 #include <idfxx/flags>
@@ -1073,7 +1074,7 @@ public:
     template<typename Rep, typename Period>
     [[nodiscard]] result<idfxx::future<void>>
     try_queue_trans(const transaction& trans, const std::chrono::duration<Rep, Period>& timeout) {
-        return _try_queue_trans(trans, std::chrono::ceil<std::chrono::milliseconds>(timeout));
+        return _try_queue_trans(trans, idfxx::chrono::detail::timeout_milliseconds(timeout));
     }
 
     // =========================================================================

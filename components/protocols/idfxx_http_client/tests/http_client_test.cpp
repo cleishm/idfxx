@@ -338,6 +338,31 @@ TEST_CASE("http client try_read reads a binary response body into a byte buffer"
     std::ignore = c->try_close();
 }
 
+TEST_CASE("http client with huge timeouts reads a response that is already sent", "[idfxx][http]") {
+    test::ensure_event_loop();
+    auto srv = make_loopback_server();
+    auto c = client::make({.url = loopback_url(srv), .timeout = std::chrono::milliseconds::max()});
+    TEST_ASSERT_TRUE(c.has_value());
+    c->set_timeout(std::chrono::hours::max());
+    c->set_timeout(std::chrono::duration<double>(1e300));
+    TEST_ASSERT_TRUE(c->try_open().has_value());
+    auto conn = srv.try_accept();
+    TEST_ASSERT_TRUE(conn.has_value());
+
+    TEST_ASSERT_TRUE(conn->try_send_all("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").has_value());
+    auto length = c->try_fetch_headers();
+    TEST_ASSERT_TRUE(length.has_value());
+    TEST_ASSERT_EQUAL_INT32(2, static_cast<int32_t>(*length));
+
+    std::array<char, 4> buf{};
+    auto n = c->try_read(buf);
+    TEST_ASSERT_TRUE(n.has_value());
+    TEST_ASSERT_EQUAL_size_t(2, *n);
+    TEST_ASSERT_EQUAL_MEMORY("ok", buf.data(), 2);
+
+    std::ignore = c->try_close();
+}
+
 TEST_CASE("http client try_fetch_headers reports a timeout as eagain", "[idfxx][http]") {
     test::ensure_event_loop();
     auto srv = make_loopback_server();

@@ -232,7 +232,9 @@ public:
     /**
      * @brief Accepts a single connection within the given timeout.
      *
-     * @param timeout Maximum time to wait. Sub-millisecond resolutions are rounded up.
+     * @param timeout Maximum time to wait. Sub-millisecond resolutions are rounded up. A zero
+     *                or negative timeout does not wait. A timeout of `INT_MAX` milliseconds or
+     *                longer has no limit.
      *
      * @note Only available when `CONFIG_COMPILER_CXX_EXCEPTIONS` is enabled.
      * @throws std::system_error if the timeout expires or on other failure.
@@ -241,9 +243,7 @@ public:
      */
     template<typename Rep, typename Period>
     [[nodiscard]] stream_socket accept_for(const std::chrono::duration<Rep, Period>& timeout) {
-        return idfxx::unwrap(
-            _try_accept_for(std::chrono::ceil<std::chrono::milliseconds>(timeout))
-        );
+        return idfxx::unwrap(_try_accept_for(idfxx::chrono::detail::timeout_milliseconds(timeout)));
     }
 #endif
 
@@ -280,13 +280,15 @@ public:
     /**
      * @brief Accepts a single connection within the given timeout.
      *
-     * @param timeout Maximum time to wait. Sub-millisecond resolutions are rounded up.
+     * @param timeout Maximum time to wait. Sub-millisecond resolutions are rounded up. A zero
+     *                or negative timeout does not wait. A timeout of `INT_MAX` milliseconds or
+     *                longer has no limit.
      * @return The connected socket, or an error such as `errc::timed_out`.
      */
     template<typename Rep, typename Period>
     [[nodiscard]] result<stream_socket>
     try_accept_for(const std::chrono::duration<Rep, Period>& timeout) {
-        return _try_accept_for(std::chrono::ceil<std::chrono::milliseconds>(timeout));
+        return _try_accept_for(idfxx::chrono::detail::timeout_milliseconds(timeout));
     }
 
 private:

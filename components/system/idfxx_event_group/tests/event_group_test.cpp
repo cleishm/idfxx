@@ -368,6 +368,178 @@ TEST_CASE("event_group try_sync_until times out with past deadline", "[idfxx][ev
     TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), result.error().value());
 }
 
+TEST_CASE("event_group try_sync_until with a coarse max() deadline succeeds at once", "[idfxx][event_group]") {
+    event_group<test_event> eg;
+
+    // The set bits contain the wait bits, so the sync completes at once
+    const auto deadline = std::chrono::time_point<std::chrono::steady_clock, std::chrono::seconds>::max();
+    auto result = eg.try_sync_until(test_event::event_a | test_event::event_b, test_event::event_a, deadline);
+    TEST_ASSERT_TRUE(result.has_value());
+    TEST_ASSERT_TRUE(result->contains(test_event::event_a));
+}
+
+TEST_CASE("event_group try_sync_until with a coarse max() deadline waits for the other task", "[idfxx][event_group]") {
+    event_group<test_event> eg;
+
+    auto wait_bits = test_event::event_a | test_event::event_b;
+
+    // Task sets event_b
+    auto t = task::make(task::config{.name = "sync_coarse"}, [&eg](task::self&) {
+        idfxx::delay(50ms);
+        (void)eg.try_sync(test_event::event_b, test_event::event_a | test_event::event_b, 500ms);
+    });
+    TEST_ASSERT_TRUE(t.has_value());
+
+    const auto deadline = std::chrono::time_point<std::chrono::steady_clock, std::chrono::hours>::max();
+    auto result = eg.try_sync_until(test_event::event_a, wait_bits, deadline);
+    TEST_ASSERT_TRUE(result.has_value());
+
+    auto join = t->try_join(1s);
+    TEST_ASSERT_TRUE(join.has_value());
+}
+
+TEST_CASE("event_group try_wait_until with a coarse max() deadline waits for the bits", "[idfxx][event_group]") {
+    event_group<test_event> eg;
+
+    auto t = task::make(task::config{.name = "wait_coarse"}, [&eg](task::self&) {
+        idfxx::delay(50ms);
+        eg.set(test_event::event_c);
+    });
+    TEST_ASSERT_TRUE(t.has_value());
+
+    const auto deadline = std::chrono::time_point<std::chrono::steady_clock, std::chrono::seconds>::max();
+    auto result = eg.try_wait_until(test_event::event_c, wait_mode::any, deadline);
+    TEST_ASSERT_TRUE(result.has_value());
+    TEST_ASSERT_TRUE(result->contains(test_event::event_c));
+
+    auto join = t->try_join(1s);
+    TEST_ASSERT_TRUE(join.has_value());
+}
+
+// =============================================================================
+// Short timeout tests
+// =============================================================================
+
+TEST_CASE("event_group try_wait with a short timeout waits until the timeout has passed", "[idfxx][event_group]") {
+    event_group<test_event> eg;
+
+    // Timeouts shorter than one tick, and between two ticks
+    for (const auto timeout : {1ms, 5ms, 15ms}) {
+        const auto start = std::chrono::steady_clock::now();
+        auto wait_result = eg.try_wait(test_event::event_a, wait_mode::any, timeout);
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        TEST_ASSERT_FALSE(wait_result.has_value());
+        TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), wait_result.error().value());
+        TEST_ASSERT_TRUE(elapsed >= timeout);
+        TEST_ASSERT_TRUE(elapsed <= timeout + chrono::tick_clock::duration{2} + 50ms);
+    }
+}
+
+TEST_CASE("event_group try_wait with mode all and a short timeout waits until the timeout has passed", "[idfxx][event_group]") {
+    event_group<test_event> eg;
+    eg.set(test_event::event_a);
+
+    const auto start = std::chrono::steady_clock::now();
+    auto wait_result = eg.try_wait(test_event::event_a | test_event::event_b, 5ms);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    TEST_ASSERT_FALSE(wait_result.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), wait_result.error().value());
+    TEST_ASSERT_TRUE(elapsed >= 5ms);
+    TEST_ASSERT_TRUE(elapsed <= 5ms + chrono::tick_clock::duration{2} + 50ms);
+    // The timed-out wait did not clear the bit that was set
+    TEST_ASSERT_TRUE(eg.get().contains(test_event::event_a));
+}
+
+TEST_CASE("event_group try_wait_until with a near steady_clock deadline waits until the deadline", "[idfxx][event_group]") {
+    event_group<test_event> eg;
+
+    const auto deadline = std::chrono::steady_clock::now() + 5ms;
+    auto wait_result = eg.try_wait_until(test_event::event_a, wait_mode::any, deadline);
+    const auto now = std::chrono::steady_clock::now();
+    TEST_ASSERT_FALSE(wait_result.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), wait_result.error().value());
+    TEST_ASSERT_TRUE(now >= deadline);
+    TEST_ASSERT_TRUE(now <= deadline + chrono::tick_clock::duration{2} + 50ms);
+}
+
+TEST_CASE("event_group try_wait with a zero timeout returns at once", "[idfxx][event_group]") {
+    event_group<test_event> eg;
+
+    const auto start = xTaskGetTickCount();
+    auto wait_result = eg.try_wait(test_event::event_a, wait_mode::any, 0ms);
+    const auto elapsed = xTaskGetTickCount() - start;
+    TEST_ASSERT_FALSE(wait_result.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), wait_result.error().value());
+    TEST_ASSERT_LESS_OR_EQUAL(2, elapsed);
+}
+
+TEST_CASE("event_group try_wait_until with a passed steady_clock deadline returns at once", "[idfxx][event_group]") {
+    event_group<test_event> eg;
+
+    using std::chrono::steady_clock;
+    for (const auto deadline : {steady_clock::now() - 100ms, steady_clock::time_point::min()}) {
+        const auto start = xTaskGetTickCount();
+        auto wait_result = eg.try_wait_until(test_event::event_a, wait_mode::any, deadline);
+        const auto elapsed = xTaskGetTickCount() - start;
+        TEST_ASSERT_FALSE(wait_result.has_value());
+        TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), wait_result.error().value());
+        TEST_ASSERT_LESS_OR_EQUAL(2, elapsed);
+    }
+}
+
+TEST_CASE("event_group try_sync with a short timeout waits until the timeout has passed", "[idfxx][event_group]") {
+    // Timeouts shorter than one tick, and between two ticks
+    for (const auto timeout : {1ms, 5ms, 15ms}) {
+        event_group<test_event> eg;
+        const auto start = std::chrono::steady_clock::now();
+        auto sync_result = eg.try_sync(test_event::event_a, test_event::event_a | test_event::event_b, timeout);
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        TEST_ASSERT_FALSE(sync_result.has_value());
+        TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), sync_result.error().value());
+        TEST_ASSERT_TRUE(elapsed >= timeout);
+        TEST_ASSERT_TRUE(elapsed <= timeout + chrono::tick_clock::duration{2} + 50ms);
+        // The bit that the sync set stays set after the timeout
+        TEST_ASSERT_TRUE(eg.get().contains(test_event::event_a));
+    }
+}
+
+TEST_CASE("event_group try_sync_until with a near steady_clock deadline waits until the deadline", "[idfxx][event_group]") {
+    event_group<test_event> eg;
+
+    const auto deadline = std::chrono::steady_clock::now() + 5ms;
+    auto sync_result = eg.try_sync_until(test_event::event_a, test_event::event_a | test_event::event_b, deadline);
+    const auto now = std::chrono::steady_clock::now();
+    TEST_ASSERT_FALSE(sync_result.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), sync_result.error().value());
+    TEST_ASSERT_TRUE(now >= deadline);
+    TEST_ASSERT_TRUE(now <= deadline + chrono::tick_clock::duration{2} + 50ms);
+}
+
+TEST_CASE("event_group try_sync with a zero timeout returns at once", "[idfxx][event_group]") {
+    event_group<test_event> eg;
+
+    const auto start = xTaskGetTickCount();
+    auto sync_result = eg.try_sync(test_event::event_a, test_event::event_a | test_event::event_b, 0ms);
+    const auto elapsed = xTaskGetTickCount() - start;
+    TEST_ASSERT_FALSE(sync_result.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), sync_result.error().value());
+    TEST_ASSERT_LESS_OR_EQUAL(2, elapsed);
+}
+
+TEST_CASE("event_group try_sync_until with a passed steady_clock deadline returns at once", "[idfxx][event_group]") {
+    event_group<test_event> eg;
+
+    using std::chrono::steady_clock;
+    for (const auto deadline : {steady_clock::now() - 100ms, steady_clock::time_point::min()}) {
+        const auto start = xTaskGetTickCount();
+        auto sync_result = eg.try_sync_until(test_event::event_a, test_event::event_a | test_event::event_b, deadline);
+        const auto elapsed = xTaskGetTickCount() - start;
+        TEST_ASSERT_FALSE(sync_result.has_value());
+        TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), sync_result.error().value());
+        TEST_ASSERT_LESS_OR_EQUAL(2, elapsed);
+    }
+}
+
 // =============================================================================
 // Destructor test
 // =============================================================================

@@ -2,6 +2,7 @@
 // Copyright 2026 Chris Leishman
 
 #include <idfxx/adc.hpp>
+#include <idfxx/sched>
 
 #include <algorithm>
 #include <array>
@@ -392,31 +393,15 @@ sampler::_try_read(std::span<sample> out, std::optional<std::chrono::millisecond
         return error(errc::invalid_arg);
     }
 
-    // Only the retry loop below uses the deadline. Skip the clock read when the
-    // read waits forever (the common no-timeout read).
-    std::chrono::steady_clock::time_point deadline{};
-    if (timeout) {
-        deadline = std::chrono::steady_clock::now() + *timeout;
-    }
     const size_t want_bytes =
         std::min(out.size() * SOC_ADC_DIGI_RESULT_BYTES, _state->staging.size());
 
-    // Clamps a millisecond count to the driver-wait range, reserving
-    // ADC_MAX_DELAY for "wait forever".
-    const auto clamp_ms = [](int64_t ms) {
-        constexpr int64_t max_ms = ADC_MAX_DELAY - 1;
-        return static_cast<uint32_t>(ms < 0 ? 0 : (ms > max_ms ? max_ms : ms));
-    };
-
-    // A driver read can return only arbiter garbage (entries for channels that were never
-    // configured), so repeat the read until at least one valid sample arrives or the deadline
-    // passes.
-    size_t count = 0;
-    uint32_t remaining_ms = timeout ? clamp_ms(timeout->count()) : ADC_MAX_DELAY;
-    while (count == 0) {
+    // Makes one driver read that waits at most timeout_ms. Stores the valid samples in out and
+    // returns their number.
+    const auto read_once = [&](uint32_t timeout_ms) -> result<size_t> {
         uint32_t out_len = 0;
         esp_err_t err = adc_continuous_read(
-            _state->handle, _state->staging.data(), want_bytes, &out_len, remaining_ms
+            _state->handle, _state->staging.data(), want_bytes, &out_len, timeout_ms
         );
         if (err == ESP_ERR_TIMEOUT) {
             return error(errc::timeout);
@@ -429,6 +414,7 @@ sampler::_try_read(std::span<sample> out, std::optional<std::chrono::millisecond
             return error(err);
         }
 
+        size_t count = 0;
         const uint8_t* buf = _state->staging.data();
         for (uint32_t i = 0; i + SOC_ADC_DIGI_RESULT_BYTES <= out_len && count < out.size();
              i += SOC_ADC_DIGI_RESULT_BYTES) {
@@ -448,17 +434,39 @@ sampler::_try_read(std::span<sample> out, std::optional<std::chrono::millisecond
             }
             out[count++] = {.pin = pin, .raw = raw};
         }
+        return count;
+    };
 
-        if (count == 0 && timeout) {
-            auto now = std::chrono::steady_clock::now();
-            if (now >= deadline) {
-                return error(errc::timeout);
+    // A driver read can return only arbiter garbage (entries for channels that were never
+    // configured), so the read repeats until at least one valid sample arrives or the timeout
+    // passes.
+    if (!timeout) {
+        for (;;) {
+            auto res = read_once(ADC_MAX_DELAY);
+            if (!res || *res > 0) {
+                return res;
             }
-            remaining_ms =
-                clamp_ms(std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count());
         }
     }
-    return count;
+
+    // The driver converts the wait to ticks as timeout_ms / portTICK_PERIOD_MS, and only
+    // ADC_MAX_DELAY waits without a limit. As a result, ticks * portTICK_PERIOD_MS gives the
+    // driver a wait of exactly `ticks` ticks. The product is computed in 64 bits and clamped below
+    // ADC_MAX_DELAY.
+    const auto ticks_to_ms = [](TickType_t ticks) {
+        constexpr uint64_t max_ms = ADC_MAX_DELAY - 1;
+        const uint64_t ms = uint64_t{ticks} * portTICK_PERIOD_MS;
+        return static_cast<uint32_t>(ms > max_ms ? max_ms : ms);
+    };
+
+    // A read with no valid samples counts as a read that timed out.
+    return idfxx::detail::retry_result(*timeout, [&](TickType_t ticks) -> result<size_t> {
+        auto res = read_once(ticks_to_ms(ticks));
+        if (res && *res == 0) {
+            return error(errc::timeout);
+        }
+        return res;
+    });
 }
 
 result<quanta::electro::millivolts> sampler::try_to_voltage(const sample& s) const {

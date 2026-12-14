@@ -22,6 +22,7 @@
 
 #include <idfxx/byte_source>
 #include <idfxx/byte_view>
+#include <idfxx/chrono>
 #include <idfxx/error>
 #include <idfxx/http/types>
 
@@ -156,7 +157,8 @@ public:
         enum method method = method::get;                   ///< HTTP method
         enum transport transport_type = transport::unknown; ///< Transport type
         /// Network timeout, or std::nullopt to let the driver choose. An explicit timeout of 0 or
-        /// less is rejected with `errc::invalid_arg` when the client is created.
+        /// less is rejected with `errc::invalid_arg` when the client is created. Values larger
+        /// than `INT_MAX` milliseconds are clamped to `INT_MAX` milliseconds.
         std::optional<std::chrono::milliseconds> timeout = std::nullopt;
 
         // Authentication
@@ -386,11 +388,12 @@ public:
      *
      * @tparam Rep Duration representation type.
      * @tparam Period Duration period type.
-     * @param timeout The timeout duration.
+     * @param timeout The timeout duration, rounded up to whole milliseconds. Values larger than
+     *                `INT_MAX` milliseconds are clamped to `INT_MAX` milliseconds.
      */
     template<typename Rep, typename Period>
     void set_timeout(const std::chrono::duration<Rep, Period>& timeout) {
-        _set_timeout(std::chrono::ceil<std::chrono::milliseconds>(timeout));
+        _set_timeout(std::chrono::milliseconds(idfxx::chrono::detail::clamped_count<int>(timeout)));
     }
 
     // =========================================================================

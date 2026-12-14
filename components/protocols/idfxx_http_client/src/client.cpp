@@ -8,9 +8,11 @@
 #include <array>
 #include <charconv>
 #include <climits>
+#include <cstdint>
 #include <esp_http_client.h>
 #include <esp_idf_version.h>
 #include <esp_log.h>
+#include <limits>
 #include <optional>
 #include <utility>
 
@@ -348,8 +350,9 @@ result<esp_http_client_handle_t> client::_init_client(
     }
     esp_cfg.method = static_cast<esp_http_client_method_t>(cfg.method);
     esp_cfg.transport_type = static_cast<esp_http_client_transport_t>(cfg.transport_type);
-    esp_cfg.timeout_ms =
-        static_cast<int>(cfg.timeout.value_or(std::chrono::milliseconds{0}).count());
+    esp_cfg.timeout_ms = static_cast<int>(std::min<int64_t>(
+        cfg.timeout.value_or(std::chrono::milliseconds{0}).count(), std::numeric_limits<int>::max()
+    ));
 
     if (!cfg.username.empty()) {
         esp_cfg.username = cfg.username.c_str();

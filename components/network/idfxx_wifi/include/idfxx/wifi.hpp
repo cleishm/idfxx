@@ -2025,7 +2025,7 @@ void clear_fast_connect();
  */
 template<typename Rep, typename Period>
 [[nodiscard]] result<net::ipv4_info> try_connect(std::chrono::duration<Rep, Period> timeout) {
-    return try_connect(std::chrono::ceil<std::chrono::milliseconds>(timeout));
+    return try_connect(idfxx::chrono::detail::timeout_milliseconds(timeout));
 }
 
 /**
@@ -2059,7 +2059,7 @@ try_connect_sta(const sta_config& cfg, std::chrono::milliseconds timeout);
 template<typename Rep, typename Period>
 [[nodiscard]] result<net::ipv4_info>
 try_connect_sta(const sta_config& cfg, std::chrono::duration<Rep, Period> timeout) {
-    return try_connect_sta(cfg, std::chrono::ceil<std::chrono::milliseconds>(timeout));
+    return try_connect_sta(cfg, idfxx::chrono::detail::timeout_milliseconds(timeout));
 }
 
 /**
@@ -3656,14 +3656,14 @@ inline uint16_t ap_get_sta_aid(mac_address mac) {
 template<typename Rep, typename Period>
 [[nodiscard]] net::ipv4_info
 connect_sta(const sta_config& cfg, std::chrono::duration<Rep, Period> timeout) {
-    return unwrap(try_connect_sta(cfg, std::chrono::ceil<std::chrono::milliseconds>(timeout)));
+    return unwrap(try_connect_sta(cfg, idfxx::chrono::detail::timeout_milliseconds(timeout)));
 }
 inline void connect() {
     unwrap(try_connect());
 }
 template<typename Rep, typename Period>
 [[nodiscard]] net::ipv4_info connect(std::chrono::duration<Rep, Period> timeout) {
-    return unwrap(try_connect(std::chrono::ceil<std::chrono::milliseconds>(timeout)));
+    return unwrap(try_connect(idfxx::chrono::detail::timeout_milliseconds(timeout)));
 }
 inline void disconnect() {
     unwrap(try_disconnect());

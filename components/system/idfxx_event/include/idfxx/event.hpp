@@ -23,9 +23,12 @@
 #include <idfxx/chrono>
 #include <idfxx/cpu>
 #include <idfxx/error>
+#include <idfxx/sched>
 
 #include <concepts>
 #include <esp_event.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <functional>
 #include <type_traits>
 #include <utility>
@@ -287,6 +290,11 @@ class user_event_loop;
  * Provides listener registration and event posting operations. This type
  * is non-copyable and move-only. A moved-from object must not be used: any
  * operation other than destruction or assignment is undefined behavior.
+ *
+ * A post with a timeout that finds no space in the event queue returns after
+ * the timeout has passed, not before. A zero or negative timeout tries once
+ * without waiting. A post from the task that dispatches the loop's events
+ * does not wait for space, because only that task can make space.
  *
  * @code
  * // Define typed events
@@ -642,12 +650,12 @@ public:
     template<typename IdEnum, typename Rep, typename Period>
     [[nodiscard]] result<void>
     try_post(event<IdEnum> evt, const std::chrono::duration<Rep, Period>& timeout) {
-        return _post(
+        return _post_for(
             event_base_lookup<IdEnum>().idf_base(),
             static_cast<int32_t>(evt.id),
             nullptr,
             0,
-            chrono::ticks(timeout)
+            timeout
         );
     }
 
@@ -695,12 +703,12 @@ public:
         const DataType& data,
         const std::chrono::duration<Rep, Period>& timeout
     ) {
-        return _post(
+        return _post_for(
             event_base_lookup<IdEnum>().idf_base(),
             static_cast<int32_t>(evt.id),
             &data,
             sizeof(data),
-            chrono::ticks(timeout)
+            timeout
         );
     }
 
@@ -759,6 +767,33 @@ private:
     void _delete() noexcept;
     result<void>
     _post(esp_event_base_t base, int32_t id, const void* data, size_t size, TickType_t ticks);
+
+    // Repeats _post() until it succeeds, fails with an error other than a timeout, or the timeout
+    // has passed. Returns the result of the last attempt. A post that fails with a timeout posts
+    // nothing, so a retry cannot post the event twice. A post from the task that dispatches the
+    // loop's events does not wait. It fails at once when the queue is full, and the tick count
+    // does not change. A retry would not wait either, so that failure ends the retries. An attempt
+    // of 0 ticks is the last attempt, so it does not read the tick count.
+    template<typename Rep, typename Period>
+    result<void> _post_for(
+        esp_event_base_t base,
+        int32_t id,
+        const void* data,
+        size_t size,
+        const std::chrono::duration<Rep, Period>& timeout
+    ) {
+        TickType_t start = 0;
+        return idfxx::detail::retry_result(
+            timeout,
+            [&](TickType_t ticks) {
+                if (ticks != 0) {
+                    start = xTaskGetTickCount();
+                }
+                return _post(base, id, data, size, ticks);
+            },
+            [&](TickType_t ticks) { return ticks != 0 && xTaskGetTickCount() == start; }
+        );
+    }
 
     esp_event_loop_handle_t _handle = nullptr;
     bool _system = false;
@@ -925,13 +960,17 @@ public:
     // =========================================================================
 
     /**
-     * @brief Dispatches pending events.
+     * @brief Dispatches events for a duration.
      *
-     * Call this to manually dispatch events from the queue.
+     * Call this to manually dispatch events from the queue. The call waits for
+     * events and dispatches them until @p duration has passed, and returns after
+     * it, not before. When a listener runs past the end of the duration, the call
+     * returns after that listener has finished. A zero or negative duration
+     * dispatches at most one pending event, without waiting.
      *
      * @tparam Rep The representation type of the duration.
      * @tparam Period The period type of the duration.
-     * @param duration Maximum time to spend dispatching events.
+     * @param duration The time to spend dispatching events.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
      * @throws std::system_error on failure.
      */
@@ -942,13 +981,17 @@ public:
 #endif
 
     /**
-     * @brief Dispatches pending events.
+     * @brief Dispatches events for a duration.
      *
-     * Call this to manually dispatch events from the queue.
+     * Call this to manually dispatch events from the queue. The call waits for
+     * events and dispatches them until @p duration has passed, and returns after
+     * it, not before. When a listener runs past the end of the duration, the call
+     * returns after that listener has finished. A zero or negative duration
+     * dispatches at most one pending event, without waiting.
      *
      * @tparam Rep The representation type of the duration.
      * @tparam Period The period type of the duration.
-     * @param duration Maximum time to spend dispatching events.
+     * @param duration The time to spend dispatching events.
      * @return Success or an error.
      */
     template<typename Rep, typename Period>
@@ -956,7 +999,15 @@ public:
         if (idf_handle() == nullptr) {
             return error(errc::invalid_state);
         }
-        return wrap(esp_event_loop_run(idf_handle(), chrono::ticks(duration)));
+        // A run of n ticks can end almost one tick early, so the run repeats until the duration
+        // has passed. A run that returns ESP_OK has used its time. Any other result ends the
+        // runs.
+        result<void> res;
+        retry_for(duration, [&](TickType_t ticks) {
+            res = wrap(esp_event_loop_run(idf_handle(), ticks));
+            return !res.has_value();
+        });
+        return res;
     }
 
     user_event_loop(const user_event_loop&) = delete;

@@ -238,6 +238,39 @@ TEST_CASE("output try_fade_to with NaN returns error", "[idfxx][pwm][output]") {
     TEST_ASSERT_EQUAL(std::to_underlying(idfxx::errc::invalid_arg), fade_result.error().value());
 }
 
+TEST_CASE("output fades with huge or negative durations start", "[idfxx][pwm][output][hw]") {
+    auto tmr = timer_0;
+    TEST_ASSERT_TRUE(tmr.try_configure({.frequency = 5000_Hz, .resolution_bits = 13}).has_value());
+
+    auto result = try_start(idfxx::gpio_18, tmr, channel::ch_0);
+    TEST_ASSERT_TRUE(result.has_value());
+    TEST_ASSERT_TRUE(output::try_install_fade_service().has_value());
+
+    auto& out = *result;
+    // A negative duration is treated as zero, so waiting for the fade does not block
+    auto start = std::chrono::steady_clock::now();
+    auto negative = out.try_fade_to_duty_ticks(4096, std::chrono::milliseconds(-1), fade_mode::wait_done);
+    auto elapsed = std::chrono::steady_clock::now() - start;
+#if SOC_LEDC_SUPPORT_FADE_STOP
+    // A fade that runs blocks the next fade on the channel until it ends, so each one is stopped.
+    // Without fade stop, a huge fade could not be ended, so only the negative duration is tested.
+    auto huge = out.try_fade_to(0.5f, std::chrono::hours::max());
+    auto huge_stop = out.try_fade_stop();
+    auto huge_double = out.try_fade_to_duty_ticks(1000, std::chrono::duration<double>(1e300));
+    auto huge_double_stop = out.try_fade_stop();
+#endif
+    output::uninstall_fade_service();
+
+    TEST_ASSERT_TRUE(negative.has_value());
+#if SOC_LEDC_SUPPORT_FADE_STOP
+    TEST_ASSERT_TRUE(huge.has_value());
+    TEST_ASSERT_TRUE(huge_stop.has_value());
+    TEST_ASSERT_TRUE(huge_double.has_value());
+    TEST_ASSERT_TRUE(huge_double_stop.has_value());
+#endif
+    TEST_ASSERT_TRUE(elapsed < std::chrono::milliseconds(100));
+}
+
 TEST_CASE("output try_set_duty_ticks succeeds and reads back", "[idfxx][pwm][output][hw]") {
     auto tmr = timer_0;
     TEST_ASSERT_TRUE(tmr.try_configure({.frequency = 5000_Hz, .resolution_bits = 13}).has_value());

@@ -662,9 +662,8 @@ void deinit() {
     esp_netif_sntp_deinit();
 }
 
-bool detail::sync_wait_ms(std::chrono::milliseconds timeout) {
-    auto ticks = idfxx::chrono::ticks(timeout);
-    return esp_netif_sntp_sync_wait(ticks) == ESP_OK;
+esp_err_t detail::sync_wait_ticks(TickType_t ticks) {
+    return esp_netif_sntp_sync_wait(ticks);
 }
 
 } // namespace sntp

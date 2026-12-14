@@ -10,11 +10,15 @@
 #include <atomic>
 #include <chrono>
 #include <esp_event.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <idfxx/chrono>
 #include <idfxx/sched>
 #include <stdexcept>
 #include <system_error>
 #include <tuple>
 #include <type_traits>
+#include <utility>
 
 using namespace std::chrono_literals;
 
@@ -390,6 +394,111 @@ TEST_CASE("from_opaque_data prefers from_opaque over static_cast", "[idfxx][even
     int source = 42;
     auto result = from_opaque_data<trivially_copyable_with_from_opaque>(&source);
     TEST_ASSERT_EQUAL(43, result.value);
+}
+
+// =============================================================================
+// Short timeout tests
+// =============================================================================
+
+TEST_CASE("user_event_loop try_post with a short timeout on a full queue waits until the timeout has passed", "[idfxx][event]") {
+    auto loop = user_event_loop::make(1).value();
+    TEST_ASSERT_TRUE(loop.try_post(test_void_event_b));
+
+    // Timeouts shorter than one tick, and between two ticks
+    for (const auto timeout : {1ms, 5ms, 15ms}) {
+        const auto start = std::chrono::steady_clock::now();
+        auto result = loop.try_post(test_void_event_c, timeout);
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        TEST_ASSERT_FALSE(result);
+        TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), result.error().value());
+        TEST_ASSERT_TRUE(elapsed >= timeout);
+        TEST_ASSERT_TRUE(elapsed <= timeout + chrono::tick_clock::duration{2} + 50ms);
+    }
+}
+
+TEST_CASE("user_event_loop try_post with data and a short timeout on a full queue waits until the timeout has passed", "[idfxx][event]") {
+    auto loop = user_event_loop::make(1).value();
+    TEST_ASSERT_TRUE(loop.try_post(test_void_event_b));
+
+    const auto start = std::chrono::steady_clock::now();
+    auto result = loop.try_post(test_data_event, test_event_data{42}, 5ms);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    TEST_ASSERT_FALSE(result);
+    TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), result.error().value());
+    TEST_ASSERT_TRUE(elapsed >= 5ms);
+    TEST_ASSERT_TRUE(elapsed <= 5ms + chrono::tick_clock::duration{2} + 50ms);
+}
+
+TEST_CASE("user_event_loop try_post with a zero timeout on a full queue returns at once", "[idfxx][event]") {
+    auto loop = user_event_loop::make(1).value();
+    TEST_ASSERT_TRUE(loop.try_post(test_void_event_b));
+
+    const auto start = xTaskGetTickCount();
+    auto result = loop.try_post(test_void_event_c, 0ms);
+    const auto elapsed = xTaskGetTickCount() - start;
+    TEST_ASSERT_FALSE(result);
+    TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), result.error().value());
+    TEST_ASSERT_LESS_OR_EQUAL(2, elapsed);
+}
+
+TEST_CASE("listener post with a timeout to its own full loop returns at once", "[idfxx][event]") {
+    auto loop = user_event_loop::make(1).value();
+    std::atomic<bool> fill_ok{false};
+    std::atomic<bool> timed_out{false};
+    std::atomic<TickType_t> elapsed{999};
+
+    auto handle_result = loop.try_listener_add(test_void_event_b, [&]() {
+        // The trigger left the queue, so this post fills it
+        fill_ok.store(static_cast<bool>(loop.try_post(test_void_event_c, 0ms)));
+        // Only this task can make space, so the post does not wait
+        const auto start = xTaskGetTickCount();
+        auto result = loop.try_post(test_void_event_c, 1s);
+        elapsed.store(xTaskGetTickCount() - start);
+        timed_out.store(!result && result.error() == errc::timeout);
+    });
+    TEST_ASSERT_TRUE(handle_result);
+
+    TEST_ASSERT_TRUE(loop.try_post(test_void_event_b));
+    TEST_ASSERT_TRUE(loop.try_run(50ms));
+
+    TEST_ASSERT_TRUE(fill_ok.load());
+    TEST_ASSERT_TRUE(timed_out.load());
+    TEST_ASSERT_LESS_OR_EQUAL(2, elapsed.load());
+}
+
+TEST_CASE("user_event_loop try_run with a short duration runs until the duration has passed", "[idfxx][event]") {
+    auto loop = user_event_loop::make(16).value();
+
+    // Durations shorter than one tick, and between two ticks
+    for (const auto duration : {1ms, 5ms, 15ms}) {
+        const auto start = std::chrono::steady_clock::now();
+        TEST_ASSERT_TRUE(loop.try_run(duration));
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        TEST_ASSERT_TRUE(elapsed >= duration);
+        TEST_ASSERT_TRUE(elapsed <= duration + chrono::tick_clock::duration{2} + 50ms);
+    }
+}
+
+TEST_CASE("user_event_loop try_run with a short duration dispatches the pending events", "[idfxx][event]") {
+    auto loop = user_event_loop::make(16).value();
+    std::atomic<int> counter{0};
+
+    auto handle_result = loop.try_listener_add(test_void_event_b, [&counter]() { counter++; });
+    TEST_ASSERT_TRUE(handle_result);
+
+    TEST_ASSERT_TRUE(loop.try_post(test_void_event_b));
+    TEST_ASSERT_TRUE(loop.try_post(test_void_event_b));
+    TEST_ASSERT_TRUE(loop.try_run(5ms));
+    TEST_ASSERT_EQUAL(2, counter.load());
+}
+
+TEST_CASE("user_event_loop try_run with a zero duration returns at once", "[idfxx][event]") {
+    auto loop = user_event_loop::make(16).value();
+
+    const auto start = xTaskGetTickCount();
+    TEST_ASSERT_TRUE(loop.try_run(0ms));
+    const auto elapsed = xTaskGetTickCount() - start;
+    TEST_ASSERT_LESS_OR_EQUAL(2, elapsed);
 }
 
 // =============================================================================

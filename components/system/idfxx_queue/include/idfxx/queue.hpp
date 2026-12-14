@@ -24,6 +24,7 @@
 #include <idfxx/chrono>
 #include <idfxx/error>
 #include <idfxx/memory>
+#include <idfxx/sched>
 
 #include <chrono>
 #include <cstddef>
@@ -44,6 +45,11 @@ namespace idfxx {
  * A fixed-size, FIFO message queue for passing messages between tasks and
  * between ISRs and tasks. Messages are copied into and out of the queue
  * by value.
+ *
+ * An operation with a timeout or a deadline that does not complete returns
+ * after the timeout or the deadline has passed, not before. A zero or
+ * negative timeout, or a deadline that has passed, tries once without
+ * waiting.
  *
  * This type is non-copyable and move-only. A moved-from
  * object must not be used: any operation other than destruction or
@@ -273,7 +279,9 @@ public:
     template<typename Rep, typename Period>
     [[nodiscard]] result<void>
     try_send(const T& item, const std::chrono::duration<Rep, Period>& timeout) {
-        return _try_send(item, chrono::ticks(timeout));
+        return detail::retry_result(timeout, [&](TickType_t ticks) {
+            return _try_send(item, ticks);
+        });
     }
 
     /**
@@ -291,11 +299,9 @@ public:
     template<typename Clock, typename Duration>
     [[nodiscard]] result<void>
     try_send_until(const T& item, const std::chrono::time_point<Clock, Duration>& deadline) {
-        auto remaining = deadline - Clock::now();
-        if (remaining <= decltype(remaining)::zero()) {
-            return _try_send(item, 0);
-        }
-        return _try_send(item, chrono::ticks(remaining));
+        return detail::retry_result(deadline, [&](TickType_t ticks) {
+            return _try_send(item, ticks);
+        });
     }
 
     /**
@@ -328,7 +334,9 @@ public:
     template<typename Rep, typename Period>
     [[nodiscard]] result<void>
     try_send_to_front(const T& item, const std::chrono::duration<Rep, Period>& timeout) {
-        return _try_send_to_front(item, chrono::ticks(timeout));
+        return detail::retry_result(timeout, [&](TickType_t ticks) {
+            return _try_send_to_front(item, ticks);
+        });
     }
 
     /**
@@ -349,11 +357,9 @@ public:
         const T& item,
         const std::chrono::time_point<Clock, Duration>& deadline
     ) {
-        auto remaining = deadline - Clock::now();
-        if (remaining <= decltype(remaining)::zero()) {
-            return _try_send_to_front(item, 0);
-        }
-        return _try_send_to_front(item, chrono::ticks(remaining));
+        return detail::retry_result(deadline, [&](TickType_t ticks) {
+            return _try_send_to_front(item, ticks);
+        });
     }
 
     // =========================================================================
@@ -457,7 +463,7 @@ public:
      */
     template<typename Rep, typename Period>
     [[nodiscard]] result<T> try_receive(const std::chrono::duration<Rep, Period>& timeout) {
-        return _try_receive(chrono::ticks(timeout));
+        return detail::retry_result(timeout, [&](TickType_t ticks) { return _try_receive(ticks); });
     }
 
     /**
@@ -474,11 +480,9 @@ public:
     template<typename Clock, typename Duration>
     [[nodiscard]] result<T>
     try_receive_until(const std::chrono::time_point<Clock, Duration>& deadline) {
-        auto remaining = deadline - Clock::now();
-        if (remaining <= decltype(remaining)::zero()) {
-            return _try_receive(0);
-        }
-        return _try_receive(chrono::ticks(remaining));
+        return detail::retry_result(deadline, [&](TickType_t ticks) {
+            return _try_receive(ticks);
+        });
     }
 
     // =========================================================================
@@ -560,7 +564,7 @@ public:
      */
     template<typename Rep, typename Period>
     [[nodiscard]] result<T> try_peek(const std::chrono::duration<Rep, Period>& timeout) {
-        return _try_peek(chrono::ticks(timeout));
+        return detail::retry_result(timeout, [&](TickType_t ticks) { return _try_peek(ticks); });
     }
 
     /**
@@ -578,11 +582,7 @@ public:
     template<typename Clock, typename Duration>
     [[nodiscard]] result<T>
     try_peek_until(const std::chrono::time_point<Clock, Duration>& deadline) {
-        auto remaining = deadline - Clock::now();
-        if (remaining <= decltype(remaining)::zero()) {
-            return _try_peek(0);
-        }
-        return _try_peek(chrono::ticks(remaining));
+        return detail::retry_result(deadline, [&](TickType_t ticks) { return _try_peek(ticks); });
     }
 
     // =========================================================================

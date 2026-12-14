@@ -120,42 +120,47 @@ public:
     /**
      * @brief Sets the maximum time `send` will block waiting for buffer space. On expiry,
      *        the call fails with `errc::timed_out`. Equivalent to the POSIX `SO_SNDTIMEO`
-     *        socket option. Sub-millisecond resolutions are rounded up. Has no effect
-     *        in non-blocking mode, where `send` fails immediately with
+     *        socket option. Sub-millisecond resolutions are rounded up. Values larger
+     *        than `INT_MAX` milliseconds are clamped to `INT_MAX` milliseconds. Has no
+     *        effect in non-blocking mode, where `send` fails immediately with
      *        `errc::operation_would_block` instead of waiting.
      *
      * @param t Send timeout duration.
      */
     template<typename Rep, typename Period>
     void set_send_timeout(const std::chrono::duration<Rep, Period>& t) noexcept {
-        _set_send_timeout(std::chrono::ceil<std::chrono::milliseconds>(t));
+        _set_send_timeout(std::chrono::milliseconds(idfxx::chrono::detail::clamped_count<int>(t)));
     }
 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
     /**
      * @brief Waits until the socket is writable or the timeout expires.
      *
-     * @param timeout Maximum time to wait. Sub-millisecond resolutions are rounded up.
+     * @param timeout Maximum time to wait. Sub-millisecond resolutions are rounded up. A zero
+     *                or negative timeout does not wait. A timeout of `INT_MAX` milliseconds or
+     *                longer has no limit.
      *
      * @note Only available when `CONFIG_COMPILER_CXX_EXCEPTIONS` is enabled.
      * @throws std::system_error if the timeout expires or on other failure.
      */
     template<typename Rep, typename Period>
     void wait_writable(const std::chrono::duration<Rep, Period>& timeout) {
-        idfxx::unwrap(_try_wait_writable(std::chrono::ceil<std::chrono::milliseconds>(timeout)));
+        idfxx::unwrap(_try_wait_writable(idfxx::chrono::detail::timeout_milliseconds(timeout)));
     }
 #endif
 
     /**
      * @brief Waits until the socket is writable or the timeout expires.
      *
-     * @param timeout Maximum time to wait. Sub-millisecond resolutions are rounded up.
+     * @param timeout Maximum time to wait. Sub-millisecond resolutions are rounded up. A zero
+     *                or negative timeout does not wait. A timeout of `INT_MAX` milliseconds or
+     *                longer has no limit.
      * @return Success when writable, `errc::timed_out` when not.
      */
     template<typename Rep, typename Period>
     [[nodiscard]] result<void>
     try_wait_writable(const std::chrono::duration<Rep, Period>& timeout) {
-        return _try_wait_writable(std::chrono::ceil<std::chrono::milliseconds>(timeout));
+        return _try_wait_writable(idfxx::chrono::detail::timeout_milliseconds(timeout));
     }
 
     /**
