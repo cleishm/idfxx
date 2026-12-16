@@ -24,6 +24,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <system_error>
 #include <utility>
 
 namespace idfxx::radio::sx126x_internal {
@@ -252,16 +253,16 @@ namespace idfxx::radio::sx126x_internal {
 struct op_latch {
     idfxx::event_group<completion_bit> eg;
     std::atomic<bool> done{false};
-    std::atomic<int32_t> error{0}; ///< errc value; 0 = success.
-    rx_info rx{};                  ///< Receive result (written before `done`, read after).
-    bool cad_detected = false;     ///< Channel-scan result (written before `done`, read after).
-    byte_span rx_target{}; ///< Caller's buffer (single-shot receive only). Cleared on cancel.
+    std::error_code error{};   ///< Operation error, empty on success (written before `done`).
+    rx_info rx{};              ///< Receive result (written before `done`, read after).
+    bool cad_detected = false; ///< Channel-scan result (written before `done`, read after).
+    byte_span rx_target{};     ///< Caller's buffer (single-shot receive only). Cleared on cancel.
 
     /// Publishes the operation result and wakes every waiter. The result
     /// fields (`rx`, `cad_detected`) must be written before this is called.
     /// Callers serialize completion under the driver state's mutex.
-    void complete(int32_t err_code) noexcept {
-        error.store(err_code, std::memory_order_relaxed);
+    void complete(std::error_code ec = {}) noexcept {
+        error = ec;
         done.store(true, std::memory_order_release);
         (void)eg.set(completion_bit::done);
     }

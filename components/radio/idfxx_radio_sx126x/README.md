@@ -108,8 +108,8 @@ auto info = rx.wait();               // rx_info once it arrives
 
 The buffer passed to single-shot `start_receive` must stay valid until the future completes (or the
 operation is canceled with `standby()`/`sleep()`, which completes outstanding futures with
-`errc::not_finished`). Dropping a future without waiting is safe. The operation continues and still
-posts its event when `config::loop` is set.
+`std::errc::operation_canceled`). Dropping a future without waiting is safe. The operation continues
+and still posts its event when `config::loop` is set.
 
 ### Result-based API
 
@@ -272,8 +272,8 @@ Uses `idfxx::result<T>` / `idfxx::errc` from `idfxx_core`:
 - `errc::invalid_crc` — received packet failed its CRC check.
 - `errc::invalid_size` — received packet was larger than the buffer supplied to
   `receive`/`start_receive`/`read_received`. It is discarded, not truncated.
-- `errc::not_finished` — the future's operation was canceled by `standby()`/`sleep()` (or driver
-  teardown) before it completed.
+- `std::errc::operation_canceled` — the future's operation was canceled by `standby()`/`sleep()`
+  (or driver teardown) before it completed.
 
 ## Important Notes
 

@@ -203,9 +203,9 @@ as `errc::invalid_crc`. A received packet larger than the buffer supplied to
 `errc::invalid_size`. Timed-out blocking operations return `errc::timeout`. Out-of-range parameters
 (e.g. an unsupported output power for a particular chip variant) return `errc::invalid_arg`. A
 future whose operation is canceled by a mode change (`standby`/`sleep`) before completing reports
-`errc::not_finished`. `probe` reports `errc::not_found` when no chip answers. `read_received` also
-reports `errc::not_found` when no packet is queued. Using a moved-from driver object is undefined
-behavior.
+`std::errc::operation_canceled`. `probe` reports `errc::not_found` when no chip answers.
+`read_received` also reports `errc::not_found` when no packet is queued. Using a moved-from driver
+object is undefined behavior.
 
 ## Important Notes
 
