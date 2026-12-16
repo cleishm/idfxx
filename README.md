@@ -23,8 +23,8 @@ idfxx is a family of independently installable components covering:
 - **[Networking](components/network/README.md):** TCP/UDP sockets and DNS, network interfaces, and
   Wi-Fi
 - **[Radio](components/radio/README.md):** LoRa transceivers
-- **[Peripherals](components/peripherals/README.md):** GPIO, I2C, SPI, 1-Wire, PWM, ADC, buttons,
-  and rotary encoders
+- **[Peripherals](components/peripherals/README.md):** GPIO, I2C, SPI, 1-Wire, PWM, ADC, RMT,
+  buttons, and rotary encoders
 - **[Storage](components/storage/README.md):** NVS, flash partitions, OTA updates, SD cards, and FAT
   filesystems
 - **[Displays](components/displays/README.md):** LCD and ePaper panels, and touch controllers

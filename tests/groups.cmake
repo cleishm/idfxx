@@ -24,6 +24,7 @@ set(IDFXX_TEST_GROUP_system
     idfxx_gpio
     idfxx_pwm
     idfxx_adc
+    idfxx_rmt
     idfxx_button
     idfxx_rotary_encoder
     idfxx_sleep
