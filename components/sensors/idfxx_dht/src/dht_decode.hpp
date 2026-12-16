@@ -9,17 +9,18 @@
 
 #include <idfxx/dht.hpp>
 #include <idfxx/error>
+#include <idfxx/rmt>
 
 #include <array>
 #include <cstdint>
-#include <driver/rmt_types.h>
+#include <quanta/frequency>
 #include <span>
 
 namespace idfxx::dht::internal {
 
 // Symbol durations are interpreted in microseconds: captures must be made
 // with a 1 MHz RMT resolution.
-inline constexpr uint32_t rmt_resolution_hz = 1'000'000;
+inline constexpr quanta::frequency::hertz rmt_resolution{1'000'000};
 
 // Extracts the 5 frame bytes from a capture.
 //
@@ -35,8 +36,7 @@ inline constexpr uint32_t rmt_resolution_hz = 1'000'000;
 //   - errc::invalid_response when a preamble is found but fewer than 40
 //     well-formed bit symbols follow it.
 //   - errc::invalid_crc when the checksum byte does not match.
-[[nodiscard]] result<std::array<uint8_t, 5>>
-decode_frame(std::span<const rmt_symbol_word_t> symbols);
+[[nodiscard]] result<std::array<uint8_t, 5>> decode_frame(std::span<const rmt::symbol> symbols);
 
 // Converts the 5 frame bytes to a reading using the model's encoding.
 [[nodiscard]] reading to_reading(const std::array<uint8_t, 5>& bytes, model m);
