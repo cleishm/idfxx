@@ -87,7 +87,7 @@ result<ssl_server> ssl_server::make(config cfg) {
         ESP_LOGD(TAG, "httpd_ssl_start failed: %s", esp_err_to_name(err));
         return http_server_error(err);
     }
-    if (auto res = _capture_server_task(handle, *ctx); !res) {
+    if (auto res = _finish_start(handle, *ctx); !res) {
         _stop_server(handle, httpd_ssl_stop);
         return error(res.error());
     }

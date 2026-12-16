@@ -5,7 +5,8 @@ Type-safe HTTPS server for ESP32 with TLS support.
 ## Features
 
 - `ssl_server` class extending `server` with TLS encryption
-- All handler, session, and WebSocket APIs inherited from `server`
+- All routing, session, and WebSocket APIs inherited from `server`, with no limit on the number of
+  routes
 - Type-level distinction: require HTTPS with `ssl_server&`, accept both with `server&`
 - RAII lifecycle management (start/stop) with TLS encryption
 - Server certificate and private key configuration (PEM format)
@@ -28,7 +29,7 @@ Add to your project's `idf_component.yml`:
 ```yaml
 dependencies:
   idfxx_https_server:
-    version: "^4.0.0"
+    version: "^5.0.0"
 ```
 
 Or add `idfxx_https_server` to the `REQUIRES` list in your component's `CMakeLists.txt`.
@@ -154,6 +155,8 @@ for `server::config`.
 
 Plus all standard HTTP server fields, such as task priority, ports, limits and timeouts, with
 HTTPS-appropriate defaults (10KB stack, port 443, LRU purge enabled, 4 max sockets).
+`max_ws_routes` (CONFIG_HTTPD_WS_SUPPORT) is one of these fields. It sets the number of WebSocket
+route slots.
 
 ### Request and Response
 
@@ -163,6 +166,7 @@ request/response API.
 ## Error Handling
 
 - **Error codes**: Uses `server::errc` error codes (from `idfxx::http::server`)
+  - `handlers_full` - All WebSocket route slots are in use (see `config::max_ws_routes`)
 - **Dual API Pattern**: `ssl_server::make` returns `idfxx::result<ssl_server>`. `ssl_server(cfg)`
   throws `std::system_error` and requires `CONFIG_COMPILER_CXX_EXCEPTIONS`
 
@@ -182,10 +186,19 @@ request/response API.
   would be unsafe
 - **Request lifetime**: The `request` object is only valid during the handler invocation. Do not
   store references to it
-- **Thread safety**: Registering and unregistering URI handlers and error handlers is safe from
+- **Thread safety**: Registering and unregistering routes and error handlers is safe from
   any task. From a task other than the server task, the call waits until the server task has made
   the change. The server task does this between requests. As a result, the caller must not hold a
   lock or other resource that a running handler waits for. Otherwise the two tasks deadlock
+- **WebSocket route slots**: The number of routes has no limit. Each WebSocket route uses one slot.
+  `config::max_ws_routes` sets the number of slots (default 8). When all slots are in use,
+  `on_ws()` fails with `handlers_full`. Unregistering a WebSocket route frees its slot. A
+  WebSocket route is a route for GET requests
+- **ESP-IDF handle**: Register routes and error handlers through the server, not directly with
+  ESP-IDF through `server::idf_handle()`. The server answers every request itself, including a
+  request that no route matches. As a result, `httpd_register_uri_handler()` fails with
+  `ESP_ERR_HTTPD_HANDLER_EXISTS`. ESP-IDF does not call an error handler that is registered with
+  `httpd_register_err_handler()` for a 404 or 405 error
 - **Default differences from HTTP**: Stack size is 10KB (vs 4KB). Max sockets is 4 (vs 7). LRU purge
   is enabled by default. The default port is 443
 
