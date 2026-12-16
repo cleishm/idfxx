@@ -52,13 +52,14 @@ static_assert(internal::irq_bit_timeout == std::to_underlying(sx126x::irq_flag::
 constexpr uint16_t sync_word_public = 0x3444;
 constexpr uint16_t sync_word_private = 0x1424;
 
-// Completes and detaches the in-flight async-op latch (if any) with `err`. It
-// first drops the reference to the caller's receive buffer, so that the worker
-// can never write to it afterward. Must be called with s.mu held.
-void cancel_active_op(sx126x::state& s, errc err) {
+// Completes and detaches the in-flight async-op latch (if any) with
+// `std::errc::operation_canceled`. It first drops the reference to the
+// caller's receive buffer, so that the worker can never write to it afterward.
+// Must be called with s.mu held.
+void cancel_active_op(sx126x::state& s) {
     if (auto latch = std::move(s.active_op)) {
         latch->rx_target = {};
-        latch->complete(static_cast<int32_t>(std::to_underlying(err)));
+        latch->complete(std::make_error_code(std::errc::operation_canceled));
     }
 }
 
@@ -71,7 +72,7 @@ void reset_idle(sx126x::state& s, chip_mode parked = chip_mode::stdby) {
     s.driver_state = internal::driver_activity::idle;
     s.mode = parked;
     s.duty_sleep_us = 0;
-    cancel_active_op(s, errc::not_finished);
+    cancel_active_op(s);
     sx126x_set_rf_switch(s, parked);
 }
 
@@ -520,8 +521,8 @@ idfxx::future<T> make_op_future(std::shared_ptr<internal::op_latch> latch, Extra
         if (!latch->done.load(std::memory_order_acquire)) {
             return error(errc::timeout);
         }
-        if (int32_t err = latch->error.load(std::memory_order_relaxed); err != 0) {
-            return error(static_cast<errc>(err));
+        if (latch->error) {
+            return error(latch->error);
         }
         return extract(*latch);
     };
@@ -982,7 +983,7 @@ sx126x::state::~state() {
     // stays alive through the futures' shared_ptr copies.
     {
         std::lock_guard g(mu);
-        cancel_active_op(*this, errc::not_finished);
+        cancel_active_op(*this);
     }
     (void)command1(internal::op_set_sleep, internal::sleep_warm_start); // SetSleep, §13.1.1
     // Park the RF switch and release the pins. The driver no longer controls

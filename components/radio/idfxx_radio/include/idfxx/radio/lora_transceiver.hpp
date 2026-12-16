@@ -401,7 +401,7 @@ public:
      *
      * The returned future completes with the scan result (@ref cad_info).
      * When an event loop is configured, the result is also posted as a
-     * `cad_done` event. The future completes with `errc::not_finished` if the
+     * `cad_done` event. The future completes with `std::errc::operation_canceled` if the
      * scan is canceled by a mode change (@ref try_standby or @ref try_sleep).
      *
      * Dropping the future without waiting is safe: the scan continues and
@@ -847,7 +847,7 @@ public:
      *
      * The call returns as soon as the packet is staged and transmission has
      * started. The returned future completes when the packet has been sent
-     * (or with `errc::not_finished` if the operation is canceled by a mode
+     * (or with `std::errc::operation_canceled` if the operation is canceled by a mode
      * change). When an event loop is configured, completion is also posted as
      * a `tx_done` event. Only one data-path operation may be in progress at a
      * time.
@@ -880,7 +880,7 @@ public:
      * - `errc::invalid_size` if the packet was larger than @p buffer. Nothing
      *   is written and the packet is discarded. Size the buffer for the
      *   largest packet expected (at most @ref max_payload_length bytes).
-     * - `errc::not_finished` if the operation is canceled by a mode change
+     * - `std::errc::operation_canceled` if the operation is canceled by a mode change
      *   (@ref try_standby or @ref try_sleep).
      *
      * @p buffer must remain valid until the future completes or the
@@ -1106,7 +1106,7 @@ protected:
         return error(errc::not_supported);
     }
     /// Hook for @ref try_start_channel_scan. The returned future must
-    /// complete with the scan result, or with `errc::not_finished` if the
+    /// complete with the scan result, or with `std::errc::operation_canceled` if the
     /// operation is canceled (standby, sleep, or driver teardown).
     [[nodiscard]] virtual result<idfxx::future<cad_info>> do_start_channel_scan() = 0;
 
@@ -1126,12 +1126,12 @@ protected:
     /// @ref max_payload_length bytes. It is staged before the hook returns, so
     /// the caller's buffer need not outlive the call. The returned future
     /// must complete when the packet has been sent, or with
-    /// `errc::not_finished` if the operation is canceled (standby, sleep, or
+    /// `std::errc::operation_canceled` if the operation is canceled (standby, sleep, or
     /// driver teardown).
     [[nodiscard]] virtual result<idfxx::future<void>> do_start_transmit(byte_view data) = 0;
     /// Hook for @ref try_start_receive(byte_span) (single-shot
     /// receive). The returned future must complete with the received packet's
-    /// info, or with `errc::not_finished` if the operation is canceled
+    /// info, or with `std::errc::operation_canceled` if the operation is canceled
     /// (standby, sleep, or driver teardown). On CRC failure it completes with
     /// `errc::invalid_crc`. If the packet is larger than the buffer, it
     /// completes with `errc::invalid_size`. Never truncate. The buffer must
@@ -1198,7 +1198,7 @@ private:
         }
         (void)try_standby();
         auto late = f.try_wait_for(std::chrono::milliseconds{0});
-        if (late || late.error() != errc::not_finished) {
+        if (late || late.error() != std::errc::operation_canceled) {
             return late;
         }
         return error(errc::timeout); // our own cancellation, reported as a timeout

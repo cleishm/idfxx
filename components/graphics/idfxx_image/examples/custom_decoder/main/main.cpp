@@ -103,7 +103,7 @@ extern "C" void app_main() {
     size_t rows_wanted = 3;
     auto first_rows_only = [&](image::point, image::view<const rgb888>) -> idfxx::result<void> {
         if (rows_wanted == 0) {
-            return idfxx::error(idfxx::errc::not_finished);
+            return idfxx::error(std::errc::operation_canceled);
         }
         --rows_wanted;
         return {};

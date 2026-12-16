@@ -46,7 +46,7 @@ void park_and_complete(sx126x::state& s, internal::driver_activity expected, Fil
     s.driver_state = internal::driver_activity::idle;
     if (auto latch = std::move(s.active_op)) {
         fill(*latch);
-        latch->complete(0);
+        latch->complete();
     }
 }
 
@@ -135,7 +135,7 @@ result<rx_info> sx126x_drain_received(sx126x::state& s, bool crc_failed, int64_t
     auto fail_single = [&](errc code) {
         if (single) {
             single->rx_target = {};
-            single->complete(static_cast<int32_t>(std::to_underlying(code)));
+            single->complete(make_error_code(code));
         }
     };
 
@@ -168,7 +168,7 @@ result<rx_info> sx126x_drain_received(sx126x::state& s, bool crc_failed, int64_t
         }
         single->rx = info;
         single->rx_target = {};
-        single->complete(0);
+        single->complete();
         return info;
     }
 

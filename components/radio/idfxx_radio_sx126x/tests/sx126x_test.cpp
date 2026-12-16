@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <system_error>
 #include <type_traits>
 #include <utility>
 
@@ -644,10 +645,13 @@ idfxx::spi::master_bus& make_unpopulated_bus() {
 sx126x::config no_chip_config() {
     idfxx::gpio busy = idfxx::gpio_4;
     TEST_ASSERT_TRUE(busy.try_set_pull_mode(idfxx::gpio::pull_mode::pulldown).has_value());
+    // DIO1 is pulled low too, so that no edge starts the worker and completes an operation.
+    idfxx::gpio dio1 = idfxx::gpio_5;
+    TEST_ASSERT_TRUE(dio1.try_set_pull_mode(idfxx::gpio::pull_mode::pulldown).has_value());
     return {
         .cs = idfxx::gpio_10,
         .busy = busy,
-        .dio1 = idfxx::gpio_5,
+        .dio1 = dio1,
         .nreset = idfxx::gpio::nc(),
     };
 }
@@ -774,6 +778,50 @@ TEST_CASE(
     TEST_ASSERT_TRUE(radio->try_start_listening().has_value());
     TEST_ASSERT_TRUE(radio->current_mode() == idfxx::radio::chip_mode::rx);
     TEST_ASSERT_TRUE(radio->try_standby().has_value());
+}
+
+TEST_CASE(
+    "sx126x completes a canceled operation with operation_canceled", "[idfxx][radio][sx126x][hw]"
+) {
+    isr_service_guard isr;
+    auto& bus = make_unpopulated_bus();
+    // The commands clock their frames onto the unpopulated bus, and BUSY reads low, so no chip is
+    // needed. No packet arrives, so only a cancel completes a receive.
+    auto cfg = no_chip_config();
+    cfg.warm_start = true;
+    auto& radio = held_radio().emplace(sx126x::make(bus, cfg));
+    TEST_ASSERT_TRUE(radio.has_value());
+    std::array<std::byte, 16> buf{};
+
+    // Standby cancels the receive.
+    auto by_standby = radio->try_start_receive(buf);
+    TEST_ASSERT_TRUE(by_standby.has_value());
+    TEST_ASSERT_TRUE(radio->try_standby().has_value());
+    auto standby_result = by_standby->try_wait_for(std::chrono::milliseconds{0});
+    TEST_ASSERT_FALSE(standby_result.has_value());
+    TEST_ASSERT_TRUE(standby_result.error() == std::errc::operation_canceled);
+
+    // A blocking receive that times out cancels its operation, and reports the timeout.
+    auto timed = radio->try_receive(buf, std::chrono::milliseconds{20});
+    TEST_ASSERT_FALSE(timed.has_value());
+    TEST_ASSERT_TRUE(timed.error() == idfxx::errc::timeout);
+
+    // Sleep cancels the receive.
+    auto by_sleep = radio->try_start_receive(buf);
+    TEST_ASSERT_TRUE(by_sleep.has_value());
+    TEST_ASSERT_TRUE(radio->try_sleep().has_value());
+    auto sleep_result = by_sleep->try_wait_for(std::chrono::milliseconds{0});
+    TEST_ASSERT_FALSE(sleep_result.has_value());
+    TEST_ASSERT_TRUE(sleep_result.error() == std::errc::operation_canceled);
+    TEST_ASSERT_TRUE(radio->try_standby().has_value());
+
+    // Destroying the driver cancels the receive. The future outlives the driver.
+    auto by_teardown = radio->try_start_receive(buf);
+    TEST_ASSERT_TRUE(by_teardown.has_value());
+    held_radio().reset();
+    auto teardown_result = by_teardown->try_wait_for(std::chrono::milliseconds{0});
+    TEST_ASSERT_FALSE(teardown_result.has_value());
+    TEST_ASSERT_TRUE(teardown_result.error() == std::errc::operation_canceled);
 }
 
 TEST_CASE("sx126x buffer access is limited to the 256-byte data buffer", "[idfxx][radio][sx126x][hw]") {
