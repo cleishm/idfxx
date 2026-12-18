@@ -57,6 +57,13 @@ not yet released are under Unreleased.
   its low 8 bits. Pass a backlog from 0 to 255.
 - `listener::config::backlog` and `listener::default_backlog` are `uint8_t`. In 3.x, they were
   `int`.
+- The keep-alive idle time plus the count times the interval is limited to `UINT32_MAX` milliseconds
+  (about 49.7 days). A longer combination is shortened: the idle time is kept, and the count is
+  reduced first, then the interval. A value that is not set can also be shortened. The
+  `set_keep_idle()`, `set_keep_interval()` and `set_keep_count()` setters shorten the value that
+  they set. In 3.x, a combination that was too long made the connection close early.
+- A negative keep-alive time is set as 0. In 3.x, lwIP received it as a negative value, which
+  wrapped to a very long time.
 - `netconn` channels' `get_recv_timeout()` returns a `std::chrono::milliseconds`. In 3.x, it
   returned an `int` count of milliseconds.
 

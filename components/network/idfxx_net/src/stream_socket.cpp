@@ -47,20 +47,8 @@ result<void> apply_config(stream_socket& s, const stream_socket::config& cfg) {
             return r;
         }
     }
-    if (cfg.keep_idle) {
-        if (auto r = detail::set_keepalive_time(fd, TCP_KEEPIDLE, *cfg.keep_idle); !r) {
-            return r;
-        }
-    }
-    if (cfg.keep_interval) {
-        if (auto r = detail::set_keepalive_time(fd, TCP_KEEPINTVL, *cfg.keep_interval); !r) {
-            return r;
-        }
-    }
-    if (cfg.keep_count) {
-        if (auto r = detail::set_int_option(fd, IPPROTO_TCP, TCP_KEEPCNT, *cfg.keep_count); !r) {
-            return r;
-        }
+    if (auto r = detail::set_keep_alive(fd, cfg.keep_idle, cfg.keep_interval, cfg.keep_count); !r) {
+        return r;
     }
     return {};
 }
@@ -367,21 +355,21 @@ void stream_socket::_set_keep_idle(std::chrono::seconds s) noexcept {
     if (_fd < 0) {
         return;
     }
-    std::ignore = detail::set_keepalive_time(_fd, TCP_KEEPIDLE, s);
+    std::ignore = detail::set_keep_idle(_fd, s);
 }
 
 void stream_socket::_set_keep_interval(std::chrono::seconds s) noexcept {
     if (_fd < 0) {
         return;
     }
-    std::ignore = detail::set_keepalive_time(_fd, TCP_KEEPINTVL, s);
+    std::ignore = detail::set_keep_interval(_fd, s);
 }
 
 void stream_socket::set_keep_count(uint32_t count) noexcept {
     if (_fd < 0) {
         return;
     }
-    std::ignore = detail::set_int_option(_fd, IPPROTO_TCP, TCP_KEEPCNT, static_cast<int>(count));
+    std::ignore = detail::set_keep_count(_fd, count);
 }
 
 bool stream_socket::get_no_delay() const noexcept {

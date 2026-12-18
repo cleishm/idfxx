@@ -193,7 +193,11 @@ parse a string with `endpoint::parse`, or format with `to_string` / `std::format
 
 `stream_socket` is the TCP socket type. It is the type returned by `listener::accept` and is
 constructed directly for outbound client connections. TCP-only options (`set_no_delay`,
-`set_keep_alive`, `set_keep_idle`/`_interval`/`_count`) are on this type.
+`set_keep_alive`, `set_keep_idle`/`_interval`/`_count`) are on this type. The keep-alive idle time
+plus the count times the interval is limited to `UINT32_MAX` milliseconds (about 49.7 days). In the
+`config`, a longer combination is shortened. The idle time is kept. The count is reduced first, then
+the interval. Each setter shortens only the value that it sets, so that the combination with the
+current other two values fits.
 
 Connecting on construction:
 - `connect_to(endpoint)` connects to a known peer.

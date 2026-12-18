@@ -11,6 +11,7 @@
 
 #include <array>
 #include <chrono>
+#include <climits>
 #include <cstdint>
 #include <limits>
 #include <lwip/sockets.h>
@@ -360,26 +361,155 @@ TEST_CASE("tcp loopback: huge socket timeouts are clamped", "[net]") {
     client->set_send_timeout(std::chrono::hours::max());
     TEST_ASSERT_TRUE(timeout_ms(client->idf_handle(), SO_RCVTIMEO) == INT32_MAX);
     TEST_ASSERT_TRUE(timeout_ms(client->idf_handle(), SO_SNDTIMEO) == INT32_MAX);
+}
 
-    // lwIP keeps keep-alive times as milliseconds in 32 bits
-    auto keep_seconds = [](int fd, int optname) -> int {
-        int value = -1;
-        socklen_t len = sizeof(value);
-        if (lwip_getsockopt(fd, IPPROTO_TCP, optname, &value, &len) != 0) {
-            return -1;
-        }
-        return value;
-    };
-    constexpr int max_keep_seconds = static_cast<int>(UINT32_MAX / 1000);
+namespace {
+
+// lwIP aborts a keep-alive connection after idle + count * interval milliseconds, computed in
+// 32 bits. This is the longest such time in whole seconds.
+constexpr int64_t max_keep_alive_seconds = UINT32_MAX / 1000;
+
+struct keep_alive_values {
+    int idle;
+    int interval;
+    int count;
+};
+
+int tcp_option(int fd, int optname) {
+    int value = -1;
+    socklen_t len = sizeof(value);
+    if (lwip_getsockopt(fd, IPPROTO_TCP, optname, &value, &len) != 0) {
+        return -1;
+    }
+    return value;
+}
+
+// Reads the keep-alive values of a socket and checks that their combination fits lwIP's limit.
+keep_alive_values fitting_keep_alive(int fd) {
+    keep_alive_values k{tcp_option(fd, TCP_KEEPIDLE), tcp_option(fd, TCP_KEEPINTVL), tcp_option(fd, TCP_KEEPCNT)};
+    TEST_ASSERT_TRUE(k.idle >= 0 && k.interval >= 0 && k.count >= 0);
+    TEST_ASSERT_TRUE(k.idle + int64_t{k.count} * k.interval <= max_keep_alive_seconds);
+    return k;
+}
+
+} // namespace
+
+TEST_CASE("tcp loopback: keep-alive setters fit lwIP's limit", "[net]") {
+    auto srv = listener::make({ipv4_addr(127, 0, 0, 1), 0}, {.reuse_address = true});
+    TEST_ASSERT_TRUE(srv.has_value());
+    auto client = stream_socket::connect_to(srv->local_endpoint().value());
+    TEST_ASSERT_TRUE(client.has_value());
+    const int fd = client->idf_handle();
+
+    // A negative time is set as 0
+    client->set_keep_idle(std::chrono::seconds{-5});
+    client->set_keep_interval(std::chrono::seconds{-5});
+    auto k = fitting_keep_alive(fd);
+    TEST_ASSERT_EQUAL_INT(0, k.idle);
+    TEST_ASSERT_EQUAL_INT(0, k.interval);
+
+    // A huge count set after a small idle time and interval is reduced to fit
+    client->set_keep_idle(std::chrono::seconds{1});
+    client->set_keep_interval(std::chrono::seconds{2});
+    client->set_keep_count(UINT32_MAX);
+    k = fitting_keep_alive(fd);
+    TEST_ASSERT_EQUAL_INT(1, k.idle);
+    TEST_ASSERT_EQUAL_INT(2, k.interval);
+    TEST_ASSERT_EQUAL_INT(2147483, k.count);
+
+    // A huge idle time set after a large count is reduced to fit, and so is a huge interval
+    client->set_keep_count(1000);
     client->set_keep_idle(std::chrono::hours::max());
     client->set_keep_interval(std::chrono::duration<double>(1e300));
-    TEST_ASSERT_EQUAL_INT(max_keep_seconds, keep_seconds(client->idf_handle(), TCP_KEEPIDLE));
-    TEST_ASSERT_EQUAL_INT(max_keep_seconds, keep_seconds(client->idf_handle(), TCP_KEEPINTVL));
+    k = fitting_keep_alive(fd);
+    TEST_ASSERT_EQUAL_INT(max_keep_alive_seconds - 2000, k.idle);
+    TEST_ASSERT_EQUAL_INT(2, k.interval);
+    TEST_ASSERT_EQUAL_INT(1000, k.count);
 
-    auto keep_client = stream_socket::connect_to(
+    // A count of 0 leaves room for one probe, so that a later count is not reduced below 1
+    client->set_keep_count(0);
+    TEST_ASSERT_EQUAL_INT(0, fitting_keep_alive(fd).count);
+    client->set_keep_idle(std::chrono::hours::max());
+    TEST_ASSERT_EQUAL_INT(max_keep_alive_seconds - 2, fitting_keep_alive(fd).idle);
+    client->set_keep_count(3);
+    k = fitting_keep_alive(fd);
+    TEST_ASSERT_EQUAL_INT(max_keep_alive_seconds - 2, k.idle);
+    TEST_ASSERT_EQUAL_INT(2, k.interval);
+    TEST_ASSERT_EQUAL_INT(1, k.count);
+}
+
+TEST_CASE("tcp loopback: keep-alive config fits lwIP's limit", "[net]") {
+    // The test does not accept its connections, so the backlog holds all of them
+    auto srv = listener::make({ipv4_addr(127, 0, 0, 1), 0}, {.backlog = 10, .reuse_address = true});
+    TEST_ASSERT_TRUE(srv.has_value());
+    auto local = srv->local_endpoint().value();
+
+    // A negative time is set as 0
+    auto negative = stream_socket::connect_to(
+        local, {.keep_idle = std::chrono::seconds{-5}, .keep_interval = std::chrono::seconds{-5}}
+    );
+    TEST_ASSERT_TRUE(negative.has_value());
+    auto k = fitting_keep_alive(negative->idf_handle());
+    TEST_ASSERT_EQUAL_INT(0, k.idle);
+    TEST_ASSERT_EQUAL_INT(0, k.interval);
+
+    // The socket's values before any change
+    auto fresh = stream_socket::make();
+    TEST_ASSERT_TRUE(fresh.has_value());
+    const auto defaults = fitting_keep_alive(fresh->idf_handle());
+    TEST_ASSERT_TRUE(defaults.interval > 0);
+
+    // A huge idle time is kept. The count and the interval that are not given are reduced.
+    auto huge_idle = stream_socket::connect_to(local, {.keep_alive = true, .keep_idle = std::chrono::seconds::max()});
+    TEST_ASSERT_TRUE(huge_idle.has_value());
+    k = fitting_keep_alive(huge_idle->idf_handle());
+    TEST_ASSERT_EQUAL_INT(max_keep_alive_seconds - 1, k.idle);
+    TEST_ASSERT_EQUAL_INT(1, k.interval);
+    TEST_ASSERT_EQUAL_INT(1, k.count);
+
+    // With a huge idle time and a huge interval, the idle time is kept
+    auto huge = stream_socket::connect_to(
         local, {.keep_alive = true, .keep_idle = std::chrono::seconds::max(), .keep_interval = std::chrono::seconds::max()}
     );
-    TEST_ASSERT_TRUE(keep_client.has_value());
-    TEST_ASSERT_EQUAL_INT(max_keep_seconds, keep_seconds(keep_client->idf_handle(), TCP_KEEPIDLE));
-    TEST_ASSERT_EQUAL_INT(max_keep_seconds, keep_seconds(keep_client->idf_handle(), TCP_KEEPINTVL));
+    TEST_ASSERT_TRUE(huge.has_value());
+    k = fitting_keep_alive(huge->idf_handle());
+    TEST_ASSERT_EQUAL_INT(max_keep_alive_seconds - 1, k.idle);
+    TEST_ASSERT_EQUAL_INT(1, k.interval);
+    TEST_ASSERT_EQUAL_INT(1, k.count);
+
+    // A huge interval is shortened to fit the idle time
+    auto huge_interval = stream_socket::connect_to(
+        local,
+        {.keep_alive = true,
+         .keep_idle = std::chrono::seconds{10},
+         .keep_interval = std::chrono::seconds::max(),
+         .keep_count = 5}
+    );
+    TEST_ASSERT_TRUE(huge_interval.has_value());
+    k = fitting_keep_alive(huge_interval->idf_handle());
+    TEST_ASSERT_EQUAL_INT(10, k.idle);
+    TEST_ASSERT_EQUAL_INT(max_keep_alive_seconds - 10, k.interval);
+    TEST_ASSERT_EQUAL_INT(1, k.count);
+
+    // A huge count is reduced to fit the given idle time and interval
+    auto count = stream_socket::connect_to(
+        local,
+        {.keep_alive = true,
+         .keep_idle = std::chrono::seconds{1},
+         .keep_interval = std::chrono::seconds{2},
+         .keep_count = UINT32_MAX}
+    );
+    TEST_ASSERT_TRUE(count.has_value());
+    k = fitting_keep_alive(count->idf_handle());
+    TEST_ASSERT_EQUAL_INT(1, k.idle);
+    TEST_ASSERT_EQUAL_INT(2, k.interval);
+    TEST_ASSERT_EQUAL_INT(2147483, k.count);
+
+    // A huge count alone is reduced to fit the socket's current idle time and interval
+    auto count_only = stream_socket::connect_to(local, {.keep_alive = true, .keep_count = UINT32_MAX});
+    TEST_ASSERT_TRUE(count_only.has_value());
+    k = fitting_keep_alive(count_only->idf_handle());
+    TEST_ASSERT_EQUAL_INT(defaults.idle, k.idle);
+    TEST_ASSERT_EQUAL_INT(defaults.interval, k.interval);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>((max_keep_alive_seconds - defaults.idle) / defaults.interval), k.count);
 }
