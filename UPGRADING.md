@@ -26,6 +26,48 @@ not yet released are under Unreleased.
   from a value that is known only when the code runs with `task_priority::make(value)`, which
   returns `result<task_priority>`. In 1.x, `task_priority` took any `unsigned int`.
 
+### idfxx_http_client 3.0.1 → 4.0.0
+
+- `open(int)` and `try_open(int)` are removed. Call `open()` or `try_open()` with a `size_t`. An
+  `int` argument converts to `size_t`.
+- `config::port` is `std::optional<uint16_t>`. In 3.x, it was `std::optional<int>`.
+- `config::keep_alive_count` is `std::optional<uint32_t>`. In 3.x, it was `std::optional<int>`.
+- The keep-alive idle time plus the count times the interval is limited to `UINT32_MAX` milliseconds
+  (about 49.7 days). A longer combination is shortened: the idle time is kept, and the count is
+  reduced first, then the interval. A value that is not set can also be shortened. In 3.x, each
+  value was passed on alone, and a combination that was too long made the connection close early.
+
+### idfxx_http_server 3.1.0 → 4.0.0
+
+- `config::recv_wait_timeout` and `config::send_wait_timeout` are
+  `std::optional<std::chrono::seconds>`. `std::nullopt` means no limit. A timeout of zero or less
+  fails with `idfxx::errc::invalid_arg`. In 3.x, a timeout of 0 meant no limit.
+- A negative `config::linger_timeout` fails with `idfxx::errc::invalid_arg`. A timeout longer than
+  32767 seconds (about 9.1 hours) is shortened to 32767 seconds. In 3.x, such a timeout turned
+  lingering off.
+- `config::keep_alive_count` is `std::optional<uint32_t>`. In 3.x, it was `std::optional<int>`.
+- `error_status::from()` is replaced by `error_status::make()`, which returns `result<error_status>`
+  and fails with `idfxx::errc::invalid_arg` for a code that is not an error status. In 3.x, `from()`
+  returned `std::optional<error_status>`.
+- The keep-alive idle time plus the count times the interval is limited to `UINT32_MAX` milliseconds
+  (about 49.7 days). A longer combination is shortened: the idle time is kept, and the count is
+  reduced first, then the interval. A value that is not set can also be shortened. In 3.x, each
+  value was passed on alone, and a combination that was too long made the connection close early.
+
+### idfxx_https_server 4.0.1 → 5.0.0
+
+- `config::recv_wait_timeout` and `config::send_wait_timeout` are
+  `std::optional<std::chrono::seconds>`. `std::nullopt` means no limit. A timeout of zero or less
+  fails with `idfxx::errc::invalid_arg`. In 4.x, a timeout of 0 meant no limit.
+- A negative `config::linger_timeout` fails with `idfxx::errc::invalid_arg`. A timeout longer than
+  32767 seconds (about 9.1 hours) is shortened to 32767 seconds. In 4.x, such a timeout turned
+  lingering off.
+- `config::keep_alive_count` is `std::optional<uint32_t>`. In 4.x, it was `std::optional<int>`.
+- The keep-alive idle time plus the count times the interval is limited to `UINT32_MAX` milliseconds
+  (about 49.7 days). A longer combination is shortened: the idle time is kept, and the count is
+  reduced first, then the interval. A value that is not set can also be shortened. In 4.x, each
+  value was passed on alone, and a combination that was too long made the connection close early.
+
 ### idfxx_i2c 3.0.1 → 4.0.0
 
 - `master_bus::scan_devices()` returns a `std::vector<uint16_t>`, the address type that the other

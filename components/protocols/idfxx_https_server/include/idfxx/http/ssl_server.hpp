@@ -123,10 +123,20 @@ public:
         size_t max_uri_len = CONFIG_HTTPD_MAX_URI_LEN;
 
         // Timeouts
-        /// Receive timeout
-        std::chrono::seconds recv_wait_timeout{5};
-        /// Send timeout
-        std::chrono::seconds send_wait_timeout{5};
+        /**
+         * @brief Receive timeout, or std::nullopt for no limit.
+         *
+         * A value of zero or less is rejected with idfxx::errc::invalid_arg. Values larger than
+         * 65535 seconds are clamped to 65535 seconds.
+         */
+        std::optional<std::chrono::seconds> recv_wait_timeout = std::chrono::seconds{5};
+        /**
+         * @brief Send timeout, or std::nullopt for no limit.
+         *
+         * A value of zero or less is rejected with idfxx::errc::invalid_arg. Values larger than
+         * 65535 seconds are clamped to 65535 seconds.
+         */
+        std::optional<std::chrono::seconds> send_wait_timeout = std::chrono::seconds{5};
 
         // LRU
         /// Purge least-recently-used connections when full
@@ -135,7 +145,12 @@ public:
         // SO_LINGER
         /// Enable SO_LINGER on sockets
         bool enable_so_linger = false;
-        /// Linger timeout
+        /**
+         * @brief Linger timeout.
+         *
+         * A negative value is rejected with idfxx::errc::invalid_arg. A value longer than 32767
+         * seconds (about 9.1 hours) is shortened to 32767 seconds.
+         */
         std::chrono::seconds linger_timeout{0};
 
         // Keep-alive
@@ -145,21 +160,33 @@ public:
          * @brief Keep-alive idle time before the first probe, or std::nullopt to let the driver
          * choose.
          *
-         * A value of zero or less is rejected with idfxx::errc::invalid_arg.
+         * A value of zero or less is rejected with idfxx::errc::invalid_arg. The idle time plus the
+         * count times the interval is limited to `UINT32_MAX` milliseconds (about 49.7 days). A
+         * longer combination is shortened. The idle time is kept. The count is reduced first, then
+         * the interval. For a setting that is std::nullopt, the combination uses the driver's
+         * value, which can also be reduced.
          */
         std::optional<std::chrono::seconds> keep_alive_idle = std::nullopt;
         /**
          * @brief Keep-alive probe interval, or std::nullopt to let the driver choose.
          *
-         * A value of zero or less is rejected with idfxx::errc::invalid_arg.
+         * A value of zero or less is rejected with idfxx::errc::invalid_arg. The idle time plus the
+         * count times the interval is limited to `UINT32_MAX` milliseconds (about 49.7 days). A
+         * longer combination is shortened. The idle time is kept. The count is reduced first, then
+         * the interval. For a setting that is std::nullopt, the combination uses the driver's
+         * value, which can also be reduced.
          */
         std::optional<std::chrono::seconds> keep_alive_interval = std::nullopt;
         /**
          * @brief Keep-alive probe count, or std::nullopt to let the driver choose.
          *
-         * A value of zero or less is rejected with idfxx::errc::invalid_arg.
+         * A value of zero is rejected with idfxx::errc::invalid_arg. The idle time plus the count
+         * times the interval is limited to `UINT32_MAX` milliseconds (about 49.7 days). A longer
+         * combination is shortened. The idle time is kept. The count is reduced first, then the
+         * interval. For a setting that is std::nullopt, the combination uses the driver's value,
+         * which can also be reduced.
          */
-        std::optional<int> keep_alive_count = std::nullopt;
+        std::optional<uint32_t> keep_alive_count = std::nullopt;
 
         // URI matching
         /// @brief Enable wildcard URI matching.

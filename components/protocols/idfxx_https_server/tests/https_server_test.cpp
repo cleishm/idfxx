@@ -325,6 +325,8 @@ TEST_CASE("https server config defaults", "[idfxx][https]") {
     ssl_server::config cfg{};
     TEST_ASSERT_EQUAL(CONFIG_HTTPD_MAX_REQ_HDR_LEN, cfg.max_req_hdr_len);
     TEST_ASSERT_EQUAL(CONFIG_HTTPD_MAX_URI_LEN, cfg.max_uri_len);
+    TEST_ASSERT_TRUE(cfg.recv_wait_timeout == std::chrono::seconds{5});
+    TEST_ASSERT_TRUE(cfg.send_wait_timeout == std::chrono::seconds{5});
     TEST_ASSERT_FALSE(cfg.keep_alive_idle.has_value());
     TEST_ASSERT_FALSE(cfg.keep_alive_interval.has_value());
     TEST_ASSERT_FALSE(cfg.keep_alive_count.has_value());
@@ -355,6 +357,29 @@ TEST_CASE("https server rejects a zero max_uri_len", "[idfxx][https]") {
     });
     TEST_ASSERT_FALSE(srv.has_value());
     TEST_ASSERT_TRUE(srv.error() == idfxx::errc::invalid_arg);
+}
+
+TEST_CASE("https server rejects zero socket timeouts", "[idfxx][https]") {
+    ensure_event_loop();
+    auto recv = ssl_server::make({
+        .server_port = alloc_test_port(),
+        .ctrl_port = alloc_ctrl_port(),
+        .recv_wait_timeout = std::chrono::seconds{0},
+        .server_cert = test_server_cert,
+        .private_key = test_server_key,
+    });
+    TEST_ASSERT_FALSE(recv.has_value());
+    TEST_ASSERT_TRUE(recv.error() == idfxx::errc::invalid_arg);
+
+    auto send = ssl_server::make({
+        .server_port = alloc_test_port(),
+        .ctrl_port = alloc_ctrl_port(),
+        .send_wait_timeout = std::chrono::seconds{0},
+        .server_cert = test_server_cert,
+        .private_key = test_server_key,
+    });
+    TEST_ASSERT_FALSE(send.has_value());
+    TEST_ASSERT_TRUE(send.error() == idfxx::errc::invalid_arg);
 }
 
 TEST_CASE("https server rejects a zero keep_alive_count", "[idfxx][https]") {

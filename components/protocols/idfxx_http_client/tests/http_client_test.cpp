@@ -17,7 +17,10 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <esp_http_client.h>
 #include <esp_idf_version.h>
+#include <limits>
+#include <lwip/sockets.h>
 #include <span>
 #include <string>
 #include <string_view>
@@ -179,6 +182,10 @@ TEST_CASE("http client make rejects out-of-range config values", "[idfxx][http]"
     auto defaults = client::make({.url = "http://127.0.0.1/"});
     TEST_ASSERT_TRUE(defaults.has_value());
 
+    auto zero_port = client::make({.url = "http://127.0.0.1/", .port = 0});
+    TEST_ASSERT_FALSE(zero_port.has_value());
+    TEST_ASSERT_TRUE(zero_port.error() == idfxx::errc::invalid_arg);
+
     auto zero_timeout = client::make({.url = "http://127.0.0.1/", .timeout = std::chrono::milliseconds(0)});
     TEST_ASSERT_FALSE(zero_timeout.has_value());
     TEST_ASSERT_TRUE(zero_timeout.error() == idfxx::errc::invalid_arg);
@@ -193,6 +200,10 @@ TEST_CASE("http client make rejects out-of-range config values", "[idfxx][http]"
 
     auto no_retries = client::make({.url = "http://127.0.0.1/", .max_authorization_retries = 0});
     TEST_ASSERT_TRUE(no_retries.has_value());
+
+    auto zero_keep_alive_count = client::make({.url = "http://127.0.0.1/", .keep_alive_count = 0});
+    TEST_ASSERT_FALSE(zero_keep_alive_count.has_value());
+    TEST_ASSERT_TRUE(zero_keep_alive_count.error() == idfxx::errc::invalid_arg);
 }
 
 TEST_CASE("http client get_header returns request headers set with set_header", "[idfxx][http]") {
@@ -272,6 +283,58 @@ std::string loopback_url(const net::listener& srv) {
 }
 
 } // namespace
+
+// esp_http_client_get_socket() is in ESP-IDF 5.5.3 and later.
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 3)
+TEST_CASE("http client clamps huge keep-alive times", "[idfxx][http]") {
+    test::ensure_event_loop();
+    auto srv = make_loopback_server();
+    // The keep-alive count is not set. The driver's count is reduced too. The idle time is kept, so
+    // the interval is shortened.
+    auto c = client::make({
+        .url = loopback_url(srv),
+        .keep_alive_enable = true,
+        .keep_alive_idle = std::chrono::seconds::max(),
+        .keep_alive_interval = std::chrono::seconds::max(),
+    });
+    TEST_ASSERT_TRUE(c.has_value());
+    TEST_ASSERT_TRUE(c->try_open().has_value());
+    auto conn = srv.try_accept();
+    TEST_ASSERT_TRUE(conn.has_value());
+
+    int fd = esp_http_client_get_socket(c->idf_handle());
+    TEST_ASSERT_TRUE(fd >= 0);
+    auto k = test::read_keep_alive(fd);
+    test::assert_keep_alive_fits(k);
+    TEST_ASSERT_EQUAL_INT(test::max_keep_alive_seconds - 1, k.idle);
+    TEST_ASSERT_EQUAL_INT(1, k.interval);
+    TEST_ASSERT_EQUAL_INT(1, k.count);
+}
+
+TEST_CASE("http client reduces a huge keep-alive count to fit", "[idfxx][http]") {
+    test::ensure_event_loop();
+    auto srv = make_loopback_server();
+    auto c = client::make({
+        .url = loopback_url(srv),
+        .keep_alive_enable = true,
+        .keep_alive_idle = std::chrono::seconds{1},
+        .keep_alive_interval = std::chrono::seconds{2},
+        .keep_alive_count = std::numeric_limits<uint32_t>::max(),
+    });
+    TEST_ASSERT_TRUE(c.has_value());
+    TEST_ASSERT_TRUE(c->try_open().has_value());
+    auto conn = srv.try_accept();
+    TEST_ASSERT_TRUE(conn.has_value());
+
+    int fd = esp_http_client_get_socket(c->idf_handle());
+    TEST_ASSERT_TRUE(fd >= 0);
+    auto k = test::read_keep_alive(fd);
+    test::assert_keep_alive_fits(k);
+    TEST_ASSERT_EQUAL_INT(1, k.idle);
+    TEST_ASSERT_EQUAL_INT(2, k.interval);
+    TEST_ASSERT_EQUAL_INT(2147483, k.count);
+}
+#endif
 
 TEST_CASE("http client try_read reports body timeout as eagain and early close as connection_closed", "[idfxx][http]") {
     test::ensure_event_loop();
@@ -495,6 +558,7 @@ static void complete_exchange(client& c, net::stream_socket& conn) {
     TEST_ASSERT_TRUE(length.has_value());
     TEST_ASSERT_EQUAL(2, static_cast<int>(*length));
     TEST_ASSERT_EQUAL(200, c.status_code());
+    TEST_ASSERT_TRUE(c.status() == status_code::ok);
 
     std::string body;
     std::array<char, 16> buf;

@@ -31,7 +31,7 @@ Add to your project's `idf_component.yml`:
 ```yaml
 dependencies:
   idfxx_http_client:
-    version: "^3.0.0"
+    version: "^4.0.0"
 ```
 
 Or add `idfxx_http_client` to the `REQUIRES` list in your component's `CMakeLists.txt`.
@@ -225,7 +225,8 @@ idfxx::log::info("HTTP", "Status: {}", c.status_code());
 - `close()` / `try_close()` - Close connection
 
 **Response:**
-- `status_code()` - HTTP status code
+- `status()` - HTTP status code as an `idfxx::http::status_code`
+- `status_code()` - HTTP status code as a number
 - `content_length()` - Response content length
 - `is_chunked_response()` - Check chunked encoding
 - `get_response_header(key)` - Get response header (returns `std::optional`). Requires
@@ -265,8 +266,9 @@ idfxx::log::info("HTTP", "Status: {}", c.status_code());
   - `redirect_downgrade` - Redirect from HTTPS to a non-HTTPS URL was blocked (ESP-IDF 6.0+)
   - `header_too_long` - A request header does not fit in the transmit buffer (ESP-IDF 6.0+)
 - **Configuration errors**: creating a client fails with `idfxx::errc::invalid_arg` when an optional
-  `config` setting is given an out-of-range value: a `port`, `timeout`, buffer size, redirect count
-  or keep-alive setting of 0 or less, an empty `path`, or a negative `max_authorization_retries`
+  `config` setting is given an out-of-range value: a `port` of 0, a `timeout`, buffer size, redirect
+  count or keep-alive time of 0 or less, a `keep_alive_count` of 0, an empty `path`, or a negative
+  `max_authorization_retries`
 - **Dual API Pattern**: `try_*` methods return `idfxx::result<T>`. Throwing methods raise
   `std::system_error` and require `CONFIG_COMPILER_CXX_EXCEPTIONS`
 
@@ -278,6 +280,10 @@ idfxx::log::info("HTTP", "Status: {}", c.status_code());
   by the driver. Set `max_authorization_retries` to 0 to disable authorization retries. To stop
   following redirects, set `disable_auto_redirect`. The client then returns the 3xx response instead
   of failing
+- **Keep-alive limit**: The keep-alive idle time plus the count times the interval is limited to
+  `UINT32_MAX` milliseconds (about 49.7 days). A longer combination is shortened. The idle time is
+  kept. The count is reduced first, then the interval. For a setting that is `std::nullopt`, the
+  combination uses the driver's value, which can also be reduced
 - **Certificate lifetime**: TLS certificate strings are copied internally, and the copies are kept
   for the client's lifetime
 - **POST field ownership**: `set_post_field()` copies the data internally since ESP-IDF stores only

@@ -716,7 +716,7 @@ result<void> server::try_on_error(error_status status, error_handler_type handle
         auto trampoline = [](httpd_req_t* req, httpd_err_code_t code) -> esp_err_t {
             request r{req};
             // Only codes that map from httpd_err_code_t are produced, so this always holds a value
-            auto status = error_status::from(from_httpd_err_code(code));
+            auto status = error_status::make(from_httpd_err_code(code));
             // On failure the request is marked to close the connection
             (void)_handle_error(r, *status);
             return r._close_connection ? ESP_FAIL : ESP_OK;
@@ -1113,7 +1113,7 @@ result<void> request::try_send_error(status_code code, std::string_view message)
     // httpd reads the message as a C string
     std::string msg_str{message};
     esp_err_t err;
-    if (auto status = error_status::from(code)) {
+    if (auto status = error_status::make(code)) {
         // Without a message, httpd sends its default text for the code
         err = httpd_resp_send_err(
             _req, to_httpd_err_code(*status), message.empty() ? nullptr : msg_str.c_str()
