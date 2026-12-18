@@ -10,10 +10,10 @@ dependencies:
     public: true
     override_path: ../../core/idfxx_core
   cleishm/idfxx_lcd:
-    version: "^4.0.2"
+    version: "^5.0.0"
     public: true
     override_path: ../../displays/idfxx_lcd
   cleishm/idfxx_panel_io:
-    version: "^3.0.2"
+    version: "^4.0.0"
     public: true
     override_path: ../../displays/idfxx_panel_io
