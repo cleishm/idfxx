@@ -19,7 +19,7 @@ interfaces.
 
 - ESP-IDF 5.5 or later
 - C++23 compiler support
-- Components: `idfxx_core`, `idfxx_gpio`, `quanta` (plus ESP-IDF `esp_driver_rmt`)
+- Components: `idfxx_core`, `idfxx_gpio`, `idfxx_rmt`, `quanta`
 
 ## Installation
 

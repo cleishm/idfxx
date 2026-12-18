@@ -17,8 +17,8 @@
  * peripheral, so it does not bit-bang the line or depend on interrupt
  * latency. It then decodes the frame and verifies its checksum.
  *
- * Depends on @ref idfxx_core for error handling and @ref idfxx_gpio for pin
- * configuration.
+ * Depends on @ref idfxx_core for error handling, @ref idfxx_gpio for pin
+ * configuration and @ref idfxx_rmt for frame capture.
  * @{
  */
 
