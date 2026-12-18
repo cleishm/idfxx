@@ -311,10 +311,11 @@ TEST_CASE("netconn: datagram_channel local/peer endpoint accessors", "[net]") {
 TEST_CASE("netconn: huge receive timeouts are clamped", "[net]") {
     auto c = netconn::stream_channel::make();
     TEST_ASSERT_TRUE(c.has_value());
+    static_assert(std::is_same_v<decltype(c->get_recv_timeout()), std::chrono::milliseconds>);
     c->set_recv_timeout(std::chrono::hours::max());
-    TEST_ASSERT_EQUAL_INT(INT32_MAX, c->get_recv_timeout());
+    TEST_ASSERT_TRUE(c->get_recv_timeout() == std::chrono::milliseconds(INT32_MAX));
     c->set_recv_timeout(std::chrono::duration<double>(1e300));
-    TEST_ASSERT_EQUAL_INT(INT32_MAX, c->get_recv_timeout());
+    TEST_ASSERT_TRUE(c->get_recv_timeout() == std::chrono::milliseconds(INT32_MAX));
     c->set_recv_timeout(std::chrono::microseconds(1500));
-    TEST_ASSERT_EQUAL_INT(2, c->get_recv_timeout());
+    TEST_ASSERT_TRUE(c->get_recv_timeout() == std::chrono::milliseconds(2));
 }

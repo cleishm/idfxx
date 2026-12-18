@@ -50,6 +50,8 @@ static_assert(std::is_move_assignable_v<partition::mmap_handle>);
 static_assert(app_ota(0) == partition::subtype::app_ota_0);
 static_assert(app_ota(1) == partition::subtype::app_ota_1);
 static_assert(app_ota(15) == partition::subtype::app_ota_15);
+// The slot index is a uint8_t
+static_assert(std::is_same_v<decltype(app_ota), enum partition::subtype(uint8_t)>);
 
 // =============================================================================
 // Runtime tests (Unity TEST_CASE)

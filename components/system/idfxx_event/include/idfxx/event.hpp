@@ -400,10 +400,11 @@ public:
      * The task automatically dispatches events from the queue.
      *
      * @param task Configuration for the dedicated dispatch task.
-     * @param queue_size Maximum number of events in the queue.
+     * @param queue_size Maximum number of events in the queue. Must be at most `INT32_MAX`.
      *
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
-     * @throws std::system_error on failure.
+     * @throws std::system_error with idfxx::errc::invalid_arg if @p queue_size is larger than
+     *         `INT32_MAX`, or with the error from ESP-IDF on another failure.
      */
     [[nodiscard]] explicit event_loop(task_config task, size_t queue_size = 32);
 #endif
@@ -414,8 +415,9 @@ public:
      * The task automatically dispatches events from the queue.
      *
      * @param task Configuration for the dedicated dispatch task.
-     * @param queue_size Maximum number of events in the queue.
+     * @param queue_size Maximum number of events in the queue. Must be at most `INT32_MAX`.
      * @return An event loop with automatic dispatch, or an error.
+     * @retval invalid_arg @p queue_size is larger than `INT32_MAX`.
      */
     [[nodiscard]] static result<event_loop> make(task_config task, size_t queue_size = 32);
 
@@ -936,10 +938,11 @@ public:
      *
      * Events must be dispatched manually via run().
      *
-     * @param queue_size Maximum number of events in the queue.
+     * @param queue_size Maximum number of events in the queue. Must be at most `INT32_MAX`.
      *
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
-     * @throws std::system_error on failure.
+     * @throws std::system_error with idfxx::errc::invalid_arg if @p queue_size is larger than
+     *         `INT32_MAX`, or with the error from ESP-IDF on another failure.
      */
     [[nodiscard]] explicit user_event_loop(size_t queue_size);
 #endif
@@ -949,8 +952,9 @@ public:
      *
      * Events must be dispatched manually via try_run().
      *
-     * @param queue_size Maximum number of events in the queue.
+     * @param queue_size Maximum number of events in the queue. Must be at most `INT32_MAX`.
      * @return A user event loop with manual dispatch support, or an error.
+     * @retval invalid_arg @p queue_size is larger than `INT32_MAX`.
      */
     [[nodiscard]] static result<user_event_loop> make(size_t queue_size = 32);
 

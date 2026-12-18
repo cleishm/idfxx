@@ -44,7 +44,7 @@ Add to your project's `idf_component.yml`:
 ```yaml
 dependencies:
   idfxx_core:
-    version: "^1.3.0"
+    version: "^2.0.0"
 ```
 
 Or add `idfxx_core` to the `REQUIRES` list in your component's `CMakeLists.txt`.
@@ -430,6 +430,17 @@ be moved out with `std::move(cfg.callback).get()`.
 - `restart()` - Restarts the chip
 - `register_shutdown_handler()` / `try_register_shutdown_handler()` - Register shutdown callbacks
 - `unregister_shutdown_handler()` / `try_unregister_shutdown_handler()` - Remove shutdown callbacks
+
+### CPU and Task Priority (`<idfxx/cpu>`)
+
+- `core_id` - Enum for the CPU cores of the chip (`core_0`, and `core_1` on dual-core chips)
+- `task_priority` - A FreeRTOS task priority, from 0 to `configMAX_PRIORITIES - 1`. A constant
+  converts implicitly (`.priority = 5`), and the compiler rejects a constant that is too large
+- `task_priority::make(value)` - Makes a priority from a value that is known only when the code
+  runs. Returns `invalid_arg` if the value is larger than the highest priority
+- `task_priority::min()` - The lowest priority (0, the priority of the idle task)
+- `task_priority::max()` - The highest priority
+- `value()` - The priority level
 
 ### Application Info (`<idfxx/app>`)
 

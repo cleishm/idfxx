@@ -279,6 +279,11 @@ static csi_config from_idf_csi_config(const wifi_csi_config_t& c) {
     cfg.dump_ack_en = c.dump_ack_en;
     return cfg;
 }
+
+// The driver documents a shift of 0 to 15 bits and does not check it.
+static bool csi_config_in_range(const csi_config& cfg) {
+    return cfg.shift <= 15;
+}
 #elif SOC_WIFI_MAC_VERSION_NUM == 3
 static wifi_csi_config_t to_idf_csi_config(const csi_config& cfg) {
     wifi_csi_config_t c{};
@@ -317,6 +322,12 @@ static csi_config from_idf_csi_config(const wifi_csi_config_t& c) {
     cfg.lltf_bit_mode = c.lltf_bit_mode;
     return cfg;
 }
+
+// The driver stores the numeric fields in narrow bit-fields without checking them. The scale field
+// has 4 bits, but the driver documents only the values 0 to 8.
+static bool csi_config_in_range(const csi_config& cfg) {
+    return from_idf_csi_config(to_idf_csi_config(cfg)) == cfg && cfg.val_scale_cfg <= 8;
+}
 #else
 static wifi_csi_config_t to_idf_csi_config(const csi_config& cfg) {
     wifi_csi_config_t c{};
@@ -348,6 +359,11 @@ static csi_config from_idf_csi_config(const wifi_csi_config_t& c) {
     cfg.val_scale_cfg = c.val_scale_cfg;
     cfg.dump_ack_en = c.dump_ack_en;
     return cfg;
+}
+
+// The driver stores the numeric fields in narrow bit-fields without checking them.
+static bool csi_config_in_range(const csi_config& cfg) {
+    return from_idf_csi_config(to_idf_csi_config(cfg)) == cfg;
 }
 #endif
 
@@ -394,7 +410,7 @@ static ap_config from_idf_ap_config(const wifi_ap_config_t& a) {
     cfg.password = field_string(a.password);
     cfg.channel = a.channel;
     cfg.authmode = static_cast<auth_mode>(a.authmode);
-    cfg.ssid_hidden = a.ssid_hidden;
+    cfg.ssid_hidden = a.ssid_hidden != 0;
     cfg.max_connection = a.max_connection;
     cfg.beacon_interval = a.beacon_interval;
     cfg.pairwise_cipher = static_cast<cipher_type>(a.pairwise_cipher);
@@ -1425,6 +1441,9 @@ result<void> try_set_csi(bool en) {
 }
 
 result<void> try_set_csi_config(const csi_config& cfg) {
+    if (!csi_config_in_range(cfg)) {
+        return error(idfxx::errc::invalid_arg);
+    }
     auto c = to_idf_csi_config(cfg);
     return check(esp_wifi_set_csi_config(&c), "Failed to set CSI config");
 }
@@ -1490,18 +1509,17 @@ static idfxx::chrono::picoseconds to_picoseconds(uint64_t ps) {
     return idfxx::chrono::picoseconds{static_cast<int64_t>(ps)};
 }
 
-result<std::vector<ftm_report_entry>> try_ftm_get_report(size_t max_entries) {
+result<std::vector<ftm_report_entry>> try_ftm_get_report(uint8_t max_entries) {
     std::vector<wifi_ftm_report_entry_t> idf_entries(max_entries);
-    uint8_t num_entries = static_cast<uint8_t>(max_entries);
-    auto err = esp_wifi_ftm_get_report(idf_entries.data(), num_entries);
+    auto err = esp_wifi_ftm_get_report(idf_entries.data(), max_entries);
     if (err != ESP_OK) {
         ESP_LOGD(TAG, "Failed to get FTM report: %s", esp_err_to_name(err));
         return wifi_error(err);
     }
 
     std::vector<ftm_report_entry> entries;
-    entries.reserve(num_entries);
-    for (uint8_t i = 0; i < num_entries; ++i) {
+    entries.reserve(max_entries);
+    for (uint8_t i = 0; i < max_entries; ++i) {
         ftm_report_entry entry;
         entry.dlog_token = idf_entries[i].dlog_token;
         entry.rssi = quanta::electro::dbm{idf_entries[i].rssi};

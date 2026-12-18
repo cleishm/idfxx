@@ -30,7 +30,7 @@ Add to your project's `idf_component.yml`:
 ```yaml
 dependencies:
   idfxx_lcd:
-    version: "^4.0.0"
+    version: "^5.0.0"
 ```
 
 Or add `idfxx_lcd` to the `REQUIRES` list in your component's `CMakeLists.txt`.
@@ -123,6 +123,8 @@ Concrete drivers (e.g. `idfxx_lcd_ili9341`, `idfxx_lcd_ssd1306`) inherit from `p
   exactly `(x_end - x_start) * (y_end - y_start) * native_bits_per_pixel() / 8` bytes
 - `native_bits_per_pixel()` - Size of a pixel in the panel's native format (e.g. 24 for an ILI9341
   configured for 18 bpp)
+- `max_coordinate()` - Largest coordinate that a region can end at (`INT_MAX`). A write or draw
+  whose region ends past it fails with `errc::invalid_arg`
 - `invert_color(invert)` / `try_invert_color(invert)` - Invert display colors
 - `swap_xy(swap)` / `try_swap_xy(swap)` - Swap X and Y axes
 - `axes_swapped()` - Whether the axes are currently swapped by a successful `swap_xy`

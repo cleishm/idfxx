@@ -28,6 +28,10 @@ static_assert(std::is_move_assignable_v<stream_socket>);
 static_assert(!std::is_copy_constructible_v<listener>);
 static_assert(std::is_move_constructible_v<listener>);
 
+// The backlog takes the same type as netconn::listener's
+static_assert(std::is_same_v<decltype(listener::config::backlog), uint8_t>);
+static_assert(std::is_same_v<decltype(listener::default_backlog), const uint8_t>);
+
 // A socket wait has no limit only for the timeout that a timeout of portMAX_DELAY - 1 ticks or
 // longer converts to. A shorter timeout that is longer than one select() call waits in slices.
 namespace {

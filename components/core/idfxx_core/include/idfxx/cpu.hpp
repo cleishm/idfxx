@@ -15,6 +15,9 @@
 
 #include "sdkconfig.h"
 
+#include <idfxx/error>
+
+#include <freertos/FreeRTOS.h>
 #include <soc/soc_caps.h>
 #include <string>
 
@@ -66,50 +69,91 @@ enum class core_id : unsigned int {
 
 /**
  * @headerfile <idfxx/cpu>
- * @brief Type-safe wrapper for FreeRTOS task priority values.
+ * @brief A FreeRTOS task priority.
  *
- * Wraps an unsigned integer priority level with implicit conversion from
- * unsigned int, so designated initializers like `.priority = 5` work
- * without change.
+ * A priority is a level from 0 (the lowest) to @ref max. The highest level is
+ * `configMAX_PRIORITIES - 1`.
+ *
+ * A priority from a constant is checked when the code is compiled. The constructor is implicit, so
+ * that a designated initializer such as `.priority = 5` takes a constant. A priority from a value
+ * that is known only when the code runs is made with @ref make.
  *
  * @code
- * // Direct construction
- * task_priority p{10};
- *
- * // Implicit conversion from unsigned int
- * task_priority p = 5;
- *
- * // Access raw value for FreeRTOS APIs
- * vTaskPrioritySet(handle, p.value());
+ * task::config cfg{.name = "worker", .priority = 5}; // checked when the code is compiled
+ * task_priority p = 3;                                // checked when the code is compiled
+ * auto r = task_priority::make(level);                // checked when the code runs
+ * auto lowest = task_priority::min();
+ * auto highest = task_priority::max();
  * @endcode
  */
 class task_priority {
 public:
-    /** @brief Default constructor. Initializes to priority 0 (idle). */
-    constexpr task_priority() noexcept
-        : _value(0) {}
+    /** @brief Creates priority 0, the lowest priority. */
+    constexpr task_priority() noexcept = default;
 
     /**
-     * @brief Constructs from an unsigned integer value.
+     * @brief Creates a priority from a constant level.
      *
-     * Non-explicit to allow implicit conversion in designated initializers.
+     * The compiler rejects a level that is larger than `max().value()`.
+     *
+     * @param value The priority level. Must be a constant expression.
+     */
+    consteval task_priority(unsigned int value)
+        : _value(value) {
+        if (value > _max_value) {
+            _priority_exceeds_max(); // not constexpr: a level that is too large does not compile
+        }
+    }
+
+    /**
+     * @brief Creates a priority from a level.
      *
      * @param value The priority level.
+     * @return The priority, or an error.
+     * @retval idfxx::errc::invalid_arg The level is larger than `max().value()`.
      */
-    constexpr task_priority(unsigned int value) noexcept
-        : _value(value) {}
+    [[nodiscard]] static constexpr result<task_priority> make(unsigned int value) noexcept {
+        if (value > _max_value) {
+            return error(errc::invalid_arg);
+        }
+        task_priority p;
+        p._value = value;
+        return p;
+    }
 
     /**
-     * @brief Returns the raw priority value.
-     * @return The priority as an unsigned integer.
+     * @brief Returns the lowest priority.
+     * @return The priority with level 0, which is the priority of the idle task.
+     */
+    [[nodiscard]] static constexpr task_priority min() noexcept { return task_priority{}; }
+
+    /**
+     * @brief Returns the highest priority.
+     * @return The priority with level `configMAX_PRIORITIES - 1`.
+     */
+    [[nodiscard]] static constexpr task_priority max() noexcept {
+        return task_priority{_max_value};
+    }
+
+    /**
+     * @brief Returns the priority level.
+     * @return The priority level, from 0 to `max().value()`.
      */
     [[nodiscard]] constexpr unsigned int value() const noexcept { return _value; }
 
-    /** @brief Default three-way comparison. */
+    /**
+     * @brief Compares two priorities.
+     * @return The ordering of the two priority levels.
+     */
     [[nodiscard]] constexpr auto operator<=>(const task_priority&) const noexcept = default;
 
 private:
-    unsigned int _value;
+    /// @cond INTERNAL
+    static constexpr unsigned int _max_value = configMAX_PRIORITIES - 1;
+    static void _priority_exceeds_max();
+    /// @endcond
+
+    unsigned int _value = 0;
 };
 
 /**

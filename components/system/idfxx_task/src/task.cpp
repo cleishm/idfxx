@@ -18,22 +18,21 @@ namespace idfxx {
 
 namespace {
 
-bool valid_priority(task_priority priority) noexcept {
-    return priority.value() < static_cast<unsigned int>(configMAX_PRIORITIES);
-}
-
-// FreeRTOS asserts on an out-of-range priority or core instead of reporting an error. It also
-// sets up a stack that is too small without checking its size. On ESP-IDF, stack_size and
-// configMINIMAL_STACK_SIZE are both in bytes.
+// FreeRTOS asserts on an out-of-range core instead of reporting an error. It also sets up a stack
+// that is too small without checking its size. On ESP-IDF, stack_size and configMINIMAL_STACK_SIZE
+// are both in bytes. The priority needs no check, because a task_priority is never larger than
+// task_priority::max().
 bool valid_config(const task::config& cfg) noexcept {
-    if (!valid_priority(cfg.priority)) {
-        return false;
-    }
     if (cfg.stack_size < static_cast<size_t>(configMINIMAL_STACK_SIZE)) {
         return false;
     }
     auto cores = static_cast<unsigned int>(configNUMBER_OF_CORES);
     return !cfg.core_affinity || std::to_underlying(*cfg.core_affinity) < cores;
+}
+
+task_priority to_priority(UBaseType_t priority) noexcept {
+    // FreeRTOS never reports a priority above the maximum.
+    return *task_priority::make(priority);
 }
 
 } // namespace
@@ -236,16 +235,16 @@ bool task::_is_running() const noexcept {
         _context->state.load(std::memory_order_acquire) == context::state_t::running;
 }
 
-task_priority task::priority() const noexcept {
+std::optional<task_priority> task::priority() const noexcept {
     if (!_is_running()) {
-        return 0;
+        return std::nullopt;
     }
-    return uxTaskPriorityGet(_handle);
+    return to_priority(uxTaskPriorityGet(_handle));
 }
 
-size_t task::stack_high_water_mark() const noexcept {
+std::optional<size_t> task::stack_high_water_mark() const noexcept {
     if (!_is_running()) {
-        return 0;
+        return std::nullopt;
     }
     return static_cast<size_t>(uxTaskGetStackHighWaterMark(_handle)) * sizeof(StackType_t);
 }
@@ -286,9 +285,6 @@ result<void> task::try_resume() {
 }
 
 result<void> task::try_set_priority(task_priority new_priority) {
-    if (!valid_priority(new_priority)) {
-        return error(idfxx::errc::invalid_arg);
-    }
     if (!_is_running()) {
         return error(idfxx::errc::invalid_state);
     }
@@ -410,19 +406,23 @@ void task::self::suspend() noexcept {
 }
 
 task_priority task::self::priority() const noexcept {
-    return uxTaskPriorityGet(nullptr);
+    return to_priority(uxTaskPriorityGet(nullptr));
+}
+
+task_priority task::current_priority() noexcept {
+    return to_priority(uxTaskPriorityGet(nullptr));
+}
+
+void task::set_current_priority(task_priority new_priority) noexcept {
+    vTaskPrioritySet(nullptr, static_cast<UBaseType_t>(new_priority.value()));
 }
 
 size_t task::self::stack_high_water_mark() const noexcept {
     return static_cast<size_t>(uxTaskGetStackHighWaterMark(nullptr)) * sizeof(StackType_t);
 }
 
-result<void> task::self::try_set_priority(task_priority new_priority) {
-    if (!valid_priority(new_priority)) {
-        return error(idfxx::errc::invalid_arg);
-    }
-    vTaskPrioritySet(nullptr, static_cast<UBaseType_t>(new_priority.value()));
-    return {};
+void task::self::set_priority(task_priority new_priority) noexcept {
+    set_current_priority(new_priority);
 }
 
 std::string_view task::self::name() const {

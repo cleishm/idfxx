@@ -11,6 +11,7 @@
 #include <unity.h>
 
 #include <array>
+#include <climits>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -85,13 +86,30 @@ static_assert(!std::is_convertible_v<const buffer<>&, view<rgb888>>);
 static_assert(!std::is_convertible_v<buffer<>&&, view<rgb888>>);
 static_assert(std::is_convertible_v<buffer<>&&, view<const rgb888>>);
 
-// rect has a signed origin, and both rect and size compare by value.
-static_assert(std::is_signed_v<decltype(rect::x)>);
-static_assert(std::is_signed_v<decltype(rect::y)>);
+// rect has a signed int origin, like idfxx_gfx coordinates, and both rect and size compare by
+// value.
+static_assert(std::same_as<decltype(rect::x), int>);
+static_assert(std::same_as<decltype(rect::y), int>);
 static_assert(rect{} == rect{0, 0, 0, 0});
 static_assert(rect{-1, 2, 3, 4} == rect{-1, 2, 3, 4});
 static_assert(rect{-1, 2, 3, 4} != rect{1, 2, 3, 4});
 static_assert(rect{-1, 2, 3, 4} != rect{-1, 2, 3, 5});
+// right() and bottom() are the column and the row just after the rectangle, as signed values.
+static_assert(std::same_as<decltype(rect{}.right()), int>);
+static_assert(std::same_as<decltype(rect{}.bottom()), int>);
+static_assert(rect{2, 3, 10, 4}.right() == 12);
+static_assert(rect{2, 3, 10, 4}.bottom() == 7);
+static_assert(rect{-5, -3, 10, 4}.right() == 5);
+static_assert(rect{-5, -3, 10, 4}.bottom() == 1);
+static_assert(rect{-5, -7, 2, 4}.right() == -3);
+static_assert(rect{-5, -7, 2, 4}.bottom() == -3);
+static_assert(rect{4, 6, 0, 0}.right() == 4);
+static_assert(rect{4, 6, 0, 0}.bottom() == 6);
+// A size above INT_MAX is valid when the result fits in an int.
+static_assert(rect{-5, 0, size_t{INT_MAX} + 3, 0}.right() == INT_MAX - 2);
+static_assert(rect{0, -5, 0, size_t{INT_MAX} + 3}.bottom() == INT_MAX - 2);
+static_assert(noexcept(rect{}.right()));
+static_assert(noexcept(rect{}.bottom()));
 static_assert(size{3, 4} == size{3, 4});
 static_assert(size{3, 4} != size{4, 3});
 

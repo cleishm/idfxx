@@ -522,11 +522,11 @@ private:
  * @headerfile <idfxx/partition>
  * @brief Computes an OTA app subtype from a slot index.
  *
- * @param i OTA slot index (0-15).
+ * @param i OTA slot index, in range [0, 15].
  *
  * @return The corresponding app OTA subtype.
  */
-[[nodiscard]] constexpr enum partition::subtype app_ota(unsigned i) {
+[[nodiscard]] constexpr enum partition::subtype app_ota(uint8_t i) {
     assert(i <= 15);
     return static_cast<enum partition::subtype>(0x10 + i);
 }

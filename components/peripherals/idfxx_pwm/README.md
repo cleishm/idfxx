@@ -25,7 +25,7 @@ Add to your project's `idf_component.yml`:
 ```yaml
 dependencies:
   idfxx_pwm:
-    version: "^3.0.0"
+    version: "^4.0.0"
 ```
 
 Or add `idfxx_pwm` to the `REQUIRES` list in your component's `CMakeLists.txt`.
@@ -90,7 +90,7 @@ led->try_set_duty(0.5f);
 | `period()` | Get the PWM period as a `std::chrono::nanoseconds` |
 | `tick_period()` | Get the duration of a single tick |
 | `resolution_bits()` | Get the configured resolution (0 if not configured) |
-| `ticks_max()` | Get the maximum duty value (1 << resolution) |
+| `max_ticks()` | Get the maximum duty value (1 << resolution) |
 | `pause()` / `resume()` / `reset()` | Timer counter control |
 
 ### Output (RAII)
@@ -99,11 +99,11 @@ led->try_set_duty(0.5f);
 |--------|-------------|
 | `set_duty(ratio)` | Set PWM duty as a ratio 0.0-1.0 (thread-safe) |
 | `duty()` | Read current duty as a ratio 0.0-1.0 |
-| `set_duty_ticks(ticks)` | Set PWM duty in ticks (0 to ticks_max()) |
+| `set_duty_ticks(ticks)` | Set PWM duty in ticks (0 to max_ticks()) |
 | `duty_ticks()` | Read current duty in ticks |
 | `set_pulse_width(duration)` | Set PWM duty as a pulse width duration |
 | `pulse_width()` | Read current pulse width as `std::chrono::nanoseconds` |
-| `ticks_max()` | Maximum duty ticks for the configured resolution |
+| `max_ticks()` | Maximum duty ticks for the configured resolution |
 | `stop(level)` | Stop output and set idle level |
 | `release()` | Release ownership without stopping (PWM continues) |
 | `fade_to(target, duration)` | Fade to a duty ratio (requires fade service) |

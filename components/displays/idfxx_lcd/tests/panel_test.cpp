@@ -11,6 +11,7 @@
 #include "unity.h"
 
 #include <array>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -21,6 +22,11 @@
 using namespace idfxx::lcd;
 using idfxx_lcd_test::assert_error;
 using idfxx_lcd_test::recording_panel;
+
+// The largest coordinate that ESP-IDF takes
+constexpr size_t int_max = panel::max_coordinate();
+static_assert(panel::max_coordinate() == INT_MAX);
+static_assert(noexcept(panel::max_coordinate()));
 
 TEST_CASE("panel draw_bitmap passes exactly sized data to the driver", "[idfxx][lcd]") {
     // 4x2 pixels at 16 bpp: 16 bytes.
@@ -90,9 +96,10 @@ TEST_CASE("panel draw_bitmap rejects an invalid region", "[idfxx][lcd]") {
     recording_panel display(16);
     std::array<uint8_t, 2> pixel{};
 
-    // Negative start coordinates.
-    assert_error(display.try_draw_bitmap(-1, 0, 0, 1, pixel), idfxx::errc::invalid_arg);
-    assert_error(display.try_draw_bitmap(0, -1, 1, 0, pixel), idfxx::errc::invalid_arg);
+    // End coordinates above INT_MAX, which ESP-IDF cannot take. The data is the region's size.
+    assert_error(display.try_draw_bitmap(int_max, 0, int_max + 1, 1, pixel), idfxx::errc::invalid_arg);
+    assert_error(display.try_draw_bitmap(0, int_max, 1, int_max + 1, pixel), idfxx::errc::invalid_arg);
+    assert_error(display.try_draw_bitmap(0, 0, SIZE_MAX, 1, pixel), idfxx::errc::invalid_arg);
 
     // Empty and inverted regions.
     assert_error(display.try_draw_bitmap(3, 0, 3, 1, pixel), idfxx::errc::invalid_arg);
@@ -103,6 +110,52 @@ TEST_CASE("panel draw_bitmap rejects an invalid region", "[idfxx][lcd]") {
     // The region is checked before the data size.
     assert_error(display.try_draw_bitmap(4, 0, 3, 1, idfxx::byte_view{}), idfxx::errc::invalid_arg);
     TEST_ASSERT_EQUAL(0, display.draws.size());
+
+    // A region that ends at INT_MAX is accepted.
+    TEST_ASSERT_TRUE(display.try_draw_bitmap(int_max - 1, int_max - 1, int_max, int_max, pixel).has_value());
+    TEST_ASSERT_EQUAL(1, display.draws.size());
+    TEST_ASSERT_EQUAL_UINT32(INT_MAX, display.draws[0].x_end);
+    TEST_ASSERT_EQUAL_UINT32(INT_MAX, display.draws[0].y_end);
+}
+
+TEST_CASE("panel write rejects an origin above INT_MAX", "[idfxx][lcd]") {
+    auto color_fb = rgb565_framebuffer::make(16, 8);
+    TEST_ASSERT_TRUE(color_fb.has_value());
+    auto mono_fb = mono_framebuffer::make(16, 8);
+    TEST_ASSERT_TRUE(mono_fb.has_value());
+
+    // Each origin, plus the region, wraps around to a small coordinate in size_t.
+    recording_panel color(16);
+    assert_error(color.try_write_region(*color_fb, 4, 0, 8, 8, SIZE_MAX - 3, 0), idfxx::errc::invalid_arg);
+    assert_error(color.try_write_region(*color_fb, 0, 4, 16, 8, 0, SIZE_MAX - 3), idfxx::errc::invalid_arg);
+    assert_error(color.try_write(*color_fb, int_max + 1, 0), idfxx::errc::invalid_arg);
+    TEST_ASSERT_EQUAL(0, color.draws.size());
+
+    recording_panel mono(1);
+    assert_error(mono.try_write_region(*mono_fb, 4, 0, 8, 8, SIZE_MAX - 3, 0), idfxx::errc::invalid_arg);
+    assert_error(mono.try_write(*mono_fb, 0, SIZE_MAX - 7), idfxx::errc::invalid_arg);
+    TEST_ASSERT_EQUAL(0, mono.draws.size());
+}
+
+TEST_CASE("panel write rejects a region that ends past INT_MAX", "[idfxx][lcd]") {
+    // Each origin is at or below INT_MAX, but the region ends past it. Nothing is drawn.
+    auto narrow_fb = rgb565_framebuffer::make(4, 4);
+    TEST_ASSERT_TRUE(narrow_fb.has_value());
+    auto color_fb = rgb565_framebuffer::make(16, 4);
+    TEST_ASSERT_TRUE(color_fb.has_value());
+    auto mono_fb = mono_framebuffer::make(16, 16);
+    TEST_ASSERT_TRUE(mono_fb.has_value());
+
+    recording_panel color(16);
+    assert_error(color.try_write(*narrow_fb, int_max - 1, 0), idfxx::errc::invalid_arg);
+    // Rows are drawn one at a time, so the first rows would end at or before INT_MAX
+    assert_error(color.try_write_region(*color_fb, 4, 0, 8, 4, 0, int_max - 2), idfxx::errc::invalid_arg);
+    TEST_ASSERT_EQUAL(0, color.draws.size());
+
+    recording_panel mono(1);
+    // Pages are drawn one at a time, so the first page would end at or before INT_MAX
+    assert_error(mono.try_write_region(*mono_fb, 4, 0, 8, 16, 0, int_max - 15), idfxx::errc::invalid_arg);
+    TEST_ASSERT_EQUAL(0, mono.draws.size());
 }
 
 TEST_CASE("panel write rejects a framebuffer in another format", "[idfxx][lcd]") {

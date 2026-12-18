@@ -1,4 +1,4 @@
-version: "3.0.2"
+version: "4.0.0"
 description: "SSD1306 monochrome OLED panel driver (128x64 / 128x32)"
 url: "https://github.com/cleishm/idfxx/tree/main/components/displays/idfxx_lcd_ssd1306"
 repository: "https://github.com/cleishm/idfxx.git"

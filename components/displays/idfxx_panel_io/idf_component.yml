@@ -1,4 +1,4 @@
-version: "3.0.2"
+version: "4.0.0"
 description: "Panel I/O interface for SPI- and I2C-connected displays"
 url: "https://github.com/cleishm/idfxx/tree/main/components/displays/idfxx_panel_io"
 repository: "https://github.com/cleishm/idfxx.git"

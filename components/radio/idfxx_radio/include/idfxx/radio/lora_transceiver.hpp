@@ -116,7 +116,10 @@ public:
      * with @ref modulation and @ref packet_params. The result therefore always
      * matches the parameters that the radio is configured with.
      *
-     * @param payload_length Number of payload bytes that the packet carries.
+     * @param payload_length Number of payload bytes that the packet carries. A length
+     *                       above @ref max_payload_length gives the air time that
+     *                       such a packet would take, although a transceiver cannot
+     *                       send it.
      * @return The packet's time-on-air.
      *
      * @code
@@ -688,7 +691,16 @@ public:
      * @retval timeout The transmit did not complete in time.
      */
     [[nodiscard]] result<void> try_transmit(byte_view data) {
-        return try_transmit(data, time_on_air(data.size()) + transmit_timeout_margin);
+        auto f = try_start_transmit(data);
+        if (!f) {
+            return error(f.error());
+        }
+        return _await(
+            *f,
+            idfxx::chrono::detail::timeout_milliseconds(
+                time_on_air(data.size()) + transmit_timeout_margin
+            )
+        );
     }
 
     /**

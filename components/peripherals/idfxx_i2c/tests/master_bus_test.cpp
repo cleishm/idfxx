@@ -25,6 +25,7 @@
 #include <type_traits>
 #include <unity.h>
 #include <utility>
+#include <vector>
 
 using namespace idfxx::i2c;
 using namespace quanta::frequency_literals;
@@ -95,6 +96,12 @@ template<typename B>
 concept has_wait_all_done = requires(B& b) { b.wait_all_done(std::chrono::milliseconds(10)); };
 static_assert(!has_try_wait_all_done<master_bus>);
 static_assert(!has_wait_all_done<master_bus>);
+
+// scan_devices returns addresses of the same type that the other address parameters take
+static_assert(std::is_same_v<decltype(std::declval<const master_bus&>().scan_devices()), std::vector<uint16_t>>);
+static_assert(std::is_same_v<
+              decltype(std::declval<const master_bus&>().scan_devices(std::chrono::milliseconds(10))),
+              std::vector<uint16_t>>);
 
 // =============================================================================
 // Runtime tests (Unity TEST_CASE)

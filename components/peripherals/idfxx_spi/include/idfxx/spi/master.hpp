@@ -480,8 +480,9 @@ public:
         idfxx::gpio cs = gpio::nc();
         /// Device capability flags.
         idfxx::flags<device_flags> flags = {};
-        /// Transaction queue depth for async API.
-        int queue_size = 1;
+        /// Transaction queue depth for the async API, at least 1. A value of 0 is rejected with
+        /// `errc::invalid_arg` when the device is created.
+        uint16_t queue_size = 1;
     };
 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
@@ -495,7 +496,8 @@ public:
      * @param cfg Device configuration.
      *
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
-     * @throws std::system_error on failure.
+     * @throws std::system_error on failure. The error is `errc::invalid_arg` when
+     *         `cfg.duty_cycle_pos` or `cfg.queue_size` is 0.
      *
      * @code
      * spi::master_device device(bus, {
@@ -518,6 +520,7 @@ public:
      * @param cfg Device configuration.
      *
      * @return The new master_device, or an error.
+     * @retval invalid_arg `cfg.duty_cycle_pos` or `cfg.queue_size` is 0.
      *
      * @code
      * auto device = spi::master_device::make(bus, {

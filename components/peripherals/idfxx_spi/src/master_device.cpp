@@ -103,6 +103,9 @@ static result<spi_device_handle_t> add_device(master_bus& bus, const master_devi
     if (cfg.duty_cycle_pos == 0) {
         return error(errc::invalid_arg);
     }
+    if (cfg.queue_size == 0) {
+        return error(errc::invalid_arg);
+    }
 
     spi_device_interface_config_t dev_config{
         .command_bits = cfg.command_bits,
@@ -118,7 +121,7 @@ static result<spi_device_handle_t> add_device(master_bus& bus, const master_devi
         .sample_point = {},
         .spics_io_num = cfg.cs.idf_num(),
         .flags = to_underlying(cfg.flags),
-        .queue_size = cfg.queue_size,
+        .queue_size = static_cast<int>(cfg.queue_size),
         .pre_cb = nullptr,
         .post_cb = nullptr,
     };
@@ -138,7 +141,7 @@ master_device::master_device(master_bus& bus, const config& cfg)
     : master_device(
           &bus,
           unwrap(add_device(bus, cfg)),
-          static_cast<size_t>(cfg.queue_size),
+          cfg.queue_size,
           cfg.flags.contains(device_flags::halfduplex)
       ) {}
 #endif
@@ -146,10 +149,7 @@ master_device::master_device(master_bus& bus, const config& cfg)
 result<master_device> master_device::make(master_bus& bus, const config& cfg) {
     return add_device(bus, cfg).transform([&](auto handle) {
         return master_device(
-            &bus,
-            handle,
-            static_cast<size_t>(cfg.queue_size),
-            cfg.flags.contains(device_flags::halfduplex)
+            &bus, handle, cfg.queue_size, cfg.flags.contains(device_flags::halfduplex)
         );
     });
 }

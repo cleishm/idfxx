@@ -257,26 +257,12 @@ public:
          */
         [[nodiscard]] task_priority priority() const noexcept;
 
-#ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
         /**
          * @brief Changes the current task priority.
          *
-         * @param new_priority The new priority level. Must be less than `configMAX_PRIORITIES`.
-         * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
-         * @throws std::system_error with idfxx::errc::invalid_arg if @p new_priority is not
-         *         less than `configMAX_PRIORITIES`.
+         * @param new_priority The new priority level.
          */
-        void set_priority(task_priority new_priority) { unwrap(try_set_priority(new_priority)); }
-#endif
-
-        /**
-         * @brief Changes the current task priority.
-         *
-         * @param new_priority The new priority level. Must be less than `configMAX_PRIORITIES`.
-         * @return Success, or an error.
-         * @retval invalid_arg @p new_priority is not less than `configMAX_PRIORITIES`.
-         */
-        [[nodiscard]] result<void> try_set_priority(task_priority new_priority);
+        void set_priority(task_priority new_priority) noexcept;
 
         /**
          * @brief Returns the minimum free stack space (in bytes) since the task started.
@@ -337,8 +323,8 @@ public:
      * @headerfile <idfxx/task>
      * @brief Task configuration parameters.
      *
-     * Creating a task with a @ref stack_size, @ref priority or @ref core_affinity outside its
-     * valid range fails with idfxx::errc::invalid_arg.
+     * Creating a task with a @ref stack_size or @ref core_affinity outside its valid range fails
+     * with idfxx::errc::invalid_arg.
      */
     struct config {
         /// Task name (max 16 chars)
@@ -346,7 +332,7 @@ public:
         /// Stack size in bytes. Must be at least `configMINIMAL_STACK_SIZE`, which grows with
         /// CONFIG_FREERTOS_IDLE_TASK_STACKSIZE
         size_t stack_size = 4096;
-        /// Task priority, from 0 (lowest) to `configMAX_PRIORITIES - 1`
+        /// Task priority, from 0 (lowest) to `task_priority::max()`
         task_priority priority = 5;
         /// Core pin (nullopt = any core). `core_1` is invalid when CONFIG_FREERTOS_UNICORE is set
         std::optional<core_id> core_affinity = std::nullopt;
@@ -466,9 +452,10 @@ public:
     /**
      * @brief Returns the current task priority.
      *
-     * @return The task priority, or 0 if the task has been detached or completed.
+     * @return The task priority, or std::nullopt if the task has been
+     *         detached or has completed.
      */
-    [[nodiscard]] task_priority priority() const noexcept;
+    [[nodiscard]] std::optional<task_priority> priority() const noexcept;
 
     /**
      * @brief Returns the minimum free stack space (in bytes) since the task started.
@@ -476,10 +463,10 @@ public:
      * This is useful for tuning stack sizes. A value approaching zero indicates
      * potential stack overflow.
      *
-     * @return The minimum free stack space in bytes, or 0 if the task has been
-     *         detached or completed.
+     * @return The minimum free stack space in bytes, or std::nullopt if the
+     *         task has been detached or has completed.
      */
-    [[nodiscard]] size_t stack_high_water_mark() const noexcept;
+    [[nodiscard]] std::optional<size_t> stack_high_water_mark() const noexcept;
 
     /**
      * @brief Checks if the task function has returned.
@@ -629,11 +616,10 @@ public:
     /**
      * @brief Changes the task priority.
      *
-     * @param new_priority The new priority level. Must be less than `configMAX_PRIORITIES`.
+     * @param new_priority The new priority level.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
-     * @throws std::system_error with idfxx::errc::invalid_arg if @p new_priority is not less
-     *         than `configMAX_PRIORITIES`, or with idfxx::errc::invalid_state if the task has
-     *         been detached or completed.
+     * @throws std::system_error with idfxx::errc::invalid_state if the task has been detached or
+     *         completed.
      */
     void set_priority(task_priority new_priority) { unwrap(try_set_priority(new_priority)); }
 #endif
@@ -641,9 +627,8 @@ public:
     /**
      * @brief Changes the task priority.
      *
-     * @param new_priority The new priority level. Must be less than `configMAX_PRIORITIES`.
+     * @param new_priority The new priority level.
      * @return Success, or an error.
-     * @retval invalid_arg @p new_priority is not less than `configMAX_PRIORITIES`.
      * @retval invalid_state The task has been detached or completed.
      */
     [[nodiscard]] result<void> try_set_priority(task_priority new_priority);
@@ -865,6 +850,20 @@ public:
      * @return The current task's name.
      */
     [[nodiscard]] static std::string_view current_name() { return pcTaskGetName(nullptr); }
+
+    /**
+     * @brief Returns the priority of the currently executing task.
+     *
+     * @return The current task's priority.
+     */
+    [[nodiscard]] static task_priority current_priority() noexcept;
+
+    /**
+     * @brief Changes the priority of the currently executing task.
+     *
+     * @param new_priority The new priority level.
+     */
+    static void set_current_priority(task_priority new_priority) noexcept;
 
 private:
     static void trampoline(void* arg);

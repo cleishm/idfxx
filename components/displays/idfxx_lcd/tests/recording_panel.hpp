@@ -29,10 +29,10 @@ public:
         : idfxx::lcd::panel(width, height, bits_per_pixel) {}
 
     struct draw {
-        int x_start;
-        int y_start;
-        int x_end;
-        int y_end;
+        size_t x_start;
+        size_t y_start;
+        size_t x_end;
+        size_t y_end;
         const void* data;
         size_t size;
     };
@@ -45,7 +45,7 @@ private:
     [[nodiscard]] esp_lcd_panel_handle_t do_idf_handle() const override { return nullptr; }
 
     [[nodiscard]] idfxx::result<void> do_draw_bitmap(
-        int x_start, int y_start, int x_end, int y_end, idfxx::byte_view color_data
+        size_t x_start, size_t y_start, size_t x_end, size_t y_end, idfxx::byte_view color_data
     ) override {
         draws.push_back({x_start, y_start, x_end, y_end, color_data.data(), color_data.size()});
         return {};

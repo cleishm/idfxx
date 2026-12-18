@@ -1001,10 +1001,32 @@ struct point {
  * area that it is placed on.
  */
 struct rect {
-    int32_t x = 0;     ///< Column of the left edge.
-    int32_t y = 0;     ///< Row of the top edge.
+    int x = 0;         ///< Column of the left edge.
+    int y = 0;         ///< Row of the top edge.
     size_t width = 0;  ///< Width in pixels.
     size_t height = 0; ///< Height in pixels.
+
+    /**
+     * @brief Returns the column just after the right edge.
+     *
+     * The result must fit in an `int`.
+     *
+     * @return `x + width`.
+     */
+    [[nodiscard]] constexpr int right() const noexcept {
+        return static_cast<int>(x + static_cast<int64_t>(width));
+    }
+
+    /**
+     * @brief Returns the row just after the bottom edge.
+     *
+     * The result must fit in an `int`.
+     *
+     * @return `y + height`.
+     */
+    [[nodiscard]] constexpr int bottom() const noexcept {
+        return static_cast<int>(y + static_cast<int64_t>(height));
+    }
 
     /**
      * @brief Compares two rectangles.

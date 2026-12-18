@@ -75,13 +75,11 @@ static void show_in_rectangle(epaper::panel& panel, std::span<const uint8_t> jpe
         where,
         [&](epaper::gray4_framebuffer& band, size_t x, size_t y) {
             idfxx::gfx::canvas canvas(band, x, y, panel.width(), panel.height());
-            canvas.fill_rect(
-                frame.x, frame.y + frame.height - 20, frame.width, 20, epaper::gray4::white
-            );
+            canvas.fill_rect(frame.x, frame.bottom() - 20, frame.width, 20, epaper::gray4::white);
             canvas.draw_text(
                 idfxx::font::spleen_8x16,
                 frame.x + 4,
-                frame.y + frame.height - 18,
+                frame.bottom() - 18,
                 "idfxx",
                 epaper::gray4::black
             );

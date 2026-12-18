@@ -1349,14 +1349,14 @@ TEST_CASE("epaper write_image with fill_to_alignment lands the picture exactly o
     const auto picture = source();
     for (const auto& kind : all_panels()) {
         // The picture starts one past the alignment, and ends before the next one.
-        const int32_t x = static_cast<int32_t>(kind.alignment) + 1;
+        const int x = static_cast<int>(kind.alignment) + 1;
         const size_t left = kind.alignment;
         const size_t right = (x + w + kind.alignment - 1) / kind.alignment * kind.alignment;
         const library_place place{
             .how = library_place::stretch,
             .width = static_cast<uint16_t>(right - left),
             .height = h,
-            .dst_x = x - static_cast<int32_t>(left),
+            .dst_x = x - static_cast<int>(left),
             .dst_y = 0,
             .dst_w = w,
             .dst_h = h,

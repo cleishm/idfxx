@@ -105,14 +105,19 @@ esp_lcd_panel_handle_t ssd1306::do_idf_handle() const {
     return _handle;
 }
 
-result<void>
-ssd1306::do_draw_bitmap(int x_start, int y_start, int x_end, int y_end, byte_view color_data) {
+result<void> ssd1306::do_draw_bitmap(
+    size_t x_start,
+    size_t y_start,
+    size_t x_end,
+    size_t y_end,
+    byte_view color_data
+) {
     // The controller addresses whole 8-pixel pages along y. Swapping the axes
     // moves the pages to x. A region that splits a page would be addressed
     // incorrectly.
     const bool swapped = axes_swapped();
-    const int page_start = swapped ? x_start : y_start;
-    const int page_end = swapped ? x_end : y_end;
+    const size_t page_start = swapped ? x_start : y_start;
+    const size_t page_end = swapped ? x_end : y_end;
     if (page_start % 8 != 0 || page_end % 8 != 0) {
         return error(errc::invalid_arg);
     }

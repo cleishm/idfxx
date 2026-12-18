@@ -380,7 +380,7 @@ public:
      *
      * @return Addresses of responding devices.
      */
-    [[nodiscard]] std::vector<uint8_t> scan_devices() const {
+    [[nodiscard]] std::vector<uint16_t> scan_devices() const {
         return scan_devices(DEFAULT_TIMEOUT);
     }
 
@@ -397,7 +397,7 @@ public:
      * @return Addresses of responding devices.
      */
     template<typename Rep, typename Period>
-    [[nodiscard]] std::vector<uint8_t>
+    [[nodiscard]] std::vector<uint16_t>
     scan_devices(const std::chrono::duration<Rep, Period>& timeout) const {
         return _scan_devices(idfxx::detail::delay_microseconds(timeout));
     }
@@ -503,7 +503,7 @@ private:
 
     // The timeout is for each probe. It is not negative, and it is at most
     // chrono::detail::max_timeout, which means no limit.
-    [[nodiscard]] std::vector<uint8_t> _scan_devices(std::chrono::microseconds timeout) const;
+    [[nodiscard]] std::vector<uint16_t> _scan_devices(std::chrono::microseconds timeout) const;
     [[nodiscard]] result<void>
     _probe(uint16_t address, std::chrono::steady_clock::time_point deadline) const;
 
@@ -579,7 +579,7 @@ decode_register_value(std::span<const uint8_t, sizeof(T)> in, std::endian order)
  * execute_operations() and change_address(). probe() documents its own codes.
  * - `idfxx::errc::invalid_response`: the device didn't acknowledge, the
  *   transfer timed out on the bus (including clock stretching beyond
- *   config::scl_wait_us), or it didn't finish within the caller's timeout.
+ *   config::scl_wait), or it didn't finish within the caller's timeout.
  *   The driver can't tell these apart. They are reported the same way on
  *   every supported ESP-IDF version. For long transfers, raise the timeout.
  * - `idfxx::errc::timeout`: the call timed out while it waited for the bus,
@@ -612,9 +612,12 @@ public:
         /// Per-device SCL speed, or std::nullopt to use the bus frequency. An explicit speed of 0
         /// Hz or less is rejected with `errc::invalid_arg` when the device is created.
         std::optional<quanta::frequency::hertz> scl_speed = std::nullopt;
-        /// SCL wait time in microseconds, or std::nullopt to let the driver choose. An explicit
-        /// value of 0 is rejected with `errc::invalid_arg` when the device is created.
-        std::optional<uint32_t> scl_wait_us = std::nullopt;
+        /// Longest time that the device can stretch the clock (hold SCL low) during a transfer, or
+        /// std::nullopt to let the driver choose. An explicit time of 0 or less is rejected with
+        /// `errc::invalid_arg` when the device is created. A time longer than the hardware supports
+        /// is shortened to the longest time that it supports. The driver then logs a warning at
+        /// the first transfer.
+        std::optional<std::chrono::microseconds> scl_wait = std::nullopt;
 #if SOC_I2C_SUPPORT_10BIT_ADDR
         bool addr_10bit = false; ///< Use 10-bit addressing mode instead of 7-bit.
 #endif
@@ -677,8 +680,8 @@ public:
      * @param cfg     Device configuration.
      *
      * @return The new master_device, or an error.
-     * @retval idfxx::errc::invalid_arg config::scl_speed is 0 Hz or less, config::scl_wait_us is 0,
-     * or the driver rejected the configuration.
+     * @retval idfxx::errc::invalid_arg config::scl_speed is 0 Hz or less, config::scl_wait is 0
+     * or less, or the driver rejected the configuration.
      *
      * @code
      * auto device = idfxx::i2c::master_device::make(bus, 0x3C, {

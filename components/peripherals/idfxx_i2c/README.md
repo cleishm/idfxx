@@ -35,7 +35,7 @@ Add to your project's `idf_component.yml`:
 ```yaml
 dependencies:
   idfxx_i2c:
-    version: "^3.0.0"
+    version: "^4.0.0"
 ```
 
 Or add `idfxx_i2c` to the `REQUIRES` list in your component's `CMakeLists.txt`.
@@ -160,10 +160,10 @@ idfxx::i2c::master_bus bus(
 );
 
 // Scan for devices on the bus
-std::vector<uint8_t> devices = bus.scan_devices();
+std::vector<uint16_t> devices = bus.scan_devices();
 
 idfxx::log::info("I2C", "Found {} device(s):", devices.size());
-for (uint8_t addr : devices) {
+for (uint16_t addr : devices) {
     idfxx::log::info("I2C", "  - 0x{:02X}", addr);
 }
 ```
@@ -290,7 +290,7 @@ The timeout covers both the wait for the bus lock and the transfer itself:
 - `make(port, sda, scl, frequency)` - Convenience factory with defaults
 
 **Operations:**
-- `scan_devices([timeout])` - Scan for devices
+- `scan_devices([timeout])` - Scan for devices and return their addresses (`std::vector<uint16_t>`)
 - `probe(address, [timeout])` / `try_probe(address, [timeout])` - Probe specific address
 - `lock()`, `try_lock()`, `try_lock_for(timeout)`, `try_lock_until(deadline)`, `unlock()` - Thread
   synchronization
@@ -352,7 +352,7 @@ the exception-based methods).
 
 **Transfers** (`transmit`, `receive`, register methods, `execute_operations`, `change_address`):
 - `idfxx::errc::invalid_response` - The device didn't acknowledge (NACK), the transfer timed out on
-  the bus (including clock stretching beyond `scl_wait_us`), or it didn't finish within the timeout.
+  the bus (including clock stretching beyond `scl_wait`), or it didn't finish within the timeout.
   The driver can't tell these apart. They are reported the same way on every supported ESP-IDF
   version. For long transfers, raise the timeout.
 - `idfxx::errc::timeout` - The bus could not be acquired within the timeout, or no time was left
@@ -369,7 +369,7 @@ the exception-based methods).
 
 **Construction** (`master_bus`, `master_device`):
 - `idfxx::errc::invalid_arg` - An unconnected SDA/SCL pin, a zero bus frequency, a non-positive
-  `scl_speed`, a zero `scl_wait_us`, or a configuration the driver rejects (pins, interrupt level)
+  `scl_speed` or `scl_wait`, or a configuration the driver rejects (pins, interrupt level)
 - `idfxx::errc::invalid_state` - The port is already in use
 - `idfxx::errc::not_supported` - A setting the target or port doesn't support, such as `allow_pd` or
   an LP I2C clock source

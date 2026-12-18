@@ -76,6 +76,9 @@ static_assert(!std::is_default_constructible_v<panel_io::spi_config>);
 // i2c_config is not default-constructible (device_address, scl_speed and the bit widths must be set)
 static_assert(!std::is_default_constructible_v<panel_io::i2c_config>);
 
+// dc_bit_offset is a bit offset within the control phase, which fits in a uint8_t
+static_assert(std::is_same_v<decltype(panel_io::i2c_config::dc_bit_offset), uint8_t>);
+
 // panel_io is non-copyable
 static_assert(!std::is_copy_constructible_v<panel_io>);
 static_assert(!std::is_copy_assignable_v<panel_io>);

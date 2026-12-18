@@ -95,6 +95,9 @@ static_assert(std::is_base_of_v<panel, ssd1306>);
 // try_set_contrast follows the result-based API convention
 static_assert(std::is_same_v<decltype(std::declval<ssd1306&>().try_set_contrast(uint8_t{})), idfxx::result<void>>);
 
+// The configured height has the type that panel::height() returns.
+static_assert(std::is_same_v<decltype(ssd1306::config::height), decltype(std::declval<const ssd1306&>().height())>);
+
 // =============================================================================
 // Runtime tests (Unity TEST_CASE)
 // =============================================================================

@@ -11,6 +11,16 @@
 
 namespace idfxx::lcd {
 
+namespace {
+
+// ESP-IDF takes int coordinates. origin + end is the last drawn coordinate, so the region must end
+// at or before panel::max_coordinate().
+bool fits_coordinates(size_t origin, size_t end) {
+    return origin <= panel::max_coordinate() && end <= panel::max_coordinate() - origin;
+}
+
+} // namespace
+
 result<void> panel::try_write(const rgb565_framebuffer& fb, size_t x, size_t y) {
     return try_write_region(fb, 0, 0, fb.width(), fb.height(), x, y);
 }
@@ -49,7 +59,8 @@ result<void> panel::try_write_region(
     size_t y
 ) {
     const size_t width = fb.width();
-    if (x_start >= x_end || x_end > width || y_start >= y_end || y_end > fb.height()) {
+    if (x_start >= x_end || x_end > width || y_start >= y_end || y_end > fb.height() ||
+        !fits_coordinates(x, x_end) || !fits_coordinates(y, y_end)) {
         return error(errc::invalid_arg);
     }
     const auto data = fb.data();
@@ -57,19 +68,19 @@ result<void> panel::try_write_region(
         // In the row-major layout a full-width band is contiguous, so a
         // single transfer covers all its rows.
         return try_draw_bitmap(
-            static_cast<int>(x),
-            static_cast<int>(y + y_start),
-            static_cast<int>(x + width),
-            static_cast<int>(y + y_end),
+            x,
+            y + y_start,
+            x + width,
+            y + y_end,
             std::as_bytes(data.subspan(y_start * width, (y_end - y_start) * width))
         );
     }
     for (size_t row = y_start; row < y_end; ++row) {
         auto drawn = try_draw_bitmap(
-            static_cast<int>(x + x_start),
-            static_cast<int>(y + row),
-            static_cast<int>(x + x_end),
-            static_cast<int>(y + row + 1),
+            x + x_start,
+            y + row,
+            x + x_end,
+            y + row + 1,
             std::as_bytes(data.subspan(row * width + x_start, x_end - x_start))
         );
         if (!drawn) {
@@ -89,8 +100,9 @@ result<void> panel::try_write_region(
     size_t y
 ) {
     const size_t width = fb.width();
+    // The pages are drawn whole, so the region ends at the end of the page that holds y_end - 1.
     if (x_start >= x_end || x_end > width || y_start >= y_end || y_end > fb.height() ||
-        y % 8 != 0) {
+        !fits_coordinates(x, x_end) || !fits_coordinates(y, (y_end + 7) / 8 * 8) || y % 8 != 0) {
         return error(errc::invalid_arg);
     }
     if (_bits_per_pixel != 1) {
@@ -107,19 +119,19 @@ result<void> panel::try_write_region(
         // In the page-major layout a full-width band is contiguous, so a
         // single transfer covers all its pages.
         return try_draw_bitmap(
-            static_cast<int>(x),
-            static_cast<int>(y + first_page * 8),
-            static_cast<int>(x + width),
-            static_cast<int>(y + end_page * 8),
+            x,
+            y + first_page * 8,
+            x + width,
+            y + end_page * 8,
             data.subspan(first_page * width, (end_page - first_page) * width)
         );
     }
     for (size_t page = first_page; page < end_page; ++page) {
         auto drawn = try_draw_bitmap(
-            static_cast<int>(x + x_start),
-            static_cast<int>(y + page * 8),
-            static_cast<int>(x + x_end),
-            static_cast<int>(y + (page + 1) * 8),
+            x + x_start,
+            y + page * 8,
+            x + x_end,
+            y + (page + 1) * 8,
             data.subspan(page * width + x_start, x_end - x_start)
         );
         if (!drawn) {
@@ -129,13 +141,20 @@ result<void> panel::try_write_region(
     return {};
 }
 
-result<void>
-panel::try_draw_bitmap(int x_start, int y_start, int x_end, int y_end, byte_view color_data) {
-    if (x_start < 0 || y_start < 0 || x_start >= x_end || y_start >= y_end) {
+result<void> panel::try_draw_bitmap(
+    size_t x_start,
+    size_t y_start,
+    size_t x_end,
+    size_t y_end,
+    byte_view color_data
+) {
+    // ESP-IDF takes int coordinates.
+    if (x_start >= x_end || y_start >= y_end || x_end > max_coordinate() ||
+        y_end > max_coordinate()) {
         return error(errc::invalid_arg);
     }
-    const auto columns = static_cast<size_t>(x_end - x_start);
-    const auto rows = static_cast<size_t>(y_end - y_start);
+    const size_t columns = x_end - x_start;
+    const size_t rows = y_end - y_start;
     // A region too large to compute the size of has more data than any view can hold.
     size_t pixels = 0;
     size_t bits = 0;
@@ -146,14 +165,25 @@ panel::try_draw_bitmap(int x_start, int y_start, int x_end, int y_end, byte_view
     return do_draw_bitmap(x_start, y_start, x_end, y_end, color_data);
 }
 
-result<void>
-panel::do_draw_bitmap(int x_start, int y_start, int x_end, int y_end, byte_view color_data) {
+result<void> panel::do_draw_bitmap(
+    size_t x_start,
+    size_t y_start,
+    size_t x_end,
+    size_t y_end,
+    byte_view color_data
+) {
     auto handle = do_idf_handle();
     if (handle == nullptr) {
         return error(errc::invalid_state);
     }
-    auto drawn =
-        wrap(esp_lcd_panel_draw_bitmap(handle, x_start, y_start, x_end, y_end, color_data.data()));
+    auto drawn = wrap(esp_lcd_panel_draw_bitmap(
+        handle,
+        static_cast<int>(x_start),
+        static_cast<int>(y_start),
+        static_cast<int>(x_end),
+        static_cast<int>(y_end),
+        color_data.data()
+    ));
     if (_queued_io == nullptr) {
         return drawn;
     }

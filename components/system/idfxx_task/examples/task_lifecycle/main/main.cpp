@@ -36,7 +36,7 @@ extern "C" void app_main() {
     );
 
     logger.info("Worker name: {}", worker.name());
-    logger.info("Worker priority: {}", worker.priority());
+    logger.info("Worker priority: {}", *worker.priority());
 
     // --- Notify the worker several times ---
     logger.info("=== Notify ===");
@@ -48,7 +48,7 @@ extern "C" void app_main() {
     // --- Change priority ---
     logger.info("=== Priority Change ===");
     worker.set_priority(10);
-    logger.info("Worker priority after change: {}", worker.priority());
+    logger.info("Worker priority after change: {}", *worker.priority());
 
     // --- Suspend and resume ---
     logger.info("=== Suspend / Resume ===");
@@ -61,7 +61,7 @@ extern "C" void app_main() {
 
     // --- Stack high water mark ---
     logger.info("=== Stack Info ===");
-    logger.info("Worker stack HWM: {}", worker.stack_high_water_mark());
+    logger.info("Worker stack HWM: {}", *worker.stack_high_water_mark());
 
     // --- Request stop and join ---
     logger.info("=== Stop and Join ===");

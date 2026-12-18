@@ -195,7 +195,7 @@ result<std::vector<address>> bus::try_search(size_t max_devices) {
     return devices;
 }
 
-result<std::vector<address>> bus::try_search(uint8_t family_code, size_t max_devices) {
+result<std::vector<address>> bus::try_search_family(uint8_t family_code, size_t max_devices) {
     if (!_mux) {
         return error(errc::invalid_state);
     }

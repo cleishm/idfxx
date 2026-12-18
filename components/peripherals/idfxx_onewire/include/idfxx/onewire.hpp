@@ -532,8 +532,8 @@ public:
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error on bus communication failure.
      */
-    [[nodiscard]] std::vector<address> search(uint8_t family_code, size_t max_devices = 8) {
-        return unwrap(try_search(family_code, max_devices));
+    [[nodiscard]] std::vector<address> search_family(uint8_t family_code, size_t max_devices = 8) {
+        return unwrap(try_search_family(family_code, max_devices));
     }
 #endif
 
@@ -554,7 +554,7 @@ public:
      *         or an error on bus communication failure.
      */
     [[nodiscard]] result<std::vector<address>>
-    try_search(uint8_t family_code, size_t max_devices = 8);
+    try_search_family(uint8_t family_code, size_t max_devices = 8);
 
 private:
     /** @cond INTERNAL */

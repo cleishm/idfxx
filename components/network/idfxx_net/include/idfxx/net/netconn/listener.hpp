@@ -21,6 +21,8 @@
 #include <idfxx/net/netconn/detail/base_channel.hpp>
 #include <idfxx/net/netconn/stream_channel>
 
+#include <cstdint>
+
 namespace idfxx::net::netconn {
 
 /**
@@ -57,7 +59,7 @@ public:
     };
 
     /** @brief Default depth of the pending-connection queue. */
-    static constexpr int default_backlog = 5;
+    static constexpr uint8_t default_backlog = 5;
 
     // ----- construction (unbound) -----
 
@@ -106,12 +108,12 @@ public:
      * Address family is taken from @p bind_addr.
      *
      * @param bind_addr Local endpoint to bind and listen on.
-     * @param backlog   Pending connection queue depth.
+     * @param backlog   Pending connection queue depth, 0 to 255.
      *
      * @note Only available when `CONFIG_COMPILER_CXX_EXCEPTIONS` is enabled.
      * @throws std::system_error on failure.
      */
-    [[nodiscard]] explicit listener(const endpoint& bind_addr, int backlog = default_backlog);
+    [[nodiscard]] explicit listener(const endpoint& bind_addr, uint8_t backlog = default_backlog);
 
     /**
      * @brief Creates a TCP listening netconn bound to all local interfaces on @p port.
@@ -120,12 +122,12 @@ public:
      * when `CONFIG_LWIP_IPV6` is enabled, otherwise IPv4.
      *
      * @param port    Local port to listen on.
-     * @param backlog Pending connection queue depth.
+     * @param backlog Pending connection queue depth, 0 to 255.
      *
      * @note Only available when `CONFIG_COMPILER_CXX_EXCEPTIONS` is enabled.
      * @throws std::system_error on failure.
      */
-    [[nodiscard]] explicit listener(port_number port, int backlog = default_backlog);
+    [[nodiscard]] explicit listener(port_number port, uint8_t backlog = default_backlog);
 #endif
 
     /**
@@ -134,11 +136,11 @@ public:
      * Address family is taken from @p bind_addr.
      *
      * @param bind_addr Local endpoint to bind and listen on.
-     * @param backlog   Pending connection queue depth.
+     * @param backlog   Pending connection queue depth, 0 to 255.
      * @return The bound, listening listener, or an error.
      */
     [[nodiscard]] static result<listener>
-    make(const endpoint& bind_addr, int backlog = default_backlog);
+    make(const endpoint& bind_addr, uint8_t backlog = default_backlog);
 
     /**
      * @brief Creates a TCP listening netconn bound to all local interfaces on @p port.
@@ -147,10 +149,10 @@ public:
      * when `CONFIG_LWIP_IPV6` is enabled, otherwise IPv4.
      *
      * @param port    Local port to listen on.
-     * @param backlog Pending connection queue depth.
+     * @param backlog Pending connection queue depth, 0 to 255.
      * @return The bound, listening listener, or an error.
      */
-    [[nodiscard]] static result<listener> make(port_number port, int backlog = default_backlog);
+    [[nodiscard]] static result<listener> make(port_number port, uint8_t backlog = default_backlog);
 
     // ----- listen / accept -----
 
@@ -158,21 +160,21 @@ public:
     /**
      * @brief Marks the netconn as listening.
      *
-     * @param backlog Pending connection queue depth.
+     * @param backlog Pending connection queue depth, 0 to 255.
      *
      * @note Only available when `CONFIG_COMPILER_CXX_EXCEPTIONS` is enabled.
      * @throws std::system_error on failure.
      */
-    void listen(int backlog = default_backlog) { idfxx::unwrap(try_listen(backlog)); }
+    void listen(uint8_t backlog = default_backlog) { idfxx::unwrap(try_listen(backlog)); }
 #endif
 
     /**
      * @brief Marks the netconn as listening.
      *
-     * @param backlog Pending connection queue depth.
+     * @param backlog Pending connection queue depth, 0 to 255.
      * @return Success, or an error.
      */
-    [[nodiscard]] result<void> try_listen(int backlog = default_backlog);
+    [[nodiscard]] result<void> try_listen(uint8_t backlog = default_backlog);
 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
     /**

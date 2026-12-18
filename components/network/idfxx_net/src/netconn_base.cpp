@@ -145,11 +145,11 @@ void base_channel::_set_recv_timeout(std::chrono::milliseconds t) noexcept {
     );
 }
 
-int base_channel::get_recv_timeout() const noexcept {
+std::chrono::milliseconds base_channel::get_recv_timeout() const noexcept {
     if (_conn == nullptr) {
-        return 0;
+        return std::chrono::milliseconds{0};
     }
-    return netconn_get_recvtimeout(_conn);
+    return std::chrono::milliseconds{netconn_get_recvtimeout(_conn)};
 }
 
 void base_channel::set_non_blocking(bool on) noexcept {

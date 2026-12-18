@@ -3,6 +3,7 @@
 
 #include <idfxx/event>
 
+#include <cstdint>
 #include <esp_log.h>
 #include <map>
 #include <mutex>
@@ -200,6 +201,10 @@ void event_loop::unique_listener_handle::reset() noexcept {
 namespace {
 
 result<esp_event_loop_handle_t> create_loop(size_t queue_size) {
+    // The SDK takes the queue size as an int32_t.
+    if (!std::in_range<int32_t>(queue_size)) {
+        return error(errc::invalid_arg);
+    }
     esp_event_loop_args_t args{
         .queue_size = static_cast<int32_t>(queue_size),
         .task_name = nullptr,
@@ -217,6 +222,10 @@ result<esp_event_loop_handle_t> create_loop(size_t queue_size) {
 
 result<esp_event_loop_handle_t>
 create_loop(const event_loop::task_config& task, size_t queue_size) {
+    // The SDK takes the queue size as an int32_t.
+    if (!std::in_range<int32_t>(queue_size)) {
+        return error(errc::invalid_arg);
+    }
     auto core_id_to_freertos = [](std::optional<core_id> affinity) -> BaseType_t {
         return affinity.has_value() ? static_cast<BaseType_t>(*affinity) : tskNO_AFFINITY;
     };

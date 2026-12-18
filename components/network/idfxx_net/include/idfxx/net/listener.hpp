@@ -22,6 +22,7 @@
 #include <idfxx/net/stream_socket>
 
 #include <chrono>
+#include <cstdint>
 #include <optional>
 #include <string_view>
 
@@ -64,7 +65,7 @@ public:
     };
 
     /** @brief Default depth of the pending-connection queue. */
-    static constexpr int default_backlog = 5;
+    static constexpr uint8_t default_backlog = 5;
 
     /**
      * @headerfile <idfxx/net/listener>
@@ -75,7 +76,7 @@ public:
      */
     struct config {
         address_family family = address_family::ipv4; ///< Address family.
-        int backlog = default_backlog;                ///< Pending connection queue depth.
+        uint8_t backlog = default_backlog;            ///< Pending connection queue depth, 0 to 255.
         /// Allow `bind` to reuse a local address that is still in `TIME_WAIT` after a recent
         /// close. This is typically required for servers that restart on the same port.
         /// Equivalent to the POSIX `SO_REUSEADDR` socket option.

@@ -325,8 +325,8 @@ constexpr std::array<library_grid, 10> library_grids{{
 // A target at each of: inside the screen; hanging over the left and top; hanging
 // over the right and bottom; and hanging over all four sides.
 struct library_placement {
-    int32_t x;
-    int32_t y;
+    int x;
+    int y;
     int32_t extra_w; // screen size minus target size
     int32_t extra_h;
 };
@@ -343,15 +343,15 @@ void check_filter_against_library(filter kernel) {
         const buffer<> src = noise(grid.src_w, grid.src_h);
         const std::array<size, 3> targets{grid.down, grid.up, size{grid.src_w, grid.src_h}};
         const rect half{
-            static_cast<int32_t>(grid.src_w / 4),
-            static_cast<int32_t>(grid.src_h / 4),
+            static_cast<int>(grid.src_w / 4),
+            static_cast<int>(grid.src_h / 4),
             std::max<size_t>(grid.src_w / 2, 1),
             std::max<size_t>(grid.src_h / 2, 1),
         };
         // An off-center crop, narrower than the middle of the image where it can be.
         const rect off_center{
-            static_cast<int32_t>(std::min<size_t>(grid.src_w - 1, 1)),
-            static_cast<int32_t>(grid.src_h / 3),
+            static_cast<int>(std::min<size_t>(grid.src_w - 1, 1)),
+            static_cast<int>(grid.src_h / 3),
             std::max<size_t>(grid.src_w * 2 / 3, 1),
             std::max<size_t>(grid.src_h / 3, 1),
         };
@@ -705,7 +705,7 @@ TEST_CASE("renderer clipping on every side matches the unclipped picture", "[idf
                      window{18, 14, 1, 1},  // one pixel
                  }) {
                 placement clipped = base;
-                clipped.target = rect{-static_cast<int32_t>(win.x), -static_cast<int32_t>(win.y), 19, 15};
+                clipped.target = rect{-static_cast<int>(win.x), -static_cast<int>(win.y), 19, 15};
                 const render_config config{.screen_width = win.w, .screen_height = win.h};
                 auto r = renderer::make(23, 17, orientation::identity, clipped, config);
                 TEST_ASSERT_TRUE(r.has_value());
