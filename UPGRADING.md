@@ -92,6 +92,22 @@ not yet released are under Unreleased.
 
 - `config::height` is `size_t`, the type that `height()` returns. In 3.x, it was `uint32_t`.
 
+### idfxx_log 1.1.0 → 2.0.0
+
+- `buffer_hex()`, `buffer_char()` and `buffer_hex_dump()`, both the free functions and the `logger`
+  members, take the data as an `idfxx::byte_view` or a `std::string_view`. The forms that took a
+  pointer and a `uint16_t` length, and the template for any range of 1-byte elements, are removed.
+  - Replace a pointer and a length with `{ptr, len}`.
+  - Pass a `std::vector<char>`, `std::array<char, N>` or `std::span<char>` as a `std::string_view`,
+    or convert it with `std::as_bytes()`.
+  - A `const char` array, such as a string literal, is read as a C string. Its bytes up to the
+    first null character are logged, and the null character is not. In 1.x, every element of the
+    array was logged, including the terminator.
+  - A `char` array that is not `const` does not compile. Pass it as `{buf, n}` to log `n` bytes, or
+    as `std::string_view{buf}` to read it as a C string. In 1.x, every element of the array was
+    logged.
+- Data longer than 65535 bytes is logged completely. In 1.x, only its first 65535 bytes were logged.
+
 ### idfxx_net 3.0.1 → 4.0.0
 
 - `netconn::listener` takes the backlog as a `uint8_t` in its constructors, `make()`, `listen()` and

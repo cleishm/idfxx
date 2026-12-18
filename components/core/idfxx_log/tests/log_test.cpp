@@ -4,13 +4,23 @@
 // Unit tests for idfxx log
 // Uses ESP-IDF Unity test framework with compile-time static_asserts
 
+#include "qemu_log_cache.hpp"
+#include "test_cleanup.hpp"
+
+#include <idfxx/byte_view>
 #include <idfxx/log>
 #include <unity.h>
 
 #include <array>
+#include <concepts>
+#include <cstdarg>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
 #include <esp_log.h>
 #include <span>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -45,6 +55,70 @@ static_assert(std::is_move_assignable_v<logger>);
 
 // logger is not default constructible
 static_assert(!std::is_default_constructible_v<logger>);
+
+// The buffer functions take bytes as an idfxx::byte_view and text as a std::string_view. Each
+// argument below converts to only one of the two, so each call has exactly one overload to pick.
+template<typename T>
+concept buffer_arg = requires(const logger& lg, const T& data) {
+    buffer_hex(level::info, "t", data);
+    buffer_char(level::info, "t", data);
+    buffer_hex_dump(level::info, "t", data);
+    lg.buffer_hex(level::info, data);
+    lg.buffer_char(level::info, data);
+    lg.buffer_hex_dump(level::info, data);
+};
+
+template<typename P>
+concept buffer_pointer_arg = requires(const logger& lg, P p, std::size_t n) {
+    buffer_hex(level::info, "t", {p, n});
+    buffer_char(level::info, "t", {p, n});
+    buffer_hex_dump(level::info, "t", {p, n});
+    lg.buffer_hex(level::info, {p, n});
+    lg.buffer_char(level::info, {p, n});
+    lg.buffer_hex_dump(level::info, {p, n});
+};
+
+// Bytes go to the byte_view overloads
+static_assert(buffer_arg<std::vector<uint8_t>>);
+static_assert(buffer_arg<std::array<std::byte, 4>>);
+static_assert(buffer_arg<std::span<const uint8_t>>);
+static_assert(buffer_arg<uint8_t[4]>);
+static_assert(buffer_pointer_arg<const void*>);
+static_assert(buffer_pointer_arg<const uint8_t*>);
+static_assert(!std::convertible_to<const std::vector<uint8_t>&, std::string_view>);
+static_assert(!std::convertible_to<const std::array<std::byte, 4>&, std::string_view>);
+static_assert(!std::convertible_to<std::span<const uint8_t>, std::string_view>);
+static_assert(!std::convertible_to<const uint8_t (&)[4], std::string_view>);
+static_assert(!std::constructible_from<std::string_view, const void*, std::size_t>);
+static_assert(!std::constructible_from<std::string_view, const uint8_t*, std::size_t>);
+
+// Text goes to the string_view overloads. A string literal is a const char array.
+static_assert(buffer_arg<char[4]>);
+static_assert(buffer_arg<std::string>);
+static_assert(buffer_arg<std::string_view>);
+static_assert(buffer_pointer_arg<const char*>);
+static_assert(!std::convertible_to<const char (&)[4], idfxx::byte_view>);
+static_assert(!std::convertible_to<const std::string&, idfxx::byte_view>);
+static_assert(!std::constructible_from<idfxx::byte_view, const char*, std::size_t>);
+
+// A char array that is not const often holds binary data. None of the functions takes it, so that it
+// is not read as a C string. Its first n bytes are logged with {buf, n}.
+template<typename T>
+concept mutable_char_array_rejected =
+    !requires(T& d) { buffer_hex(level::info, "t", d); } &&
+    !requires(T& d) { buffer_char(level::info, "t", d); } &&
+    !requires(T& d) { buffer_hex_dump(level::info, "t", d); } &&
+    !requires(const logger& lg, T& d) { lg.buffer_hex(level::info, d); } &&
+    !requires(const logger& lg, T& d) { lg.buffer_char(level::info, d); } &&
+    !requires(const logger& lg, T& d) { lg.buffer_hex_dump(level::info, d); };
+static_assert(mutable_char_array_rejected<char[4]>);
+static_assert(!mutable_char_array_rejected<const char[4]>);
+static_assert(!mutable_char_array_rejected<uint8_t[4]>);
+static_assert(buffer_pointer_arg<char*>);
+
+// Ranges of other element types are neither bytes nor text
+static_assert(!buffer_arg<std::vector<char>>);
+static_assert(!buffer_arg<std::vector<uint16_t>>);
 
 // =============================================================================
 // Runtime tests (Unity TEST_CASE)
@@ -183,30 +257,50 @@ static const uint8_t test_buffer[] = {0x48, 0x65, 0x6C, 0x6C, 0x6F, 0x2C, 0x20, 
                                       0x6F, 0x72, 0x6C, 0x64, 0x21, 0x00, 0xFF, 0x80};
 
 TEST_CASE("free function buffer_hex logs without crashing", "[idfxx][log]") {
-    idfxx::log::buffer_hex(level::info, "test_buf", test_buffer, sizeof(test_buffer));
+    idfxx::log::buffer_hex(level::info, "test_buf", test_buffer);
 }
 
 TEST_CASE("free function buffer_char logs without crashing", "[idfxx][log]") {
-    idfxx::log::buffer_char(level::info, "test_buf", test_buffer, sizeof(test_buffer));
+    idfxx::log::buffer_char(level::info, "test_buf", test_buffer);
 }
 
 TEST_CASE("free function buffer_hex_dump logs without crashing", "[idfxx][log]") {
-    idfxx::log::buffer_hex_dump(level::info, "test_buf", test_buffer, sizeof(test_buffer));
+    idfxx::log::buffer_hex_dump(level::info, "test_buf", test_buffer);
+}
+
+TEST_CASE("free function buffer functions take a pointer and a length", "[idfxx][log]") {
+    const void* p = test_buffer;
+    idfxx::log::buffer_hex(level::info, "test_buf", {p, sizeof(test_buffer)});
+    idfxx::log::buffer_char(level::info, "test_buf", {p, sizeof(test_buffer)});
+    idfxx::log::buffer_hex_dump(level::info, "test_buf", {p, sizeof(test_buffer)});
+}
+
+TEST_CASE("free function buffer functions take text", "[idfxx][log]") {
+    idfxx::log::buffer_hex(level::info, "test_buf", "Hello");
+    idfxx::log::buffer_char(level::info, "test_buf", std::string{"Hello"});
+    idfxx::log::buffer_hex_dump(level::info, "test_buf", std::string_view{"Hello"});
 }
 
 TEST_CASE("logger::buffer_hex logs without crashing", "[idfxx][log]") {
     constexpr logger log{"test_buf_logger"};
-    log.buffer_hex(level::debug, test_buffer, sizeof(test_buffer));
+    log.buffer_hex(level::debug, test_buffer);
 }
 
 TEST_CASE("logger::buffer_char logs without crashing", "[idfxx][log]") {
     constexpr logger log{"test_buf_logger"};
-    log.buffer_char(level::debug, test_buffer, sizeof(test_buffer));
+    log.buffer_char(level::debug, test_buffer);
 }
 
 TEST_CASE("logger::buffer_hex_dump logs without crashing", "[idfxx][log]") {
     constexpr logger log{"test_buf_logger"};
-    log.buffer_hex_dump(level::debug, test_buffer, sizeof(test_buffer));
+    log.buffer_hex_dump(level::debug, test_buffer);
+}
+
+TEST_CASE("logger buffer functions take text", "[idfxx][log]") {
+    constexpr logger log{"test_buf_logger"};
+    log.buffer_hex(level::info, "Hello");
+    log.buffer_char(level::info, std::string{"Hello"});
+    log.buffer_hex_dump(level::info, std::string_view{"Hello"});
 }
 
 // =============================================================================
@@ -262,7 +356,7 @@ TEST_CASE("level formatter handles unknown values", "[idfxx][log]") {
 }
 
 // =============================================================================
-// Range template buffer tests
+// Range buffer tests
 // =============================================================================
 
 TEST_CASE("buffer_hex with vector range", "[idfxx][log]") {
@@ -308,4 +402,102 @@ TEST_CASE("buffer_hex with empty vector", "[idfxx][log]") {
     std::vector<uint8_t> data;
     idfxx::log::buffer_hex(level::info, "test_range", data);
     // Empty buffer should not crash
+}
+
+TEST_CASE("buffer_hex with std::byte array", "[idfxx][log]") {
+    std::array<std::byte, 3> data = {std::byte{0x11}, std::byte{0x22}, std::byte{0x33}};
+    idfxx::log::buffer_hex(level::info, "test_range", data);
+}
+
+// =============================================================================
+// Long buffer tests
+// =============================================================================
+
+namespace {
+
+// 4097 lines of 16 bytes: longer than the 65535 bytes that ESP-IDF's buffer functions take in one
+// call. Every byte is 'x' except the last, which is 'Z'.
+constexpr size_t long_size = 65552;
+constexpr int long_lines = long_size / 16;
+constexpr const char* long_tag = "log_long";
+
+// A vprintf installed in place of the console's. It prints nothing. It counts the printed texts
+// that hold s_line_text, and records whether a printed text holds s_end_text. Log v1 prints a line
+// in one call to the vprintf, and log v2 prints it in three calls, but only one of them holds the
+// line's message.
+vprintf_like_t s_previous_vprintf = nullptr;
+bool s_capturing = false;
+const char* s_line_text = "";
+const char* s_end_text = "";
+int s_line_count = 0;
+bool s_end_seen = false;
+
+int capturing_vprintf(const char* format, va_list args) {
+    char text[192];
+    vsnprintf(text, sizeof(text), format, args);
+    std::string_view printed{text};
+    if (printed.find(s_line_text) != std::string_view::npos) {
+        ++s_line_count;
+    }
+    if (printed.find(s_end_text) != std::string_view::npos) {
+        s_end_seen = true;
+    }
+    return 0;
+}
+
+void stop_capture() {
+    if (s_capturing) {
+        esp_log_set_vprintf(s_previous_vprintf);
+        s_capturing = false;
+    }
+}
+
+// Starts counting the printed lines that hold `line_text`, and looking for `end_text`. Under QEMU,
+// log v2 prints through the installed vprintf only while the flash cache is reported as enabled.
+void start_capture(const char* line_text, const char* end_text) {
+    sink_test::report_cache_enabled_until_test_end();
+    idfxx::test::run_after_each_test(stop_capture);
+    idfxx::log::set_level(long_tag, level::info);
+    s_line_text = line_text;
+    s_end_text = end_text;
+    s_line_count = 0;
+    s_end_seen = false;
+    s_previous_vprintf = esp_log_set_vprintf(capturing_vprintf);
+    s_capturing = true;
+}
+
+std::vector<uint8_t> long_buffer() {
+    std::vector<uint8_t> data(long_size, 'x');
+    data.back() = 'Z';
+    return data;
+}
+
+} // namespace
+
+TEST_CASE("buffer_hex logs every byte of data longer than 65535 bytes", "[idfxx][log]") {
+    auto data = long_buffer();
+    start_capture("78 78", "78 5a");
+    idfxx::log::buffer_hex(level::warn, long_tag, data);
+    stop_capture();
+    TEST_ASSERT_EQUAL_INT32(long_lines, s_line_count);
+    TEST_ASSERT_TRUE(s_end_seen);
+}
+
+TEST_CASE("buffer_char logs every byte of data longer than 65535 bytes", "[idfxx][log]") {
+    auto data = long_buffer();
+    start_capture("xxxx", "xxxZ");
+    const logger long_logger{long_tag};
+    long_logger.buffer_char(level::warn, data);
+    stop_capture();
+    TEST_ASSERT_EQUAL_INT32(long_lines, s_line_count);
+    TEST_ASSERT_TRUE(s_end_seen);
+}
+
+TEST_CASE("buffer_hex_dump logs every byte of data longer than 65535 bytes", "[idfxx][log]") {
+    auto data = long_buffer();
+    start_capture("|xxxx", "xxxZ|");
+    idfxx::log::buffer_hex_dump(level::warn, long_tag, data);
+    stop_capture();
+    TEST_ASSERT_EQUAL_INT32(long_lines, s_line_count);
+    TEST_ASSERT_TRUE(s_end_seen);
 }

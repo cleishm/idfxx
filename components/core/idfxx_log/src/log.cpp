@@ -8,11 +8,34 @@
 
 #include <idfxx/log>
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <esp_log.h>
 #include <esp_log_buffer.h>
 #include <string_view>
 
 namespace idfxx::log {
+
+namespace {
+
+// ESP-IDF's buffer functions take a 16-bit length, so longer data is logged in consecutive parts of
+// this many bytes. The functions print 16 bytes per line, and this size is a multiple of 16, so
+// that the lines are the same as for one call with all of the data.
+constexpr size_t buffer_part_size = 65520;
+static_assert(buffer_part_size <= UINT16_MAX && buffer_part_size % 16 == 0);
+
+using buffer_log_fn = void (*)(const char*, const void*, uint16_t, esp_log_level_t);
+
+void log_buffer_in_parts(buffer_log_fn fn, level lvl, const char* tag, idfxx::byte_view data) {
+    while (!data.empty()) {
+        const size_t part = std::min(data.size(), buffer_part_size);
+        fn(tag, data.data(), static_cast<uint16_t>(part), static_cast<esp_log_level_t>(lvl));
+        data = data.subspan(part);
+    }
+}
+
+} // namespace
 
 void log(level lvl, const char* tag, std::string_view msg) {
     // The sink entry is held while ESP-IDF's log prints the line, so that the wrapper doesn't also
@@ -37,16 +60,16 @@ void set_default_level(level lvl) {
     esp_log_level_set("*", static_cast<esp_log_level_t>(lvl));
 }
 
-void buffer_hex(level lvl, const char* tag, const void* buffer, uint16_t length) {
-    esp_log_buffer_hex_internal(tag, buffer, length, static_cast<esp_log_level_t>(lvl));
+void buffer_hex(level lvl, const char* tag, idfxx::byte_view data) {
+    log_buffer_in_parts(esp_log_buffer_hex_internal, lvl, tag, data);
 }
 
-void buffer_char(level lvl, const char* tag, const void* buffer, uint16_t length) {
-    esp_log_buffer_char_internal(tag, buffer, length, static_cast<esp_log_level_t>(lvl));
+void buffer_char(level lvl, const char* tag, idfxx::byte_view data) {
+    log_buffer_in_parts(esp_log_buffer_char_internal, lvl, tag, data);
 }
 
-void buffer_hex_dump(level lvl, const char* tag, const void* buffer, uint16_t length) {
-    esp_log_buffer_hexdump_internal(tag, buffer, length, static_cast<esp_log_level_t>(lvl));
+void buffer_hex_dump(level lvl, const char* tag, idfxx::byte_view data) {
+    log_buffer_in_parts(esp_log_buffer_hexdump_internal, lvl, tag, data);
 }
 
 void logger::set_level(level lvl) const {
