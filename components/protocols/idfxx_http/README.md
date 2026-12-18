@@ -4,7 +4,7 @@ Common HTTP type definitions for ESP32.
 
 ## Features
 
-- Type-safe enums for HTTP methods, authentication types, and transport types
+- Type-safe enums for HTTP methods, response status codes, authentication types and transport types
 - `to_string()` conversion for all HTTP types
 - `std::formatter` specializations for `std::format` integration (with `CONFIG_IDFXX_STD_FORMAT`)
 
@@ -22,7 +22,7 @@ Add to your project's `idf_component.yml`:
 ```yaml
 dependencies:
   idfxx_http:
-    version: "^1.0.0"
+    version: "^1.1.0"
 ```
 
 Or add `idfxx_http` to the `REQUIRES` list in your component's `CMakeLists.txt`.
@@ -34,6 +34,13 @@ Or add `idfxx_http` to the `REQUIRES` list in your component's `CMakeLists.txt`.
 HTTP request methods: `get`, `post`, `put`, `patch`, `delete_`, `head`, `notify`, `subscribe`,
 `unsubscribe`, `options`, `copy`, `move`, `lock`, `unlock`, `propfind`, `proppatch`, `mkcol`,
 `report`.
+
+### `idfxx::http::status_code`
+
+HTTP response status codes, one value for each code in the IANA HTTP Status Code Registry (except
+the unused 306 and 418). Each value equals its status number and is named after its reason phrase:
+`status_code::ok` is 200 and `status_code::not_found` is 404. Other codes can be formed with
+`static_cast<status_code>(n)`.
 
 ### `idfxx::http::auth_type`
 
@@ -51,6 +58,7 @@ All types support `idfxx::to_string()`:
 #include <idfxx/http/types>
 
 auto s = idfxx::to_string(idfxx::http::method::get); // "GET"
+auto c = idfxx::to_string(idfxx::http::status_code::not_found); // "404 Not Found"
 ```
 
 With `CONFIG_IDFXX_STD_FORMAT` enabled, types also support `std::format`:

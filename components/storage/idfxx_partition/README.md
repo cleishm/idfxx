@@ -29,7 +29,7 @@ Add to your project's `idf_component.yml`:
 ```yaml
 dependencies:
   idfxx_partition:
-    version: "^2.0.0"
+    version: "^3.0.0"
 ```
 
 Or add `idfxx_partition` to the `REQUIRES` list in your component's `CMakeLists.txt`.
@@ -110,7 +110,7 @@ for (const auto& p : parts) {
 auto ota0 = idfxx::partition::find(idfxx::partition::type::app, idfxx::app_ota(0));
 
 // Find all OTA app partitions
-for (unsigned i = 0; i < 16; ++i) {
+for (uint8_t i = 0; i < 16; ++i) {
     auto result = idfxx::partition::try_find(idfxx::partition::type::app, idfxx::app_ota(i));
     if (!result) break;
     // Use partition...

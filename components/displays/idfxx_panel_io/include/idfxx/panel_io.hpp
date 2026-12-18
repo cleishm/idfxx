@@ -26,6 +26,7 @@
 #include <idfxx/required>
 #include <idfxx/spi/master>
 
+#include <cstdint>
 #include <esp_lcd_panel_io.h>
 #include <functional>
 #include <memory>
@@ -128,8 +129,8 @@ public:
         /// Number of bytes into which the panel encodes control information (e.g. D/C selection)
         /// during the control phase
         size_t control_phase_bytes = 0;
-        /// Offset of the D/C selection bit in the control phase
-        unsigned int dc_bit_offset = 0;
+        /// Offset of the D/C selection bit in the control phase, in bits
+        uint8_t dc_bit_offset = 0;
         /// Bit-width of LCD command
         required<int> lcd_cmd_bits;
         /// Bit-width of LCD parameter

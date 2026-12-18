@@ -71,13 +71,9 @@ static void show_in_rectangle(lcd::panel& panel, std::span<const uint8_t> jpeg) 
         WRITE_OPTIONS,
         [&](lcd::rgb565_framebuffer& band, size_t x, size_t y) {
             idfxx::gfx::canvas canvas(band, x, y, panel.display_width(), panel.display_height());
-            canvas.fill_rect(frame.x, frame.y + frame.height - 20, frame.width, 20, {0, 0, 0});
+            canvas.fill_rect(frame.x, frame.bottom() - 20, frame.width, 20, {0, 0, 0});
             canvas.draw_text(
-                idfxx::font::spleen_8x16,
-                frame.x + 4,
-                frame.y + frame.height - 18,
-                "idfxx",
-                {255, 255, 255}
+                idfxx::font::spleen_8x16, frame.x + 4, frame.bottom() - 18, "idfxx", {255, 255, 255}
             );
         }
     );

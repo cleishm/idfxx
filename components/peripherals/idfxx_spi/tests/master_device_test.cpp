@@ -244,6 +244,16 @@ TEST_CASE("master_device::make with zero duty cycle fails", "[idfxx][spi]") {
     TEST_ASSERT_TRUE(device.error() == idfxx::errc::invalid_arg);
 }
 
+TEST_CASE("master_device::make with a zero queue size fails", "[idfxx][spi]") {
+    auto& bus = make_test_bus();
+    auto dev_cfg = default_device_config();
+    dev_cfg.queue_size = 0;
+
+    auto& device = held_device().emplace(master_device::make(bus, dev_cfg));
+    TEST_ASSERT_FALSE(device.has_value());
+    TEST_ASSERT_TRUE(device.error() == idfxx::errc::invalid_arg);
+}
+
 TEST_CASE("master_device actual_frequency returns non-zero", "[idfxx][spi]") {
     auto& bus = make_test_bus();
     auto& device = held_device().emplace(master_device::make(bus, default_device_config()));

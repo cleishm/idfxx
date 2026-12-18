@@ -254,7 +254,7 @@ is noise and no packet follows:
 | `longest_preamble`     | `std::nullopt`                   | Longest preamble, in symbols, of a packet that the node receives. Unset = the preamble length of the packet params. Sets how long `reception_state()` stays at `preamble` without a header. |
 | `warm_start`           | `false`                          | Attach to an already configured chip: no reset pulse, no configuration commands.       |
 | `loop`                 | `nullptr`                        | Event loop to post radio events on. `nullptr` disables event posting.                  |
-| `worker_priority`      | `18`                             | High enough to keep up with PHY events. Must be below `configMAX_PRIORITIES`.          |
+| `worker_priority`      | `18`                             | High enough to keep up with PHY events.                                                |
 | `worker_stack_size`    | `4096`                           | At least `configMINIMAL_STACK_SIZE`.                                                   |
 | `worker_core`          | `std::nullopt`                   | Either core.                                                                           |
 

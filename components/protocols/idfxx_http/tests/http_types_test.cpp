@@ -13,6 +13,15 @@
 using namespace idfxx;
 using namespace idfxx::http;
 
+// status_code values are the HTTP status numbers
+static_assert(std::to_underlying(status_code::continue_) == 100);
+static_assert(std::to_underlying(status_code::ok) == 200);
+static_assert(std::to_underlying(status_code::permanent_redirect) == 308);
+static_assert(std::to_underlying(status_code::not_found) == 404);
+static_assert(std::to_underlying(status_code::request_header_fields_too_large) == 431);
+static_assert(std::to_underlying(status_code::internal_server_error) == 500);
+static_assert(std::to_underlying(status_code::network_authentication_required) == 511);
+
 // =============================================================================
 // Runtime tests (Unity TEST_CASE)
 // Note: Enum values are verified against ESP-IDF constants in types.cpp
@@ -79,10 +88,23 @@ TEST_CASE("to_string(transport) handles unknown values", "[idfxx][http]") {
 
 // -- Formatter tests ---------------------------------------------------------
 
+// -- status_code to_string tests ---------------------------------------------
+
+TEST_CASE("http status_code to_string and formatter", "[idfxx][http]") {
+    TEST_ASSERT_EQUAL_STRING("200 OK", to_string(status_code::ok).c_str());
+    TEST_ASSERT_EQUAL_STRING("404 Not Found", to_string(status_code::not_found).c_str());
+    TEST_ASSERT_EQUAL_STRING("599", to_string(static_cast<status_code>(599)).c_str());
+#ifdef CONFIG_IDFXX_STD_FORMAT
+    auto s = std::format("{}", status_code::not_found);
+    TEST_ASSERT_EQUAL_STRING("404 Not Found", s.c_str());
+#endif
+}
+
 #ifdef CONFIG_IDFXX_STD_FORMAT
 static_assert(std::formattable<method, char>);
 static_assert(std::formattable<auth_type, char>);
 static_assert(std::formattable<transport, char>);
+static_assert(std::formattable<status_code, char>);
 
 TEST_CASE("method formatter outputs correct names", "[idfxx][http]") {
     auto s = std::format("{}", method::get);

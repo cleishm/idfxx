@@ -66,6 +66,9 @@ static_assert(std::is_move_assignable_v<output>);
 static_assert(std::is_aggregate_v<output_config>);
 static_assert(std::is_default_constructible_v<output_config>);
 
+// hpoint has the type that set_duty_ticks takes
+static_assert(std::is_same_v<decltype(output_config::hpoint), uint32_t>);
+
 
 // =============================================================================
 // Runtime tests (Unity TEST_CASE)
@@ -83,7 +86,7 @@ TEST_CASE("timer try_configure with valid config succeeds", "[idfxx][pwm][timer]
     auto result = tmr.try_configure({.frequency = 5000_Hz, .resolution_bits = 13});
     TEST_ASSERT_TRUE(result.has_value());
     TEST_ASSERT_EQUAL(13, tmr.resolution_bits());
-    TEST_ASSERT_EQUAL(1u << 13, tmr.ticks_max());
+    TEST_ASSERT_EQUAL(1u << 13, tmr.max_ticks());
 }
 
 TEST_CASE("timer try_configure convenience overload succeeds", "[idfxx][pwm][timer]") {
@@ -187,6 +190,28 @@ TEST_CASE("try_start with NaN duty returns error", "[idfxx][pwm][output]") {
     TEST_ASSERT_FALSE(result.has_value());
     TEST_ASSERT_EQUAL(std::to_underlying(idfxx::errc::invalid_arg), result.error().value());
     TEST_ASSERT_FALSE(is_active(channel::ch_0));
+}
+
+TEST_CASE("try_start with an out-of-range hpoint returns error", "[idfxx][pwm][output]") {
+    auto tmr = timer_0;
+    TEST_ASSERT_TRUE(tmr.try_configure({.frequency = 5000_Hz, .resolution_bits = 13}).has_value());
+
+    auto result = try_start(idfxx::gpio_18, tmr, channel::ch_0, {.hpoint = 1u << 13});
+    TEST_ASSERT_FALSE(result.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(idfxx::errc::invalid_arg), result.error().value());
+    TEST_ASSERT_FALSE(is_active(channel::ch_0));
+}
+
+TEST_CASE("output try_set_duty_ticks with an out-of-range hpoint returns error", "[idfxx][pwm][output]") {
+    auto tmr = timer_0;
+    TEST_ASSERT_TRUE(tmr.try_configure({.frequency = 5000_Hz, .resolution_bits = 13}).has_value());
+
+    auto result = try_start(idfxx::gpio_18, tmr, channel::ch_0, {.hpoint = (1u << 13) - 1});
+    TEST_ASSERT_TRUE(result.has_value());
+
+    auto set_result = result->try_set_duty_ticks(0, 1u << 13);
+    TEST_ASSERT_FALSE(set_result.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(idfxx::errc::invalid_arg), set_result.error().value());
 }
 
 TEST_CASE("try_start with valid config succeeds", "[idfxx][pwm][output]") {

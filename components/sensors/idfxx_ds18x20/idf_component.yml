@@ -14,7 +14,7 @@ dependencies:
     public: true
     override_path: ../../peripherals/idfxx_gpio
   cleishm/idfxx_onewire:
-    version: "^2.0.2"
+    version: "^3.0.0"
     public: true
     override_path: ../../peripherals/idfxx_onewire
   cleishm/quanta:

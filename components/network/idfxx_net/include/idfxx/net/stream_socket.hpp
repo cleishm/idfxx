@@ -91,16 +91,26 @@ public:
         /// Send periodic probes on idle TCP connections to detect dead peers. Equivalent
         /// to the POSIX `SO_KEEPALIVE` option.
         bool keep_alive = false;
-        /// Time the connection must be idle before keep-alive probes start. Equivalent to
-        /// the POSIX `TCP_KEEPIDLE` option. Values larger than `UINT32_MAX` milliseconds
-        /// (about 49.7 days) are clamped to that value.
+        /// Time the connection must be idle before keep-alive probes start. Equivalent to the POSIX
+        /// `TCP_KEEPIDLE` option. A negative time is set as 0. The idle time plus the count times
+        /// the interval is limited to `UINT32_MAX` milliseconds (about 49.7 days). A longer
+        /// combination is shortened. The idle time is kept. The count is reduced first, then the
+        /// interval. For a setting that is std::nullopt, the combination uses the socket's current
+        /// value, which can also be reduced.
         std::optional<std::chrono::seconds> keep_idle = std::nullopt;
-        /// Interval between successive keep-alive probes. Equivalent to the POSIX
-        /// `TCP_KEEPINTVL` option. Values larger than `UINT32_MAX` milliseconds (about 49.7
-        /// days) are clamped to that value.
+        /// Interval between successive keep-alive probes. Equivalent to the POSIX `TCP_KEEPINTVL`
+        /// option. A negative time is set as 0. The idle time plus the count times the interval is
+        /// limited to `UINT32_MAX` milliseconds (about 49.7 days). A longer combination is
+        /// shortened. The idle time is kept. The count is reduced first, then the interval. For a
+        /// setting that is std::nullopt, the combination uses the socket's current value, which can
+        /// also be reduced.
         std::optional<std::chrono::seconds> keep_interval = std::nullopt;
-        /// Maximum number of unacknowledged keep-alive probes before the connection is
-        /// dropped. Equivalent to the POSIX `TCP_KEEPCNT` option.
+        /// Maximum number of unacknowledged keep-alive probes before the connection is dropped.
+        /// Equivalent to the POSIX `TCP_KEEPCNT` option. The idle time plus the count times the
+        /// interval is limited to `UINT32_MAX` milliseconds (about 49.7 days). A longer combination
+        /// is shortened. The idle time is kept. The count is reduced first, then the interval. For
+        /// a setting that is std::nullopt, the combination uses the socket's current value, which
+        /// can also be reduced.
         std::optional<uint32_t> keep_count = std::nullopt;
 #ifdef CONFIG_LWIP_IPV6
         /// Restrict an IPv6 socket to IPv6 traffic only. Equivalent to the POSIX
@@ -758,10 +768,12 @@ public:
     void set_keep_alive(bool on) noexcept;
 
     /**
-     * @brief Sets the time the connection must be idle before keep-alive probes start.
-     *        Equivalent to the POSIX `TCP_KEEPIDLE` option. Sub-second resolutions are
-     *        rounded up. Values larger than `UINT32_MAX` milliseconds (about 49.7 days)
-     *        are clamped to that value.
+     * @brief Sets the time the connection must be idle before keep-alive probes start. Equivalent
+     *        to the POSIX `TCP_KEEPIDLE` option. Sub-second resolutions are rounded up. A negative
+     *        time is set as 0. The idle time plus the count times the interval is limited to
+     *        `UINT32_MAX` milliseconds (about 49.7 days). The idle time is shortened so that the
+     *        combination with the current interval and count fits. When the count is 0, the
+     *        combination uses a count of 1, so that a later count of 1 still fits.
      *
      * @param t Idle time.
      */
@@ -771,10 +783,12 @@ public:
     }
 
     /**
-     * @brief Sets the interval between successive keep-alive probes. Equivalent to the
-     *        POSIX `TCP_KEEPINTVL` option. Sub-second resolutions are rounded up. Values
-     *        larger than `UINT32_MAX` milliseconds (about 49.7 days) are clamped to that
-     *        value.
+     * @brief Sets the interval between successive keep-alive probes. Equivalent to the POSIX
+     *        `TCP_KEEPINTVL` option. Sub-second resolutions are rounded up. A negative time is set
+     *        as 0. The idle time plus the count times the interval is limited to `UINT32_MAX`
+     *        milliseconds (about 49.7 days). The interval is shortened so that the combination with
+     *        the current idle time and count fits. When the count is 0, the combination uses a
+     *        count of 1, so that a later count of 1 still fits.
      *
      * @param t Interval between probes.
      */
@@ -784,8 +798,11 @@ public:
     }
 
     /**
-     * @brief Sets the maximum number of unacknowledged keep-alive probes before the
-     *        connection is dropped. Equivalent to the POSIX `TCP_KEEPCNT` option.
+     * @brief Sets the maximum number of unacknowledged keep-alive probes before the connection is
+     *        dropped. Equivalent to the POSIX `TCP_KEEPCNT` option. The idle time plus the count
+     *        times the interval is limited to `UINT32_MAX` milliseconds (about 49.7 days). The
+     *        count is reduced so that the combination with the current idle time and interval fits.
+     *        A count of 1 or more is not reduced below 1.
      *
      * @param count Maximum probe count.
      */

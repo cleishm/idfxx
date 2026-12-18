@@ -21,6 +21,159 @@ not yet released are under Unreleased.
   duration that is longer than the longest finite wait. In 1.x, a negative timeout waited almost
   without a limit, and a duration above about 71 minutes at 1000 Hz gave a short or arbitrary
   wait. A call that is given a negative timeout now returns at once.
+- A `task_priority` made from a constant is checked when the code is compiled. A constant above
+  `task_priority::max()`, which is `configMAX_PRIORITIES - 1`, does not compile. Make a priority
+  from a value that is known only when the code runs with `task_priority::make(value)`, which
+  returns `result<task_priority>`. In 1.x, `task_priority` took any `unsigned int`.
+
+### idfxx_http_client 3.0.1 → 4.0.0
+
+- `open(int)` and `try_open(int)` are removed. Call `open()` or `try_open()` with a `size_t`. An
+  `int` argument converts to `size_t`.
+- `config::port` is `std::optional<uint16_t>`. In 3.x, it was `std::optional<int>`.
+- `config::keep_alive_count` is `std::optional<uint32_t>`. In 3.x, it was `std::optional<int>`.
+- The keep-alive idle time plus the count times the interval is limited to `UINT32_MAX` milliseconds
+  (about 49.7 days). A longer combination is shortened: the idle time is kept, and the count is
+  reduced first, then the interval. A value that is not set can also be shortened. In 3.x, each
+  value was passed on alone, and a combination that was too long made the connection close early.
+
+### idfxx_http_server 3.1.0 → 4.0.0
+
+- `config::recv_wait_timeout` and `config::send_wait_timeout` are
+  `std::optional<std::chrono::seconds>`. `std::nullopt` means no limit. A timeout of zero or less
+  fails with `idfxx::errc::invalid_arg`. In 3.x, a timeout of 0 meant no limit.
+- A negative `config::linger_timeout` fails with `idfxx::errc::invalid_arg`. A timeout longer than
+  32767 seconds (about 9.1 hours) is shortened to 32767 seconds. In 3.x, such a timeout turned
+  lingering off.
+- `config::keep_alive_count` is `std::optional<uint32_t>`. In 3.x, it was `std::optional<int>`.
+- `error_status::from()` is replaced by `error_status::make()`, which returns `result<error_status>`
+  and fails with `idfxx::errc::invalid_arg` for a code that is not an error status. In 3.x, `from()`
+  returned `std::optional<error_status>`.
+- The keep-alive idle time plus the count times the interval is limited to `UINT32_MAX` milliseconds
+  (about 49.7 days). A longer combination is shortened: the idle time is kept, and the count is
+  reduced first, then the interval. A value that is not set can also be shortened. In 3.x, each
+  value was passed on alone, and a combination that was too long made the connection close early.
+
+### idfxx_https_server 4.0.1 → 5.0.0
+
+- `config::recv_wait_timeout` and `config::send_wait_timeout` are
+  `std::optional<std::chrono::seconds>`. `std::nullopt` means no limit. A timeout of zero or less
+  fails with `idfxx::errc::invalid_arg`. In 4.x, a timeout of 0 meant no limit.
+- A negative `config::linger_timeout` fails with `idfxx::errc::invalid_arg`. A timeout longer than
+  32767 seconds (about 9.1 hours) is shortened to 32767 seconds. In 4.x, such a timeout turned
+  lingering off.
+- `config::keep_alive_count` is `std::optional<uint32_t>`. In 4.x, it was `std::optional<int>`.
+- The keep-alive idle time plus the count times the interval is limited to `UINT32_MAX` milliseconds
+  (about 49.7 days). A longer combination is shortened: the idle time is kept, and the count is
+  reduced first, then the interval. A value that is not set can also be shortened. In 4.x, each
+  value was passed on alone, and a combination that was too long made the connection close early.
+
+### idfxx_i2c 3.0.1 → 4.0.0
+
+- `master_bus::scan_devices()` returns a `std::vector<uint16_t>`, the address type that the other
+  I2C APIs take. In 3.x, it returned a `std::vector<uint8_t>`.
+- `master_device::config::scl_wait_us` is replaced by `scl_wait`, a
+  `std::optional<std::chrono::microseconds>`. A time of 0 or less fails with
+  `idfxx::errc::invalid_arg`. In 3.x, only 0 failed.
+
+### idfxx_image 1.0.2 → 2.0.0
+
+- `rect::x` and `rect::y` are `int`. In 1.x, they were `int32_t`, which is `long` on the ESP-IDF
+  toolchains. Code that binds them to an `int32_t&` or prints them with `PRId32` must use `int`.
+
+### idfxx_lcd 4.0.1 → 5.0.0
+
+- `draw_bitmap()`, `try_draw_bitmap()` and the `do_draw_bitmap()` hook take `size_t` coordinates. In
+  4.x, they took `int`. Change the parameters of `do_draw_bitmap()` overrides to `size_t`.
+- A draw or write whose region reaches past `panel::max_coordinate()` (`INT_MAX`) fails with
+  `idfxx::errc::invalid_arg`.
+
+### idfxx_lcd_ssd1306 3.0.1 → 4.0.0
+
+- `config::height` is `size_t`, the type that `height()` returns. In 3.x, it was `uint32_t`.
+
+### idfxx_log 1.1.0 → 2.0.0
+
+- `buffer_hex()`, `buffer_char()` and `buffer_hex_dump()`, both the free functions and the `logger`
+  members, take the data as an `idfxx::byte_view` or a `std::string_view`. The forms that took a
+  pointer and a `uint16_t` length, and the template for any range of 1-byte elements, are removed.
+  - Replace a pointer and a length with `{ptr, len}`.
+  - Pass a `std::vector<char>`, `std::array<char, N>` or `std::span<char>` as a `std::string_view`,
+    or convert it with `std::as_bytes()`.
+  - A `const char` array, such as a string literal, is read as a C string. Its bytes up to the
+    first null character are logged, and the null character is not. In 1.x, every element of the
+    array was logged, including the terminator.
+  - A `char` array that is not `const` does not compile. Pass it as `{buf, n}` to log `n` bytes, or
+    as `std::string_view{buf}` to read it as a C string. In 1.x, every element of the array was
+    logged.
+- Data longer than 65535 bytes is logged completely. In 1.x, only its first 65535 bytes were logged.
+
+### idfxx_net 3.0.1 → 4.0.0
+
+- `netconn::listener` takes the backlog as a `uint8_t` in its constructors, `make()`, `listen()` and
+  `try_listen()`, and `default_backlog` is a `uint8_t`. In 3.x, these took an `int` and kept only
+  its low 8 bits. Pass a backlog from 0 to 255.
+- `listener::config::backlog` and `listener::default_backlog` are `uint8_t`. In 3.x, they were
+  `int`.
+- The keep-alive idle time plus the count times the interval is limited to `UINT32_MAX` milliseconds
+  (about 49.7 days). A longer combination is shortened: the idle time is kept, and the count is
+  reduced first, then the interval. A value that is not set can also be shortened. The
+  `set_keep_idle()`, `set_keep_interval()` and `set_keep_count()` setters shorten the value that
+  they set. In 3.x, a combination that was too long made the connection close early.
+- A negative keep-alive time is set as 0. In 3.x, lwIP received it as a negative value, which
+  wrapped to a very long time.
+- `netconn` channels' `get_recv_timeout()` returns a `std::chrono::milliseconds`. In 3.x, it
+  returned an `int` count of milliseconds.
+
+### idfxx_onewire 2.0.1 → 3.0.0
+
+- The family-filtered `search(family_code, max_devices)` and `try_search(family_code, max_devices)`
+  are renamed to `search_family()` and `try_search_family()`. In 2.x, a call such as `search(0x28)`
+  did not compile, because it matched both `search()` overloads.
+- A call to `search()` or `try_search()` with one `uint8_t` argument still compiles, but it now
+  passes the maximum number of devices and returns devices of every family. In 2.x, the argument was
+  the family code. Change such calls to `search_family()` or `try_search_family()`.
+
+### idfxx_panel_io 3.0.1 → 4.0.0
+
+- `i2c_config::dc_bit_offset` is a `uint8_t`. In 3.x, it was an `unsigned int`.
+
+### idfxx_partition 2.0.1 → 3.0.0
+
+- `app_ota()` takes the OTA slot index as a `uint8_t`. In 2.x, it took an `unsigned`.
+
+### idfxx_pwm 3.1.1 → 4.0.0
+
+- `output_config::hpoint` is a `uint32_t`, the type that `set_duty_ticks()` takes. In 3.x, it was an
+  `int`.
+- `timer::ticks_max()` and `output::ticks_max()` are renamed to `max_ticks()`.
+- A high point of `max_ticks()` or more fails with `idfxx::errc::invalid_arg`, both when an output
+  starts and in `set_duty_ticks()`. In 3.x, starting an output dropped such a high point without an
+  error.
+
+### idfxx_spi 3.0.1 → 4.0.0
+
+- `master_device::config::queue_size` is a `uint16_t`. In 3.x, it was an `int`. A queue size of 0
+  fails with `idfxx::errc::invalid_arg`. In 3.x, a queue size below 1 made FreeRTOS abort.
+
+### idfxx_task 3.0.0 → 4.0.0
+
+- `self::try_set_priority()` is removed. `self::set_priority()` returns `void`, is `noexcept`, and
+  is available without `CONFIG_COMPILER_CXX_EXCEPTIONS`. Changing the priority of the current task
+  does not fail, because a `task_priority` is never above `task_priority::max()`.
+- A priority is no longer a reason for `idfxx::errc::invalid_arg` from `make()`, the constructor,
+  `spawn()`, `try_spawn()` or `try_set_priority()`. A priority that is out of range cannot be made
+  (see idfxx_core 2.0.0).
+- `priority()` and `stack_high_water_mark()` return `std::optional`. They are empty when the task
+  has been detached or has completed. In 3.x, they returned 0, which is also a valid value.
+
+### idfxx_wifi 4.1.0 → 5.0.0
+
+- `ftm_get_report()` and `try_ftm_get_report()` take `max_entries` as a `uint8_t`. In 4.x, they took
+  a `size_t` and kept only its low 8 bits.
+- `set_csi_config()` and `try_set_csi_config()` fail with `idfxx::errc::invalid_arg` for a field
+  value that is out of range. In 4.x, the driver received the value and kept only its low bits.
+- `ap_config::ssid_hidden` is a `bool`. In 4.x, it was a `uint8_t`.
 
 ## v2026.12.06
 

@@ -312,8 +312,7 @@ public:
         bool warm_start = false;
         /// Event loop to post radio events on. nullptr disables posting.
         event_loop* loop = nullptr;
-        /// Worker task priority. Must be less than `configMAX_PRIORITIES`, or @ref make fails
-        /// with idfxx::errc::invalid_arg.
+        /// Worker task priority.
         task_priority worker_priority{18};
         /// Worker task stack size in bytes. Must be at least `configMINIMAL_STACK_SIZE`, or
         /// @ref make fails with idfxx::errc::invalid_arg.
@@ -352,8 +351,7 @@ public:
      * @param cfg    Driver configuration.
      * @return The new driver, or an error.
      * @retval invalid_arg A required pin (`cs`, `busy`, `dio1`) is not set, or a configuration
-     *         value is out of range, including `worker_priority`, `worker_stack_size` and
-     *         `worker_core`.
+     *         value is out of range, including `worker_stack_size` and `worker_core`.
      */
     [[nodiscard]] static result<sx126x> make(spi::master_bus& bus, config cfg);
 

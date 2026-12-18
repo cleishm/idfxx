@@ -106,6 +106,7 @@ static_assert(std::is_aggregate_v<connected_event_data>);
 static_assert(std::is_aggregate_v<disconnected_event_data>);
 static_assert(std::is_aggregate_v<pmf_config>);
 static_assert(std::is_aggregate_v<ap_config>);
+static_assert(std::is_same_v<decltype(ap_config::ssid_hidden), bool>);
 static_assert(std::is_aggregate_v<scan_default_params>);
 static_assert(std::is_aggregate_v<protocols_config>);
 static_assert(std::is_aggregate_v<bandwidths_config>);
@@ -328,6 +329,64 @@ TEST_CASE("wifi try_set_vendor_ie rejects malformed elements", "[idfxx][wifi]") 
     TEST_ASSERT_TRUE(r.error() == idfxx::errc::invalid_arg);
 }
 
+#if SOC_WIFI_HE_SUPPORT
+TEST_CASE("wifi try_set_csi_config rejects values that do not fit their fields", "[idfxx][wifi]") {
+    auto assert_rejected = [](const csi_config& cfg) {
+        auto r = try_set_csi_config(cfg);
+        TEST_ASSERT_FALSE(r.has_value());
+        TEST_ASSERT_TRUE(r.error() == idfxx::errc::invalid_arg);
+    };
+
+    csi_config cfg;
+#if SOC_WIFI_MAC_VERSION_NUM == 3
+    cfg.acquire_csi_he_stbc_mode = 4;
+#else
+    cfg.acquire_csi_he_stbc = 4;
+#endif
+    assert_rejected(cfg);
+
+    cfg = {};
+    cfg.val_scale_cfg = 16;
+    assert_rejected(cfg);
+
+#if SOC_WIFI_MAC_VERSION_NUM == 3
+    cfg = {};
+    cfg.val_scale_cfg = 9;
+    assert_rejected(cfg);
+#endif
+}
+#endif
+
+#if !SOC_WIFI_HE_SUPPORT
+TEST_CASE("wifi try_set_csi_config rejects a shift above 15", "[idfxx][wifi]") {
+    csi_config cfg;
+    cfg.manu_scale = true;
+    cfg.shift = 16;
+    auto r = try_set_csi_config(cfg);
+    TEST_ASSERT_FALSE(r.has_value());
+    TEST_ASSERT_TRUE(r.error() == idfxx::errc::invalid_arg);
+}
+#endif
+
+TEST_CASE("wifi try_set_csi_config passes a config in range to the driver", "[idfxx][wifi]") {
+    csi_config cfg;
+#if SOC_WIFI_HE_SUPPORT
+#if SOC_WIFI_MAC_VERSION_NUM == 3
+    cfg.acquire_csi_he_stbc_mode = 3;
+    cfg.val_scale_cfg = 8;
+#else
+    cfg.acquire_csi_he_stbc = 3;
+    cfg.val_scale_cfg = 3;
+#endif
+#else
+    cfg.manu_scale = true;
+    cfg.shift = 15;
+#endif
+    // Wi-Fi is not started, so the driver may fail, but not with invalid_arg.
+    auto r = try_set_csi_config(cfg);
+    TEST_ASSERT_TRUE(r.has_value() || r.error() != idfxx::errc::invalid_arg);
+}
+
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)
 TEST_CASE("wifi init_config privacy fields default to unset", "[idfxx][wifi]") {
     init_config cfg;
@@ -449,7 +508,7 @@ TEST_CASE("wifi ap config round-trips a 32-byte SSID", "[idfxx][wifi][hw]") {
     const std::string ssid = "abcdefghijklmnopqrstuvwxyz012345";
     const std::string password(63, 'p');
     auto set_result = try_set_ap_config(
-        {.ssid = ssid, .password = password, .authmode = auth_mode::wpa2_psk}
+        {.ssid = ssid, .password = password, .authmode = auth_mode::wpa2_psk, .ssid_hidden = true}
     );
     TEST_ASSERT_TRUE(set_result.has_value());
 
@@ -457,6 +516,7 @@ TEST_CASE("wifi ap config round-trips a 32-byte SSID", "[idfxx][wifi][hw]") {
     TEST_ASSERT_TRUE(get_result.has_value());
     TEST_ASSERT_TRUE(get_result->ssid == ssid);
     TEST_ASSERT_TRUE(get_result->password == password);
+    TEST_ASSERT_TRUE(get_result->ssid_hidden);
 
     auto deinit_result = try_deinit();
     TEST_ASSERT_TRUE(deinit_result.has_value());

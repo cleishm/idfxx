@@ -14,7 +14,7 @@ dependencies:
     public: true
     override_path: ../../rtc/idfxx_rtc
   cleishm/idfxx_i2c:
-    version: "^3.0.2"
+    version: "^4.0.0"
     public: true
     override_path: ../../peripherals/idfxx_i2c
   cleishm/quanta:

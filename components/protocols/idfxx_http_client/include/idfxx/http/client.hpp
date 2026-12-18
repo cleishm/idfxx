@@ -147,9 +147,8 @@ public:
         std::string url = {};  ///< Full URL
         std::string host = {}; ///< Host name
         /// Port number, or std::nullopt to let the driver choose based on the transport. An
-        /// explicit value of 0 or less is rejected with `errc::invalid_arg` when the client is
-        /// created.
-        std::optional<int> port = std::nullopt;
+        /// explicit value of 0 is rejected with `errc::invalid_arg` when the client is created.
+        std::optional<uint16_t> port = std::nullopt;
         /// URL path, or std::nullopt to let the driver choose. An explicit empty path is rejected
         /// with `errc::invalid_arg` when the client is created.
         std::optional<std::string> path = std::nullopt;
@@ -200,16 +199,25 @@ public:
         bool keep_alive_enable = false; ///< Enable TCP keep-alive
         /// Keep-alive idle time before the first probe, or std::nullopt to let the driver choose.
         /// An explicit value of 0 or less is rejected with `errc::invalid_arg` when the client is
-        /// created.
+        /// created. The idle time plus the count times the interval is limited to `UINT32_MAX`
+        /// milliseconds (about 49.7 days). A longer combination is shortened. The idle time is
+        /// kept. The count is reduced first, then the interval. For a setting that is std::nullopt,
+        /// the combination uses the driver's value, which can also be reduced.
         std::optional<std::chrono::seconds> keep_alive_idle = std::nullopt;
         /// Interval between keep-alive probes, or std::nullopt to let the driver choose. An
         /// explicit value of 0 or less is rejected with `errc::invalid_arg` when the client is
-        /// created.
+        /// created. The idle time plus the count times the interval is limited to `UINT32_MAX`
+        /// milliseconds (about 49.7 days). A longer combination is shortened. The idle time is
+        /// kept. The count is reduced first, then the interval. For a setting that is std::nullopt,
+        /// the combination uses the driver's value, which can also be reduced.
         std::optional<std::chrono::seconds> keep_alive_interval = std::nullopt;
         /// Number of unanswered keep-alive probes before the connection is dropped, or std::nullopt
-        /// to let the driver choose. An explicit value of 0 or less is rejected with
-        /// `errc::invalid_arg` when the client is created.
-        std::optional<int> keep_alive_count = std::nullopt;
+        /// to let the driver choose. An explicit value of 0 is rejected with `errc::invalid_arg`
+        /// when the client is created. The idle time plus the count times the interval is limited
+        /// to `UINT32_MAX` milliseconds (about 49.7 days). A longer combination is shortened. The
+        /// idle time is kept. The count is reduced first, then the interval. For a setting that is
+        /// std::nullopt, the combination uses the driver's value, which can also be reduced.
+        std::optional<uint32_t> keep_alive_count = std::nullopt;
 
         // TLS options
         bool use_global_ca_store = false;         ///< Use global CA store
@@ -675,9 +683,6 @@ public:
      */
     void open(size_t write_len = 0) { unwrap(try_open(write_len)); }
 
-    /// @overload
-    void open(int write_len) { open(static_cast<size_t>(write_len)); }
-
     /**
      * @brief Opens a connection for streaming a chunked request body.
      *
@@ -837,11 +842,6 @@ public:
      */
     [[nodiscard]] result<void> try_open(size_t write_len = 0);
 
-    /// @overload
-    [[nodiscard]] result<void> try_open(int write_len) {
-        return try_open(static_cast<size_t>(write_len));
-    }
-
     /**
      * @brief Opens a connection for streaming a chunked request body.
      *
@@ -979,6 +979,13 @@ public:
 
     /**
      * @brief Returns the HTTP response status code.
+     * @return The status code (e.g. http::status_code::ok). A code that has no named value is
+     *         returned with its number, as `static_cast<http::status_code>(n)`.
+     */
+    [[nodiscard]] http::status_code status() const;
+
+    /**
+     * @brief Returns the HTTP response status code as a number.
      * @return The status code (e.g. 200, 404).
      */
     [[nodiscard]] int status_code() const;

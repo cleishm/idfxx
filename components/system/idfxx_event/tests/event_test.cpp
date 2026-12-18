@@ -14,6 +14,7 @@
 #include <freertos/task.h>
 #include <idfxx/chrono>
 #include <idfxx/sched>
+#include <limits>
 #include <stdexcept>
 #include <system_error>
 #include <tuple>
@@ -132,6 +133,18 @@ TEST_CASE("event_loop::make with task creates loop", "[idfxx][event]") {
 
     // Give task time to start
     idfxx::delay(10ms);
+}
+
+TEST_CASE("event loop make rejects a queue size larger than INT32_MAX", "[idfxx][event]") {
+    constexpr size_t too_large = static_cast<size_t>(std::numeric_limits<int32_t>::max()) + 1;
+
+    auto user = user_event_loop::make(too_large);
+    TEST_ASSERT_FALSE(user.has_value());
+    TEST_ASSERT_TRUE(user.error() == idfxx::errc::invalid_arg);
+
+    auto with_task = event_loop::make({.name = "test_big_queue"}, too_large);
+    TEST_ASSERT_FALSE(with_task.has_value());
+    TEST_ASSERT_TRUE(with_task.error() == idfxx::errc::invalid_arg);
 }
 
 TEST_CASE("user_event_loop posts and receives typed events", "[idfxx][event]") {

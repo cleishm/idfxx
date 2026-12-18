@@ -59,6 +59,9 @@ static_assert(std::is_move_assignable_v<master_device>);
 static_assert(std::is_aggregate_v<master_device::config>);
 static_assert(std::is_default_constructible_v<master_device::config>);
 
+// The SCL wait time is a duration
+static_assert(std::is_same_v<decltype(master_device::config::scl_wait), std::optional<std::chrono::microseconds>>);
+
 // register_address_size is a byte-sized scoped enum with distinct values
 static_assert(std::is_enum_v<register_address_size>);
 static_assert(!std::is_convertible_v<register_address_size, int>);
@@ -527,7 +530,7 @@ TEST_CASE("master_device::make with config default scl_speed uses bus frequency"
 TEST_CASE("master_device::config defaults leave optional settings unset", "[idfxx][i2c][master_device]") {
     master_device::config cfg{};
     TEST_ASSERT_FALSE(cfg.scl_speed.has_value());
-    TEST_ASSERT_FALSE(cfg.scl_wait_us.has_value());
+    TEST_ASSERT_FALSE(cfg.scl_wait.has_value());
 }
 
 TEST_CASE("master_device::config defaults to one-byte register addresses", "[idfxx][i2c][master_device]") {
@@ -551,7 +554,7 @@ TEST_CASE("master_device::make with zero scl_speed fails", "[idfxx][i2c][master_
     TEST_ASSERT_TRUE_MESSAGE(ec == idfxx::errc::invalid_arg, ec.message().c_str());
 }
 
-TEST_CASE("master_device::make with zero scl_wait_us fails", "[idfxx][i2c][master_device]") {
+TEST_CASE("master_device::make with zero scl_wait fails", "[idfxx][i2c][master_device]") {
     bool bus_created = false;
     std::error_code ec;
     {
@@ -559,12 +562,45 @@ TEST_CASE("master_device::make with zero scl_wait_us fails", "[idfxx][i2c][maste
         if (bus_result.has_value()) {
             bus_created = true;
             ec = error_of(master_device::make(*bus_result, 0x50, {
-                .scl_wait_us = 0,
+                .scl_wait = std::chrono::microseconds(0),
             }));
         }
     }
     TEST_ASSERT_TRUE_MESSAGE(bus_created, "Failed to create I2C bus");
     TEST_ASSERT_TRUE_MESSAGE(ec == idfxx::errc::invalid_arg, ec.message().c_str());
+}
+
+TEST_CASE("master_device::make with negative scl_wait fails", "[idfxx][i2c][master_device]") {
+    bool bus_created = false;
+    std::error_code ec;
+    {
+        auto& bus_result = make_test_bus();
+        if (bus_result.has_value()) {
+            bus_created = true;
+            ec = error_of(master_device::make(*bus_result, 0x50, {
+                .scl_wait = std::chrono::microseconds(-1),
+            }));
+        }
+    }
+    TEST_ASSERT_TRUE_MESSAGE(bus_created, "Failed to create I2C bus");
+    TEST_ASSERT_TRUE_MESSAGE(ec == idfxx::errc::invalid_arg, ec.message().c_str());
+}
+
+TEST_CASE("master_device::make accepts an scl_wait longer than the driver can hold", "[idfxx][i2c][master_device]") {
+    bool bus_created = false;
+    bool device_created = false;
+    {
+        auto& bus_result = make_test_bus();
+        if (bus_result.has_value()) {
+            bus_created = true;
+            // Longer than UINT32_MAX microseconds (about 71 minutes)
+            device_created = master_device::make(*bus_result, 0x50, {
+                .scl_wait = std::chrono::hours(2),
+            }).has_value();
+        }
+    }
+    TEST_ASSERT_TRUE_MESSAGE(bus_created, "Failed to create I2C bus");
+    TEST_ASSERT_TRUE(device_created);
 }
 
 TEST_CASE("master_device register_address accessor reflects the config", "[idfxx][i2c][master_device]") {

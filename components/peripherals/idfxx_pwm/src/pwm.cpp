@@ -176,7 +176,7 @@ uint8_t timer::resolution_bits() const noexcept {
     return state.resolution_bits;
 }
 
-uint32_t timer::ticks_max() const noexcept {
+uint32_t timer::max_ticks() const noexcept {
     auto& state = timers[to_ledc(_speed_mode)][_num];
     std::scoped_lock lock(state.mutex);
     return 1u << state.resolution_bits;
@@ -214,7 +214,7 @@ std::chrono::nanoseconds timer::period() const {
 }
 
 std::chrono::nanoseconds timer::tick_period() const {
-    auto max = ticks_max();
+    auto max = max_ticks();
     if (max == 0) {
         return std::chrono::nanoseconds{0};
     }
@@ -328,6 +328,7 @@ _configure_channel(enum channel ch, idfxx::gpio gpio, const timer& tmr, const ou
         ESP_LOGD(TAG, "Timer %u is not configured", tmr.num());
         return error(errc::invalid_state);
     }
+    const uint32_t max_ticks = tmr.max_ticks();
     if (!gpio.is_connected()) {
         ESP_LOGD(TAG, "Argument 'gpio' has an invalid value");
         return error(errc::invalid_arg);
@@ -336,14 +337,18 @@ _configure_channel(enum channel ch, idfxx::gpio gpio, const timer& tmr, const ou
         ESP_LOGD(TAG, "Field 'duty' is NaN");
         return error(errc::invalid_arg);
     }
+    // The driver drops a high point that is out of range without reporting it.
+    if (cfg.hpoint >= max_ticks) {
+        ESP_LOGD(TAG, "Field 'hpoint' is out of range");
+        return error(errc::invalid_arg);
+    }
 
     auto ledc_mode = to_ledc(tmr.speed_mode());
     auto& state = channels[ledc_mode][std::to_underlying(ch)];
     auto ledc_timer = static_cast<ledc_timer_t>(tmr.num());
     auto ledc_ch = to_ledc(ch);
-    auto duty = static_cast<uint32_t>(
-        std::clamp(cfg.duty, 0.0f, 1.0f) * static_cast<float>(tmr.ticks_max())
-    );
+    auto duty =
+        static_cast<uint32_t>(std::clamp(cfg.duty, 0.0f, 1.0f) * static_cast<float>(max_ticks));
 
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
     if (state.configured) {
@@ -366,7 +371,7 @@ _configure_channel(enum channel ch, idfxx::gpio gpio, const timer& tmr, const ou
         .intr_type = LEDC_INTR_DISABLE,
         .timer_sel = ledc_timer,
         .duty = duty,
-        .hpoint = cfg.hpoint,
+        .hpoint = static_cast<int>(cfg.hpoint),
         .sleep_mode = static_cast<ledc_sleep_mode_t>(std::to_underlying(cfg.sleep_mode)),
         .flags = {.output_invert = cfg.output_invert ? 1u : 0u},
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
@@ -524,15 +529,15 @@ bool output::is_active() const noexcept {
     return state.active && _gen == state.gen;
 }
 
-uint32_t output::ticks_max() const noexcept {
-    return _timer.ticks_max();
+uint32_t output::max_ticks() const noexcept {
+    return _timer.max_ticks();
 }
 
 float output::duty() const {
     if (!_gen) {
         return 0.0f;
     }
-    auto max = ticks_max();
+    auto max = max_ticks();
     if (max == 0) {
         return 0.0f;
     }
@@ -552,7 +557,7 @@ result<void> output::try_set_duty(float duty) {
         return error(errc::invalid_arg);
     }
     return try_set_duty_ticks(
-        static_cast<uint32_t>(std::clamp(duty, 0.0f, 1.0f) * static_cast<float>(ticks_max()))
+        static_cast<uint32_t>(std::clamp(duty, 0.0f, 1.0f) * static_cast<float>(max_ticks()))
     );
 }
 
@@ -590,6 +595,9 @@ result<void> output::_try_set_pulse_width(std::chrono::nanoseconds width) {
 result<void> output::try_set_duty_ticks(uint32_t duty, uint32_t hpoint) {
     if (!_gen) {
         return error(errc::invalid_state);
+    }
+    if (hpoint >= max_ticks()) {
+        return error(errc::invalid_arg);
     }
     auto ledc_mode = to_ledc(_timer.speed_mode());
     auto ledc_ch = to_ledc(_channel);

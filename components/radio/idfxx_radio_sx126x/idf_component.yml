@@ -14,7 +14,7 @@ dependencies:
     public: true
     override_path: ../../radio/idfxx_radio
   cleishm/idfxx_spi:
-    version: "^3.0.2"
+    version: "^4.0.0"
     public: true
     override_path: ../../peripherals/idfxx_spi
   cleishm/idfxx_gpio:
@@ -22,7 +22,7 @@ dependencies:
     public: true
     override_path: ../../peripherals/idfxx_gpio
   cleishm/idfxx_task:
-    version: "^3.0.1"
+    version: "^4.0.0"
     public: false
     override_path: ../../system/idfxx_task
   cleishm/idfxx_event_group:

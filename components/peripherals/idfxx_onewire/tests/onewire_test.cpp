@@ -126,6 +126,24 @@ static_assert(requires(bus& b, std::array<uint8_t, 9> buf) {
 });
 #endif
 
+// An integer literal passed to search is unambiguous: it is the device limit. The family code
+// filter has its own name.
+static_assert(requires(bus& b) {
+    { b.try_search() } -> std::same_as<idfxx::result<std::vector<address>>>;
+    { b.try_search(0x28) } -> std::same_as<idfxx::result<std::vector<address>>>;
+    { b.try_search_family(0x28) } -> std::same_as<idfxx::result<std::vector<address>>>;
+    { b.try_search_family(0x28, 4) } -> std::same_as<idfxx::result<std::vector<address>>>;
+});
+
+#ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
+static_assert(requires(bus& b) {
+    { b.search() } -> std::same_as<std::vector<address>>;
+    { b.search(0x28) } -> std::same_as<std::vector<address>>;
+    { b.search_family(0x28) } -> std::same_as<std::vector<address>>;
+    { b.search_family(0x28, 4) } -> std::same_as<std::vector<address>>;
+});
+#endif
+
 // CRC functions accept uint8_t and std::byte buffers
 static_assert(requires(std::array<std::byte, 4> bytes, const uint8_t* p) {
     { crc8(bytes) } -> std::same_as<uint8_t>;

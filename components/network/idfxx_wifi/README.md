@@ -32,7 +32,7 @@ Add to your project's `idf_component.yml`:
 ```yaml
 dependencies:
   idfxx_wifi:
-    version: "^4.0.0"
+    version: "^5.0.0"
 ```
 
 Or add `idfxx_wifi` to the `REQUIRES` list in your component's `CMakeLists.txt`.

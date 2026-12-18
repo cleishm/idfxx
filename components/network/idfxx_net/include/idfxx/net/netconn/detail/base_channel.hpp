@@ -92,8 +92,8 @@ public:
      */
     void set_non_blocking(bool on) noexcept;
 
-    /** @brief Returns the current receive timeout in milliseconds (0 if no timeout is set). */
-    [[nodiscard]] int get_recv_timeout() const noexcept;
+    /** @brief Returns the current receive timeout (zero if no timeout is set). */
+    [[nodiscard]] std::chrono::milliseconds get_recv_timeout() const noexcept;
 
 protected:
     /// @cond INTERNAL

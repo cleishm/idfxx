@@ -3,6 +3,7 @@
 
 #include <idfxx/error>
 #include <idfxx/http/client>
+#include <idfxx/http/detail/keepalive.hpp>
 
 #include <algorithm>
 #include <array>
@@ -301,7 +302,7 @@ esp_err_t client::_http_event_handler(esp_http_client_event* evt) {
 // This is safe because perform()/open() are blocking and the client is not thread-safe.
 static thread_local client* tls_active_client = nullptr;
 
-// True when an optional config value is set to zero or a negative value.
+// True when an optional config value is set to zero or, for a signed type, a negative value.
 template<typename T>
 static bool set_and_not_positive(const std::optional<T>& value) {
     return value && *value <= T{};
@@ -349,7 +350,7 @@ result<esp_http_client_handle_t> client::_init_client(
     if (!cfg.host.empty()) {
         esp_cfg.host = cfg.host.c_str();
     }
-    esp_cfg.port = cfg.port.value_or(0); // 0 means the driver default
+    esp_cfg.port = static_cast<int>(cfg.port.value_or(0)); // 0 means the driver default
     if (cfg.path) {
         esp_cfg.path = cfg.path->c_str();
     }
@@ -400,11 +401,12 @@ result<esp_http_client_handle_t> client::_init_client(
     esp_cfg.buffer_size_tx = cfg.buffer_size_tx.value_or(0);
 
     esp_cfg.keep_alive_enable = cfg.keep_alive_enable;
-    esp_cfg.keep_alive_idle =
-        static_cast<int>(cfg.keep_alive_idle.value_or(std::chrono::seconds{0}).count());
-    esp_cfg.keep_alive_interval =
-        static_cast<int>(cfg.keep_alive_interval.value_or(std::chrono::seconds{0}).count());
-    esp_cfg.keep_alive_count = cfg.keep_alive_count.value_or(0);
+    const auto keep_alive = detail::make_keep_alive_fields(
+        cfg.keep_alive_idle, cfg.keep_alive_interval, cfg.keep_alive_count
+    );
+    esp_cfg.keep_alive_idle = keep_alive.idle;
+    esp_cfg.keep_alive_interval = keep_alive.interval;
+    esp_cfg.keep_alive_count = keep_alive.count;
 
     esp_cfg.use_global_ca_store = cfg.use_global_ca_store;
     esp_cfg.skip_cert_common_name_check = cfg.skip_cert_common_name_check;
@@ -888,6 +890,10 @@ result<void> client::chunk_writer::try_finish() {
 // =========================================================================
 // Response Accessors
 // =========================================================================
+
+http::status_code client::status() const {
+    return static_cast<http::status_code>(status_code());
+}
 
 int client::status_code() const {
     if (!_handle) {

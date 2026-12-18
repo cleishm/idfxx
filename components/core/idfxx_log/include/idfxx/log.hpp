@@ -35,6 +35,7 @@
  * @{
  */
 
+#include <idfxx/byte_view>
 #include <idfxx/error>
 
 #include <algorithm>
@@ -264,118 +265,139 @@ void set_default_level(level lvl);
 
 /**
  * @headerfile <idfxx/log>
- * @brief Log a buffer as hexadecimal bytes.
+ * @brief Log bytes as hexadecimal values.
  *
- * Outputs the buffer contents as hex values, 16 bytes per line.
+ * Each line holds 16 bytes. The last line holds the bytes that remain. There is no limit on the
+ * length of the data: every byte is logged.
+ *
+ * @code
+ * std::array<uint8_t, 4> reply = {0x01, 0x02, 0xab, 0xcd};
+ * idfxx::log::buffer_hex(idfxx::log::level::info, "radio", reply); // "01 02 ab cd"
+ * @endcode
  *
  * @param lvl The log severity level.
  * @param tag The log tag identifying the source.
- * @param buffer Pointer to the buffer data.
- * @param length Number of bytes to log.
+ * @param data The bytes to log.
  */
-void buffer_hex(level lvl, const char* tag, const void* buffer, uint16_t length);
+void buffer_hex(level lvl, const char* tag, idfxx::byte_view data);
 
 /**
  * @headerfile <idfxx/log>
- * @brief Log a contiguous range as hexadecimal bytes.
+ * @brief Log the bytes of a text as hexadecimal values.
  *
- * Outputs the buffer contents as hex values, 16 bytes per line.
- * Only the first 65535 bytes are logged. Any remainder is silently truncated.
+ * Each line holds 16 bytes. The last line holds the bytes that remain. There is no limit on the
+ * length of the text: every byte is logged.
  *
- * @tparam R A contiguous range type (e.g., std::vector, std::span, std::array).
+ * A `const char` array, such as a string literal, or a `const char*` is read as a C string. The
+ * text ends before its first null character, and the null character is not logged. A `char` array
+ * that is not `const` does not compile, because it often holds binary data. Pass it as `{buf, n}`
+ * to log `n` bytes, or as `std::string_view{buf}` to read it as a C string.
+ *
  * @param lvl The log severity level.
  * @param tag The log tag identifying the source.
- * @param data The data to log.
+ * @param text The text whose bytes are logged.
  */
-template<std::ranges::contiguous_range R>
-    requires(sizeof(std::ranges::range_value_t<R>) == 1)
-void buffer_hex(level lvl, const char* tag, const R& data) {
-    auto sp = std::span(data);
-    buffer_hex(
-        lvl,
-        tag,
-        sp.data(),
-        static_cast<uint16_t>(std::min(sp.size(), static_cast<size_t>(UINT16_MAX)))
-    );
+inline void buffer_hex(level lvl, const char* tag, std::string_view text) {
+    buffer_hex(lvl, tag, std::as_bytes(std::span{text}));
 }
 
-/**
- * @headerfile <idfxx/log>
- * @brief Log a buffer as printable characters.
- *
- * Outputs the buffer contents as characters, 16 per line. Non-printable
- * characters are not shown.
- *
- * @param lvl The log severity level.
- * @param tag The log tag identifying the source.
- * @param buffer Pointer to the buffer data.
- * @param length Number of bytes to log.
- */
-void buffer_char(level lvl, const char* tag, const void* buffer, uint16_t length);
+/** @cond INTERNAL */
+// A char array that is not const often holds binary data, which must not be read as a C string
+template<size_t N>
+void buffer_hex(level lvl, const char* tag, char (&text)[N]) = delete;
+/** @endcond */
 
 /**
  * @headerfile <idfxx/log>
- * @brief Log a contiguous range as printable characters.
+ * @brief Log bytes as characters.
  *
- * Outputs the buffer contents as characters, 16 per line. Non-printable
- * characters are not shown.
- * Only the first 65535 bytes are logged. Any remainder is silently truncated.
+ * Each line holds 16 characters. The last line holds the characters that remain. There is no limit
+ * on the length of the data.
  *
- * @tparam R A contiguous range type (e.g., std::vector, std::span, std::array).
+ * The data must hold only printable characters. A null byte ends the text of its line, and other
+ * bytes that are not printable are passed to the console unchanged. To log other data, use
+ * @ref buffer_hex_dump.
+ *
  * @param lvl The log severity level.
  * @param tag The log tag identifying the source.
- * @param data The data to log.
+ * @param data The bytes to log.
  */
-template<std::ranges::contiguous_range R>
-    requires(sizeof(std::ranges::range_value_t<R>) == 1)
-void buffer_char(level lvl, const char* tag, const R& data) {
-    auto sp = std::span(data);
-    buffer_char(
-        lvl,
-        tag,
-        sp.data(),
-        static_cast<uint16_t>(std::min(sp.size(), static_cast<size_t>(UINT16_MAX)))
-    );
+void buffer_char(level lvl, const char* tag, idfxx::byte_view data);
+
+/**
+ * @headerfile <idfxx/log>
+ * @brief Log a text as characters.
+ *
+ * Each line holds 16 characters. The last line holds the characters that remain. There is no limit
+ * on the length of the text.
+ *
+ * The text must hold only printable characters. A null character ends the text of its line, and
+ * other characters that are not printable are passed to the console unchanged. A `const char`
+ * array, such as a string literal, or a `const char*` is read as a C string. The text ends before
+ * its first null character. A `char` array that is not `const` does not compile, because it often
+ * holds binary data. Pass it as `{buf, n}` to log `n` bytes, or as `std::string_view{buf}` to read
+ * it as a C string.
+ *
+ * @code
+ * idfxx::log::buffer_char(idfxx::log::level::info, "modem", "AT+CSQ");
+ * @endcode
+ *
+ * @param lvl The log severity level.
+ * @param tag The log tag identifying the source.
+ * @param text The text to log.
+ */
+inline void buffer_char(level lvl, const char* tag, std::string_view text) {
+    buffer_char(lvl, tag, std::as_bytes(std::span{text}));
 }
 
-/**
- * @headerfile <idfxx/log>
- * @brief Log a buffer as a formatted hex dump.
- *
- * Outputs a hex dump with memory addresses, hex values, and ASCII
- * representation, similar to the output of the `xxd` command.
- *
- * @param lvl The log severity level.
- * @param tag The log tag identifying the source.
- * @param buffer Pointer to the buffer data.
- * @param length Number of bytes to log.
- */
-void buffer_hex_dump(level lvl, const char* tag, const void* buffer, uint16_t length);
+/** @cond INTERNAL */
+// A char array that is not const often holds binary data, which must not be read as a C string
+template<size_t N>
+void buffer_char(level lvl, const char* tag, char (&text)[N]) = delete;
+/** @endcond */
 
 /**
  * @headerfile <idfxx/log>
- * @brief Log a contiguous range as a formatted hex dump.
+ * @brief Log bytes as a hex dump.
  *
- * Outputs a hex dump with memory addresses, hex values, and ASCII
- * representation, similar to the output of the `xxd` command.
- * Only the first 65535 bytes are logged. Any remainder is silently truncated.
+ * Each line shows the address of its first byte, then up to 16 bytes as hexadecimal values, then
+ * the same bytes as characters. A byte that is not a printable character is shown as `.`. The
+ * output is similar to the output of the `xxd` command. There is no limit on the length of the
+ * data: every byte is logged.
  *
- * @tparam R A contiguous range type (e.g., std::vector, std::span, std::array).
  * @param lvl The log severity level.
  * @param tag The log tag identifying the source.
- * @param data The data to log.
+ * @param data The bytes to log.
  */
-template<std::ranges::contiguous_range R>
-    requires(sizeof(std::ranges::range_value_t<R>) == 1)
-void buffer_hex_dump(level lvl, const char* tag, const R& data) {
-    auto sp = std::span(data);
-    buffer_hex_dump(
-        lvl,
-        tag,
-        sp.data(),
-        static_cast<uint16_t>(std::min(sp.size(), static_cast<size_t>(UINT16_MAX)))
-    );
+void buffer_hex_dump(level lvl, const char* tag, idfxx::byte_view data);
+
+/**
+ * @headerfile <idfxx/log>
+ * @brief Log the bytes of a text as a hex dump.
+ *
+ * Each line shows the address of its first byte, then up to 16 bytes as hexadecimal values, then
+ * the same bytes as characters. A byte that is not a printable character is shown as `.`. The
+ * output is similar to the output of the `xxd` command. There is no limit on the length of the
+ * text: every byte is logged.
+ *
+ * A `const char` array, such as a string literal, or a `const char*` is read as a C string. The
+ * text ends before its first null character, and the null character is not logged. A `char` array
+ * that is not `const` does not compile, because it often holds binary data. Pass it as `{buf, n}`
+ * to log `n` bytes, or as `std::string_view{buf}` to read it as a C string.
+ *
+ * @param lvl The log severity level.
+ * @param tag The log tag identifying the source.
+ * @param text The text whose bytes are logged.
+ */
+inline void buffer_hex_dump(level lvl, const char* tag, std::string_view text) {
+    buffer_hex_dump(lvl, tag, std::as_bytes(std::span{text}));
 }
+
+/** @cond INTERNAL */
+// A char array that is not const often holds binary data, which must not be read as a C string
+template<size_t N>
+void buffer_hex_dump(level lvl, const char* tag, char (&text)[N]) = delete;
+/** @endcond */
 
 /**
  * @headerfile <idfxx/log>
@@ -540,83 +562,132 @@ public:
     void set_level(level lvl) const;
 
     /**
-     * @brief Log a buffer as hexadecimal bytes.
+     * @brief Log bytes as hexadecimal values.
+     *
+     * Each line holds 16 bytes. The last line holds the bytes that remain. There is no limit on
+     * the length of the data: every byte is logged.
      *
      * @param lvl The log severity level.
-     * @param buffer Pointer to the buffer data.
-     * @param length Number of bytes to log.
+     * @param data The bytes to log.
      */
-    void buffer_hex(level lvl, const void* buffer, uint16_t length) const {
-        idfxx::log::buffer_hex(lvl, _tag, buffer, length);
-    }
-
-    /**
-     * @brief Log a contiguous range as hexadecimal bytes.
-     *
-     * Only the first 65535 bytes are logged. Any remainder is silently truncated.
-     *
-     * @tparam R A contiguous range type (e.g., std::vector, std::span, std::array).
-     * @param lvl The log severity level.
-     * @param data The data to log.
-     */
-    template<std::ranges::contiguous_range R>
-        requires(sizeof(std::ranges::range_value_t<R>) == 1)
-    void buffer_hex(level lvl, const R& data) const {
+    void buffer_hex(level lvl, idfxx::byte_view data) const {
         idfxx::log::buffer_hex(lvl, _tag, data);
     }
 
     /**
-     * @brief Log a buffer as printable characters.
+     * @brief Log the bytes of a text as hexadecimal values.
+     *
+     * Each line holds 16 bytes. The last line holds the bytes that remain. There is no limit on
+     * the length of the text: every byte is logged.
+     *
+     * A `const char` array, such as a string literal, or a `const char*` is read as a C string. The
+     * text ends before its first null character, and the null character is not logged. A `char`
+     * array that is not `const` does not compile, because it often holds binary data. Pass it as
+     * `{buf, n}` to log `n` bytes, or as `std::string_view{buf}` to read it as a C string.
      *
      * @param lvl The log severity level.
-     * @param buffer Pointer to the buffer data.
-     * @param length Number of bytes to log.
+     * @param text The text whose bytes are logged.
      */
-    void buffer_char(level lvl, const void* buffer, uint16_t length) const {
-        idfxx::log::buffer_char(lvl, _tag, buffer, length);
+    void buffer_hex(level lvl, std::string_view text) const {
+        idfxx::log::buffer_hex(lvl, _tag, text);
     }
 
+    /** @cond INTERNAL */
+    // A char array that is not const often holds binary data, which must not be read as a C string
+    template<size_t N>
+    void buffer_hex(level lvl, char (&text)[N]) const = delete;
+    /** @endcond */
+
     /**
-     * @brief Log a contiguous range as printable characters.
+     * @brief Log bytes as characters.
      *
-     * Non-printable characters are not shown.
-     * Only the first 65535 bytes are logged. Any remainder is silently truncated.
+     * Each line holds 16 characters. The last line holds the characters that remain. There is no
+     * limit on the length of the data.
      *
-     * @tparam R A contiguous range type (e.g., std::vector, std::span, std::array).
+     * The data must hold only printable characters. A null byte ends the text of its line, and
+     * other bytes that are not printable are passed to the console unchanged. To log other data,
+     * use @ref buffer_hex_dump.
+     *
      * @param lvl The log severity level.
-     * @param data The data to log.
+     * @param data The bytes to log.
      */
-    template<std::ranges::contiguous_range R>
-        requires(sizeof(std::ranges::range_value_t<R>) == 1)
-    void buffer_char(level lvl, const R& data) const {
+    void buffer_char(level lvl, idfxx::byte_view data) const {
         idfxx::log::buffer_char(lvl, _tag, data);
     }
 
     /**
-     * @brief Log a buffer as a formatted hex dump.
+     * @brief Log a text as characters.
+     *
+     * Each line holds 16 characters. The last line holds the characters that remain. There is no
+     * limit on the length of the text.
+     *
+     * The text must hold only printable characters. A null character ends the text of its line, and
+     * other characters that are not printable are passed to the console unchanged. A `const char`
+     * array, such as a string literal, or a `const char*` is read as a C string. The text ends
+     * before its first null character. A `char` array that is not `const` does not compile, because
+     * it often holds binary data. Pass it as `{buf, n}` to log `n` bytes, or as
+     * `std::string_view{buf}` to read it as a C string.
      *
      * @param lvl The log severity level.
-     * @param buffer Pointer to the buffer data.
-     * @param length Number of bytes to log.
+     * @param text The text to log.
      */
-    void buffer_hex_dump(level lvl, const void* buffer, uint16_t length) const {
-        idfxx::log::buffer_hex_dump(lvl, _tag, buffer, length);
+    void buffer_char(level lvl, std::string_view text) const {
+        idfxx::log::buffer_char(lvl, _tag, text);
+    }
+
+    /** @cond INTERNAL */
+    // A char array that is not const often holds binary data, which must not be read as a C string
+    template<size_t N>
+    void buffer_char(level lvl, char (&text)[N]) const = delete;
+    /** @endcond */
+
+    /**
+     * @brief Log bytes as a hex dump.
+     *
+     * Each line shows the address of its first byte, then up to 16 bytes as hexadecimal values,
+     * then the same bytes as characters. A byte that is not a printable character is shown as
+     * `.`. The output is similar to the output of the `xxd` command. There is no limit on the
+     * length of the data: every byte is logged.
+     *
+     * @code
+     * static constexpr idfxx::log::logger logger{"storage"};
+     * std::vector<uint8_t> sector(512);
+     * // ... read the sector ...
+     * logger.buffer_hex_dump(idfxx::log::level::info, std::span(sector).first(64));
+     * @endcode
+     *
+     * @param lvl The log severity level.
+     * @param data The bytes to log.
+     */
+    void buffer_hex_dump(level lvl, idfxx::byte_view data) const {
+        idfxx::log::buffer_hex_dump(lvl, _tag, data);
     }
 
     /**
-     * @brief Log a contiguous range as a formatted hex dump.
+     * @brief Log the bytes of a text as a hex dump.
      *
-     * Only the first 65535 bytes are logged. Any remainder is silently truncated.
+     * Each line shows the address of its first byte, then up to 16 bytes as hexadecimal values,
+     * then the same bytes as characters. A byte that is not a printable character is shown as
+     * `.`. The output is similar to the output of the `xxd` command. There is no limit on the
+     * length of the text: every byte is logged.
      *
-     * @tparam R A contiguous range type (e.g., std::vector, std::span, std::array).
+     * A `const char` array, such as a string literal, or a `const char*` is read as a C string. The
+     * text ends before its first null character, and the null character is not logged. A `char`
+     * array that is not `const` does not compile, because it often holds binary data. Pass it as
+     * `{buf, n}` to log `n` bytes, or as `std::string_view{buf}` to read it as a C string.
+     *
      * @param lvl The log severity level.
-     * @param data The data to log.
+     * @param text The text whose bytes are logged.
      */
-    template<std::ranges::contiguous_range R>
-        requires(sizeof(std::ranges::range_value_t<R>) == 1)
-    void buffer_hex_dump(level lvl, const R& data) const {
-        idfxx::log::buffer_hex_dump(lvl, _tag, data);
+    void buffer_hex_dump(level lvl, std::string_view text) const {
+        idfxx::log::buffer_hex_dump(lvl, _tag, text);
     }
+
+    /** @cond INTERNAL */
+    // A char array that is not const often holds binary data, which must not be read as a C string
+    template<size_t N>
+    void buffer_hex_dump(level lvl, char (&text)[N]) const = delete;
+    /** @endcond */
 
 private:
     const char* _tag;

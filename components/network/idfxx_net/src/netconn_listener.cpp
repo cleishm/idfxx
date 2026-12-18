@@ -22,10 +22,10 @@ listener::listener()
 listener::listener(address_family fam)
     : listener(idfxx::unwrap(make(fam))) {}
 
-listener::listener(const endpoint& bind_addr, int backlog)
+listener::listener(const endpoint& bind_addr, uint8_t backlog)
     : listener(idfxx::unwrap(make(bind_addr, backlog))) {}
 
-listener::listener(port_number port, int backlog)
+listener::listener(port_number port, uint8_t backlog)
     : listener(idfxx::unwrap(make(port, backlog))) {}
 #endif
 
@@ -41,7 +41,7 @@ result<listener> listener::make(address_family fam) {
     return listener(*conn, fam);
 }
 
-result<listener> listener::make(const endpoint& bind_addr, int backlog) {
+result<listener> listener::make(const endpoint& bind_addr, uint8_t backlog) {
     auto l = make(bind_addr.family());
     if (!l) {
         return error(l.error());
@@ -55,7 +55,7 @@ result<listener> listener::make(const endpoint& bind_addr, int backlog) {
     return std::move(*l);
 }
 
-result<listener> listener::make(port_number port, int backlog) {
+result<listener> listener::make(port_number port, uint8_t backlog) {
 #ifdef CONFIG_LWIP_IPV6
     return make(endpoint{ipv6_addr::any(), port}, backlog);
 #else
@@ -63,11 +63,11 @@ result<listener> listener::make(port_number port, int backlog) {
 #endif
 }
 
-result<void> listener::try_listen(int backlog) {
+result<void> listener::try_listen(uint8_t backlog) {
     if (_conn == nullptr) {
         return error(errc::invalid_state);
     }
-    auto rc = ::netconn_listen_with_backlog(_conn, static_cast<uint8_t>(backlog));
+    auto rc = ::netconn_listen_with_backlog(_conn, backlog);
     if (rc != ERR_OK) {
         return error(lwip_err_to_error_code(rc));
     }

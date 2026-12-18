@@ -1,4 +1,4 @@
-version: "3.0.2"
+version: "4.0.0"
 description: "Panel I/O interface for SPI- and I2C-connected displays"
 url: "https://github.com/cleishm/idfxx/tree/main/components/displays/idfxx_panel_io"
 repository: "https://github.com/cleishm/idfxx.git"
@@ -14,11 +14,11 @@ dependencies:
     public: true
     override_path: ../../peripherals/idfxx_gpio
   cleishm/idfxx_spi:
-    version: "^3.0.2"
+    version: "^4.0.0"
     public: true
     override_path: ../../peripherals/idfxx_spi
   cleishm/idfxx_i2c:
-    version: "^3.0.2"
+    version: "^4.0.0"
     public: true
     override_path: ../../peripherals/idfxx_i2c
   cleishm/quanta:

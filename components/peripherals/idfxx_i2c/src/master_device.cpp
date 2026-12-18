@@ -11,6 +11,7 @@
 #include <driver/i2c_master.h>
 #include <esp_idf_version.h>
 #include <esp_log.h>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <utility>
@@ -54,9 +55,22 @@ resolve_scl_speed(const master_bus& bus, const master_device::config& cfg) {
     return cfg.scl_speed.value_or(bus.frequency());
 }
 
+// The SCL wait time for the driver, in microseconds: 0 to select the driver default, or
+// config::scl_wait shortened to fit the driver's field. At the first transfer, the driver shortens
+// it again to the hardware limit and stores the shortened value.
+static uint32_t resolve_scl_wait_us(const master_device::config& cfg) {
+    if (!cfg.scl_wait) {
+        return 0;
+    }
+    return static_cast<uint32_t>(std::min<std::chrono::microseconds::rep>(
+        cfg.scl_wait->count(), std::numeric_limits<uint32_t>::max()
+    ));
+}
+
 static result<i2c_master_dev_handle_t>
 make_device(master_bus& bus, uint16_t address, const master_device::config& cfg) {
-    if ((cfg.scl_speed && cfg.scl_speed->count() <= 0) || cfg.scl_wait_us == 0u) {
+    if ((cfg.scl_speed && cfg.scl_speed->count() <= 0) ||
+        (cfg.scl_wait && cfg.scl_wait->count() <= 0)) {
         return error(errc::invalid_arg);
     }
     auto scl_speed = resolve_scl_speed(bus, cfg);
@@ -69,7 +83,7 @@ make_device(master_bus& bus, uint16_t address, const master_device::config& cfg)
 #endif
         .device_address = address,
         .scl_speed_hz = static_cast<uint32_t>(scl_speed.count()),
-        .scl_wait_us = cfg.scl_wait_us.value_or(0), // 0 selects the driver default
+        .scl_wait_us = resolve_scl_wait_us(cfg),
         .flags = {
             .disable_ack_check = cfg.disable_ack_check ? 1u : 0u,
         },

@@ -26,7 +26,7 @@ Add to your project's `idf_component.yml`:
 ```yaml
 dependencies:
   idfxx_panel_io:
-    version: "^3.0.0"
+    version: "^4.0.0"
 ```
 
 Or add `idfxx_panel_io` to the `REQUIRES` list in your component's `CMakeLists.txt`.
@@ -255,7 +255,7 @@ idfxx::lcd::stmpe610 touch(touch_panel_io, std::move(touch_config));
 - `scl_speed` - I2C SCL frequency (`quanta::frequency::hertz`, required)
 - `on_color_transfer_done` - Optional callback invoked when color data transfer completes
 - `control_phase_bytes` - Bytes used to encode control information (e.g. D/C selection)
-- `dc_bit_offset` - Offset of the D/C selection bit in the control phase
+- `dc_bit_offset` - Offset of the D/C selection bit in the control phase, in bits
 - `lcd_cmd_bits` - Command bits (typically 8, required)
 - `lcd_param_bits` - Parameter bits (typically 8, required)
 - `flags` - Extra flags to fine-tune the I2C device:

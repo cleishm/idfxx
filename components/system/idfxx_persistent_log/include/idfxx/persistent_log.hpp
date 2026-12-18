@@ -528,7 +528,7 @@ struct writer_config {
     /// smallest stack that FreeRTOS accepts. A flush needs far more than that, and the default
     /// allows for it.
     size_t stack_size = 4096;
-    /// The writer task's priority. Must be less than `configMAX_PRIORITIES`.
+    /// The writer task's priority.
     idfxx::task_priority priority = 1;
 };
 
@@ -1419,7 +1419,6 @@ private:
  *         - The writer's interval is less than a tick, or more than the longest allowed (see
  *           @ref writer_config::interval).
  *         - The writer's stack is smaller than `configMINIMAL_STACK_SIZE`.
- *         - The writer's priority is not less than `configMAX_PRIORITIES`.
  *         - The fault slot count is 0.
  *         - The fault slot size is 512 bytes or less, or isn't a multiple of the storage's sector
  *           size.
@@ -1540,7 +1539,6 @@ void start(config cfg = {});
  *         - The writer's interval is less than a tick, or more than the longest allowed (see
  *           @ref writer_config::interval).
  *         - The writer's stack is smaller than `configMINIMAL_STACK_SIZE`.
- *         - The writer's priority is not less than `configMAX_PRIORITIES`.
  *         - The fault slot count is 0.
  *         - The fault slot size is 512 bytes or less, or isn't a multiple of the storage's sector
  *           size.

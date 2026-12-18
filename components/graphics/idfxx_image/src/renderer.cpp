@@ -456,8 +456,8 @@ result<renderer> make_decoded_renderer(
     }
 
     const rect output{
-        .x = static_cast<int32_t>(g.output.x0),
-        .y = static_cast<int32_t>(g.output.y0),
+        .x = static_cast<int>(g.output.x0),
+        .y = static_cast<int>(g.output.y0),
         .width = static_cast<size_t>(g.output.width()),
         .height = static_cast<size_t>(g.output.height()),
     };

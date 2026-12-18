@@ -974,8 +974,8 @@ struct ap_config {
     uint8_t channel = 1;
     /// Authentication mode.
     enum auth_mode authmode = auth_mode::open;
-    /// Whether SSID is hidden (0 = broadcast).
-    uint8_t ssid_hidden = 0;
+    /// Whether the access point hides its SSID.
+    bool ssid_hidden = false;
     /// Maximum number of connected stations.
     uint8_t max_connection = 4;
     /// Beacon interval in TU (1 TU = 1024 µs).
@@ -1102,7 +1102,7 @@ struct csi_config {
     bool ltf_merge_en = true;      /*!< Enable LTF merging. */
     bool channel_filter_en = true; /*!< Enable channel filter. */
     bool manu_scale = false;       /*!< Manually scale CSI data. */
-    uint8_t shift = 0;             /*!< Manual scale shift value. */
+    uint8_t shift = 0;             /*!< Manual scale shift value (0..15). */
     bool dump_ack_en = false;      /*!< Enable dumping ACK frames. */
 
     [[nodiscard]] constexpr bool operator==(const csi_config&) const noexcept = default;
@@ -3318,10 +3318,12 @@ void set_csi(bool en);
 /**
  * @brief Sets the CSI configuration.
  *
- * @param cfg The CSI configuration.
+ * @param cfg The CSI configuration. Each numeric field must fit the field that the driver stores it
+ *            in.
  *
  * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
- * @throws std::system_error on failure.
+ * @throws std::system_error with `idfxx::errc::invalid_arg` if a field of @p cfg is out of range.
+ * @throws std::system_error on other failures.
  */
 void set_csi_config(const csi_config& cfg);
 
@@ -3358,8 +3360,10 @@ void set_csi_rx_cb(csi_rx_cb cb, void* ctx);
 /**
  * @brief Sets the CSI configuration.
  *
- * @param cfg The CSI configuration.
+ * @param cfg The CSI configuration. Each numeric field must fit the field that the driver stores it
+ *            in.
  * @return Success, or an error.
+ * @retval idfxx::errc::invalid_arg A field of @p cfg is out of range.
  */
 [[nodiscard]] result<void> try_set_csi_config(const csi_config& cfg);
 
@@ -3425,7 +3429,7 @@ void ftm_resp_set_offset(quanta::spatial::centimeters offset);
  * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
  * @throws std::system_error on failure.
  */
-[[nodiscard]] std::vector<ftm_report_entry> ftm_get_report(size_t max_entries);
+[[nodiscard]] std::vector<ftm_report_entry> ftm_get_report(uint8_t max_entries);
 #endif
 
 /**
@@ -3461,7 +3465,7 @@ result<void> try_ftm_end_session();
  * @param max_entries Maximum number of entries to retrieve.
  * @return A vector of FTM report entries, or an error.
  */
-[[nodiscard]] result<std::vector<ftm_report_entry>> try_ftm_get_report(size_t max_entries);
+[[nodiscard]] result<std::vector<ftm_report_entry>> try_ftm_get_report(uint8_t max_entries);
 
 // =============================================================================
 // Free function API — Miscellaneous
@@ -3902,7 +3906,7 @@ inline void ftm_end_session() {
 inline void ftm_resp_set_offset(quanta::spatial::centimeters offset) {
     unwrap(try_ftm_resp_set_offset(offset));
 }
-inline std::vector<ftm_report_entry> ftm_get_report(size_t max_entries) {
+inline std::vector<ftm_report_entry> ftm_get_report(uint8_t max_entries) {
     return unwrap(try_ftm_get_report(max_entries));
 }
 

@@ -27,6 +27,7 @@
 #include <idfxx/gpio>
 #include <idfxx/lcd/color>
 
+#include <climits>
 #include <cstddef>
 
 struct esp_lcd_panel_t;
@@ -58,6 +59,10 @@ class rgb565_framebuffer;
  * origin at a destination pixel. A write does not retain a reference to the
  * framebuffer: the framebuffer may be redrawn immediately after the call
  * returns.
+ *
+ * Display coordinates are at most @ref max_coordinate(). A write or draw
+ * whose region reaches past @ref max_coordinate() fails with
+ * `errc::invalid_arg`.
  *
  * @code
  * idfxx::lcd::rgb565_framebuffer fb(display.width(), display.height());
@@ -141,6 +146,17 @@ public:
      * @return The height in pixels, or 0 if the driver does not report dimensions.
      */
     [[nodiscard]] size_t display_height() const noexcept { return _swapped ? _width : _height; }
+
+    /**
+     * @brief Returns the largest coordinate that a region can end at.
+     *
+     * The end column and the end row of a region are exclusive. Each is at
+     * most this value. A write or draw whose region ends past it fails with
+     * `errc::invalid_arg`.
+     *
+     * @return `INT_MAX`, the largest coordinate that an `int` holds.
+     */
+    [[nodiscard]] static constexpr size_t max_coordinate() noexcept { return INT_MAX; }
 
     /**
      * @brief Returns whether the X and Y axes are currently swapped.
@@ -538,10 +554,12 @@ public:
      * display.draw_bitmap(0, 0, 240, 40, std::as_bytes(std::span{band}));
      * @endcode
      *
-     * @param x_start    Start column, inclusive. Must be non-negative.
-     * @param y_start    Start row, inclusive. Must be non-negative.
-     * @param x_end      End column, exclusive. Must be greater than @p x_start.
-     * @param y_end      End row, exclusive. Must be greater than @p y_start.
+     * @param x_start    Start column, inclusive.
+     * @param y_start    Start row, inclusive.
+     * @param x_end      End column, exclusive. Must be greater than @p x_start
+     *                   and not greater than @ref max_coordinate().
+     * @param y_end      End row, exclusive. Must be greater than @p y_start
+     *                   and not greater than @ref max_coordinate().
      * @param color_data Pixel data for the region in the panel's native format.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error on error, including `errc::invalid_arg` for an
@@ -549,7 +567,8 @@ public:
      *         exactly the size of the region, and `errc::invalid_state` if the
      *         panel has no ESP-IDF panel handle to draw through.
      */
-    void draw_bitmap(int x_start, int y_start, int x_end, int y_end, byte_view color_data) {
+    void
+    draw_bitmap(size_t x_start, size_t y_start, size_t x_end, size_t y_end, byte_view color_data) {
         unwrap(try_draw_bitmap(x_start, y_start, x_end, y_end, color_data));
     }
 
@@ -601,21 +620,28 @@ public:
      * panel does not retain @p color_data: the buffer may be reused as soon as
      * the call returns.
      *
-     * @param x_start    Start column, inclusive. Must be non-negative.
-     * @param y_start    Start row, inclusive. Must be non-negative.
-     * @param x_end      End column, exclusive. Must be greater than @p x_start.
-     * @param y_end      End row, exclusive. Must be greater than @p y_start.
+     * @param x_start    Start column, inclusive.
+     * @param y_start    Start row, inclusive.
+     * @param x_end      End column, exclusive. Must be greater than @p x_start
+     *                   and not greater than @ref max_coordinate().
+     * @param y_end      End row, exclusive. Must be greater than @p y_start
+     *                   and not greater than @ref max_coordinate().
      * @param color_data Pixel data for the region in the panel's native format.
      * @return Success, or an error.
-     * @retval idfxx::errc::invalid_arg if a start coordinate is negative, or an
-     *         end coordinate is not greater than its start.
+     * @retval idfxx::errc::invalid_arg if an end coordinate is not greater than
+     *         its start, or is greater than @ref max_coordinate().
      * @retval idfxx::errc::invalid_size if @p color_data is not exactly the
      *         size of the region.
      * @retval idfxx::errc::invalid_state if the panel has no ESP-IDF panel
      *         handle to draw through.
      */
-    [[nodiscard]] result<void>
-    try_draw_bitmap(int x_start, int y_start, int x_end, int y_end, byte_view color_data);
+    [[nodiscard]] result<void> try_draw_bitmap(
+        size_t x_start,
+        size_t y_start,
+        size_t x_end,
+        size_t y_end,
+        byte_view color_data
+    );
 
     /**
      * @brief Inverts the color of the display.
@@ -702,13 +728,20 @@ protected:
     /// Hook for @ref idf_handle.
     [[nodiscard]] virtual esp_lcd_panel_handle_t do_idf_handle() const = 0;
     /// Hook for @ref try_draw_bitmap, called only with a valid region and with
-    /// @p color_data exactly the size of that region. An override must not
-    /// return until the pixel data has been consumed, because callers may reuse
-    /// the buffer at once. The default implementation draws via the panel handle
-    /// returned by do_idf_handle(), then waits for queued color transfers on
-    /// the panel I/O handle given at construction, if any.
-    [[nodiscard]] virtual result<void>
-    do_draw_bitmap(int x_start, int y_start, int x_end, int y_end, byte_view color_data);
+    /// @p color_data exactly the size of that region. In a valid region, each
+    /// start is less than its end, and each end is not greater than
+    /// @ref max_coordinate(). An override must not return until the pixel data
+    /// has been consumed, because callers may reuse the buffer at once. The
+    /// default implementation draws via the panel handle returned by
+    /// do_idf_handle(), then waits for queued color transfers on the panel I/O
+    /// handle given at construction, if any.
+    [[nodiscard]] virtual result<void> do_draw_bitmap(
+        size_t x_start,
+        size_t y_start,
+        size_t x_end,
+        size_t y_end,
+        byte_view color_data
+    );
     /// Hook for @ref try_invert_color. The default implementation inverts via
     /// the panel handle returned by do_idf_handle().
     [[nodiscard]] virtual result<void> do_invert_color(bool invert);

@@ -200,7 +200,7 @@ for (size_t y = 0; y < height; ++y) {
 | `orient(src, dst, o)` | Copy `src` into `dst` with `o` applied. |
 | `oriented(src, o[, alloc])` | A new `buffer` holding `src` with `o` applied. It is allocated like `src` when `src` is a buffer, unless `alloc` is given. |
 | `sink<S, P = rgb888>` | Concept: `S&` is callable as `(point, view<const P>)` returning `idfxx::result<void>`. |
-| `rect` | A rectangle with a signed origin, so it can overhang: `x`, `y`, `width`, `height`. |
+| `rect` | A rectangle with a signed origin, so it can overhang: `x`, `y`, `width`, `height`. `right()` and `bottom()` return the column and the row just after it. |
 | `size` | A `width` and a `height`. |
 | `oriented_size(o, w, h)` | The size of a `w` x `h` image with `o` applied. |
 | `filter` | `box`, `bilinear`, `bicubic`, `lanczos3`. |

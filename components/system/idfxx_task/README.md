@@ -13,8 +13,8 @@ Task lifecycle management for ESP32.
 - **Task notifications** for lightweight wake-up (binary and counting semaphore patterns)
 - **Core affinity** for pinning tasks to specific cores
 - **PSRAM stack allocation** for placing task stacks in external memory
-- **Validated configuration**: an out-of-range priority, stack size or core is rejected with
-  `invalid_arg`
+- **Validated configuration**: an out-of-range stack size or core is rejected with `invalid_arg`.
+  An out-of-range priority does not compile (see `idfxx::task_priority` in idfxx_core)
 
 ## Requirements
 
@@ -30,7 +30,7 @@ Add to your project's `idf_component.yml`:
 ```yaml
 dependencies:
   idfxx_task:
-    version: "^3.0.0"
+    version: "^4.0.0"
 ```
 
 Or add `idfxx_task` to the `REQUIRES` list in your component's `CMakeLists.txt`.
@@ -434,7 +434,7 @@ std::string_view name = idfxx::task::current_name();
 ### Task Self-Control (within task function)
 
 - `self.priority()` - Get the current task's priority
-- `self.set_priority(p)` / `self.try_set_priority(p)` - Change the current task's priority
+- `self.set_priority(p)` - Change the current task's priority
 - `self.suspend()` - Suspend the current task until resumed
 
 ### Task Self-Notification (within task function)
@@ -449,7 +449,7 @@ std::string_view name = idfxx::task::current_name();
 ### Configuration Types
 
 - `task::config` - Task configuration (name, stack_size, priority, core_affinity, stack_mem).
-  `priority` must be less than `configMAX_PRIORITIES`. `stack_size` must be at least
+  `priority` is at most `task_priority::max()`. `stack_size` must be at least
   `configMINIMAL_STACK_SIZE` bytes (which grows with `CONFIG_FREERTOS_IDLE_TASK_STACKSIZE`).
   `core_affinity` must be a core that FreeRTOS runs on
 - `idfxx::memory::capabilities` - Memory capability flags (such as `dram` and `spiram`). These are
@@ -459,7 +459,8 @@ std::string_view name = idfxx::task::current_name();
 
 - `idf_handle()` - Get underlying TaskHandle_t (nullptr if detached)
 - `name()` - Get task name
-- `priority()` - Get current priority
+- `priority()` - Get current priority (empty if detached or completed)
+- `stack_high_water_mark()` - Get minimum free stack bytes (empty if detached or completed)
 - `stop_requested()` - Check if stop has been requested
 - `is_completed()` - Check if task function returned (false if detached)
 - `joinable()` - Check if task is owned
@@ -468,16 +469,16 @@ std::string_view name = idfxx::task::current_name();
 
 - `task::current_handle()` - Get current task handle
 - `task::current_name()` - Get current task name
+- `task::current_priority()` - Get current task priority
+- `task::set_current_priority(p)` - Change current task priority
 
 ## Error Handling
 
 Task operations use error codes from `idfxx::errc`:
 
 - `invalid_arg` - Task creation (`make()`, `try_spawn()`, the constructor, `spawn()`) was given a
-  priority of `configMAX_PRIORITIES` or more, a stack smaller than `configMINIMAL_STACK_SIZE`, or a
-  core that FreeRTOS does not run on (`core_1` when `CONFIG_FREERTOS_UNICORE` is set). It is also
-  returned when `set_priority()` / `try_set_priority()` is given a priority of
-  `configMAX_PRIORITIES` or more
+  stack smaller than `configMINIMAL_STACK_SIZE`, or a core that FreeRTOS does not run on (`core_1`
+  when `CONFIG_FREERTOS_UNICORE` is set)
 - `invalid_state` - Task has been detached, already joined, or operation invalid for current state
 - `timeout` - Join did not complete within the specified duration
 

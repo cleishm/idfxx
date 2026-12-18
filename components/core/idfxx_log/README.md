@@ -29,7 +29,7 @@ Add to your project's `idf_component.yml`:
 ```yaml
 dependencies:
   idfxx_log:
-    version: "^1.1.0"
+    version: "^2.0.0"
 ```
 
 Or add `idfxx_log` to the `REQUIRES` list in your component's `CMakeLists.txt`.
@@ -98,6 +98,27 @@ void configure_logging() {
 
     // Set the default level for all tags
     idfxx::log::set_default_level(idfxx::log::level::info);
+}
+```
+
+### Buffer Dumps
+
+The buffer functions log bytes as hexadecimal values, as characters, or as a hex dump. They take
+any contiguous range of `std::byte` or `uint8_t`, a pointer and a length, or a text. There is no
+limit on the length of the data:
+
+```cpp
+#include <idfxx/log>
+
+static constexpr idfxx::log::logger logger{"storage"};
+
+void show_sector(const std::vector<uint8_t>& sector) {
+    logger.buffer_hex_dump(idfxx::log::level::info, std::span(sector).first(64));
+}
+
+void show_reply(const void* reply, size_t length) {
+    idfxx::log::buffer_hex(idfxx::log::level::debug, "modem", {reply, length});
+    idfxx::log::buffer_char(idfxx::log::level::debug, "modem", "AT+CSQ");
 }
 ```
 
@@ -176,6 +197,9 @@ void start_counting_all() {
 | `log()`              | Log at a specified level     |
 | `set_level()`        | Set level for a tag          |
 | `set_default_level()`| Set default level            |
+| `buffer_hex()`       | Log bytes as hex values      |
+| `buffer_char()`      | Log bytes as characters      |
+| `buffer_hex_dump()`  | Log bytes as a hex dump      |
 | `add_sink()`         | Add a sink                   |
 | `try_add_sink()`     | Add a sink (result-based)    |
 | `remove_sink()`      | Remove a sink                |
@@ -193,16 +217,19 @@ void start_counting_all() {
 
 ### Logger Methods
 
-| Method        | Description                          |
-|---------------|--------------------------------------|
-| `error()`     | Log at error level                   |
-| `warn()`      | Log at warning level                 |
-| `info()`      | Log at info level                    |
-| `debug()`     | Log at debug level                   |
-| `verbose()`   | Log at verbose level                 |
-| `log()`       | Log at a specified level             |
-| `set_level()` | Set runtime level for this tag       |
-| `tag()`       | Get the tag associated with a logger |
+| Method              | Description                          |
+|---------------------|--------------------------------------|
+| `error()`           | Log at error level                   |
+| `warn()`            | Log at warning level                 |
+| `info()`            | Log at info level                    |
+| `debug()`           | Log at debug level                   |
+| `verbose()`         | Log at verbose level                 |
+| `log()`             | Log at a specified level             |
+| `set_level()`       | Set runtime level for this tag       |
+| `buffer_hex()`      | Log bytes as hex values              |
+| `buffer_char()`     | Log bytes as characters              |
+| `buffer_hex_dump()` | Log bytes as a hex dump              |
+| `tag()`             | Get the tag associated with a logger |
 
 ### Macros
 
@@ -280,6 +307,13 @@ The logging functions do not report errors.
   uses up to about `CONFIG_IDFXX_LOG_SINK_MAX_LINE` plus 64 bytes more, plus the stack that the
   sinks themselves use. The options' help text has the details. Tasks with small stacks that log
   (such as ESP-IDF's `sys_evt`) may need larger stacks.
+- **Buffer dumps**: `buffer_hex()`, `buffer_char()` and `buffer_hex_dump()` take bytes as an
+  `idfxx::byte_view` and text as a `std::string_view`. A range of `char` is not accepted as
+  bytes. Pass it as a `std::string_view`, or pass `std::as_bytes()` of a span over it. A `const
+  char` array, such as a string literal, is read as a C string, so its text ends before its first
+  null character. A `char` array that is not `const` does not compile, because it often holds
+  binary data. Pass it as `{buf, n}` to log `n` bytes, or as `std::string_view{buf}` to read it as a
+  C string. Every byte is logged, whatever the length of the data.
 - **Format string safety**: Unlike printf-style `ESP_LOGx` macros, format errors are caught at
   compile time.
 

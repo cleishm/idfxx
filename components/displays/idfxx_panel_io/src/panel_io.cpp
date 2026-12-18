@@ -130,8 +130,8 @@ result<panel_io> panel_io::make(idfxx::i2c::master_bus& i2c_bus, panel_io::i2c_c
 
     // Assign members individually rather than via a designated initializer.
     // The field order (and the type of dc_bit_offset) differs between ESP-IDF
-    // 5.5 and 6.0. Value-initializing the struct first zeroes every field,
-    // including any flags that ESP-IDF adds later.
+    // 5.5 and 6.0. A uint8_t fits both types of dc_bit_offset. Value-initializing the struct first
+    // zeroes every field, including any flags that ESP-IDF adds later.
     esp_lcd_panel_io_i2c_config_t lcd_config{};
     lcd_config.dev_addr = cfg.device_address;
     lcd_config.scl_speed_hz = static_cast<uint32_t>(cfg.scl_speed->count());

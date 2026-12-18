@@ -1,4 +1,4 @@
-version: "3.0.2"
+version: "4.0.0"
 description: "Type-safe IP transport API (BSD sockets + Netconn) for ESP-IDF"
 url: "https://github.com/cleishm/idfxx/tree/main/components/network/idfxx_net"
 repository: "https://github.com/cleishm/idfxx.git"

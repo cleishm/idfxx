@@ -97,7 +97,7 @@ TEST_CASE("task priority can be retrieved", "[idfxx][task]") {
     );
     TEST_ASSERT_TRUE(t.has_value());
 
-    TEST_ASSERT_EQUAL(7, t->priority().value());
+    TEST_ASSERT_EQUAL(7, t->priority()->value());
 }
 
 TEST_CASE("task stack_high_water_mark returns sensible value", "[idfxx][task]") {
@@ -108,9 +108,10 @@ TEST_CASE("task stack_high_water_mark returns sensible value", "[idfxx][task]") 
     TEST_ASSERT_TRUE(t.has_value());
 
     idfxx::delay(50ms);
-    size_t hwm = t->stack_high_water_mark();
-    TEST_ASSERT_GREATER_THAN(0, hwm);
-    TEST_ASSERT_LESS_THAN(stack_size, hwm);
+    auto hwm = t->stack_high_water_mark();
+    TEST_ASSERT_TRUE(hwm.has_value());
+    TEST_ASSERT_GREATER_THAN(0, *hwm);
+    TEST_ASSERT_LESS_THAN(stack_size, *hwm);
 }
 
 TEST_CASE("task priority can be changed", "[idfxx][task]") {
@@ -119,53 +120,25 @@ TEST_CASE("task priority can be changed", "[idfxx][task]") {
     );
     TEST_ASSERT_TRUE(t.has_value());
 
-    TEST_ASSERT_EQUAL(5, t->priority().value());
+    TEST_ASSERT_EQUAL(5, t->priority()->value());
 
     auto set_result = t->try_set_priority(10);
     TEST_ASSERT_TRUE(set_result.has_value());
-    TEST_ASSERT_EQUAL(10, t->priority().value());
+    TEST_ASSERT_EQUAL(10, t->priority()->value());
 }
 
-TEST_CASE("task try_set_priority rejects out-of-range priority", "[idfxx][task]") {
-    task::config cfg{.name = "set_prio_bad", .priority = 5};
+TEST_CASE("task try_set_priority accepts the highest priority", "[idfxx][task]") {
+    task::config cfg{.name = "set_prio_max", .priority = 5};
     auto t = task::make(cfg, [](task::self&) { idfxx::delay(100ms); });
     TEST_ASSERT_TRUE(t.has_value());
 
-    auto r = t->try_set_priority(configMAX_PRIORITIES);
-    TEST_ASSERT_FALSE(r.has_value());
-    TEST_ASSERT_EQUAL_INT32(std::to_underlying(errc::invalid_arg), r.error().value());
-    TEST_ASSERT_EQUAL_INT32(5, t->priority().value());
-
-    TEST_ASSERT_TRUE(t->try_set_priority(configMAX_PRIORITIES - 1).has_value());
-    TEST_ASSERT_EQUAL_INT32(configMAX_PRIORITIES - 1, t->priority().value());
-}
-
-TEST_CASE("task try_set_priority checks the priority before the task state", "[idfxx][task]") {
-    auto t = task::make(task::config{.name = "set_prio_done"}, [](task::self&) {});
-    TEST_ASSERT_TRUE(t.has_value());
-    TEST_ASSERT_TRUE(t->try_detach().has_value());
-
-    auto r = t->try_set_priority(configMAX_PRIORITIES);
-    TEST_ASSERT_FALSE(r.has_value());
-    TEST_ASSERT_EQUAL_INT32(std::to_underlying(errc::invalid_arg), r.error().value());
+    TEST_ASSERT_TRUE(t->try_set_priority(task_priority::max()).has_value());
+    TEST_ASSERT_EQUAL_INT32(configMAX_PRIORITIES - 1, t->priority()->value());
 }
 
 // =============================================================================
 // Config validation tests
 // =============================================================================
-
-TEST_CASE("task::make rejects priority of configMAX_PRIORITIES", "[idfxx][task][config]") {
-    std::atomic<bool> ran{false};
-    auto t = task::make(
-        task::config{.name = "bad_prio", .priority = configMAX_PRIORITIES},
-        [&ran](task::self&) { ran.store(true); }
-    );
-    TEST_ASSERT_FALSE(t.has_value());
-    TEST_ASSERT_EQUAL_INT32(std::to_underlying(errc::invalid_arg), t.error().value());
-
-    idfxx::delay(20ms);
-    TEST_ASSERT_FALSE(ran.load());
-}
 
 TEST_CASE("task::make accepts priority of configMAX_PRIORITIES - 1", "[idfxx][task][config]") {
     std::atomic<unsigned int> prio{0};
@@ -225,15 +198,10 @@ TEST_CASE("task::try_spawn rejects an invalid config", "[idfxx][task][config]") 
     static std::atomic<bool> ran{false};
     ran.store(false);
 
-    task::config bad{.name = "spawn_bad", .priority = configMAX_PRIORITIES};
-    auto r = task::try_spawn(bad, [](task::self&) { ran.store(true); });
+    task::config small{.name = "spawn_small", .stack_size = configMINIMAL_STACK_SIZE - 1};
+    auto r = task::try_spawn(small, [](task::self&) { ran.store(true); });
     TEST_ASSERT_FALSE(r.has_value());
     TEST_ASSERT_EQUAL_INT32(std::to_underlying(errc::invalid_arg), r.error().value());
-
-    task::config small{.name = "spawn_small", .stack_size = configMINIMAL_STACK_SIZE - 1};
-    auto r2 = task::try_spawn(small, [](task::self&) { ran.store(true); });
-    TEST_ASSERT_FALSE(r2.has_value());
-    TEST_ASSERT_EQUAL_INT32(std::to_underlying(errc::invalid_arg), r2.error().value());
 
     idfxx::delay(20ms);
     TEST_ASSERT_FALSE(ran.load());
@@ -434,11 +402,38 @@ TEST_CASE("task operations fail after completion", "[idfxx][task]") {
     TEST_ASSERT_FALSE(priority_result.has_value());
     TEST_ASSERT_EQUAL(std::to_underlying(errc::invalid_state), priority_result.error().value());
 
-    // priority() should return 0
-    TEST_ASSERT_EQUAL(0, t->priority().value());
+    // priority() and stack_high_water_mark() should be empty
+    TEST_ASSERT_FALSE(t->priority().has_value());
+    TEST_ASSERT_FALSE(t->stack_high_water_mark().has_value());
 
     // resume_from_isr should return false
     TEST_ASSERT_FALSE(t->resume_from_isr());
+}
+
+TEST_CASE("task priority and stack_high_water_mark are empty after join", "[idfxx][task]") {
+    auto t = task::make(task::config{.name = "query_after_join"}, [](task::self& self) {
+        // Return immediately
+    });
+    TEST_ASSERT_TRUE(t.has_value());
+
+    TEST_ASSERT_TRUE(t->try_join().has_value());
+
+    TEST_ASSERT_FALSE(t->priority().has_value());
+    TEST_ASSERT_FALSE(t->stack_high_water_mark().has_value());
+}
+
+TEST_CASE("task priority and stack_high_water_mark are empty after detach", "[idfxx][task]") {
+    auto t = task::make(
+        task::config{.name = "query_after_detach"}, [](task::self& self) { idfxx::delay(100ms); }
+    );
+    TEST_ASSERT_TRUE(t.has_value());
+    TEST_ASSERT_TRUE(t->priority().has_value());
+    TEST_ASSERT_TRUE(t->stack_high_water_mark().has_value());
+
+    TEST_ASSERT_TRUE(t->try_detach().has_value());
+
+    TEST_ASSERT_FALSE(t->priority().has_value());
+    TEST_ASSERT_FALSE(t->stack_high_water_mark().has_value());
 }
 
 TEST_CASE("task detach succeeds after completion", "[idfxx][task]") {
@@ -857,11 +852,10 @@ TEST_CASE("task::self suspend and resume from another task", "[idfxx][task][self
 TEST_CASE("task::self priority round-trip", "[idfxx][task][self]") {
     std::atomic<unsigned int> initial_prio{0};
     std::atomic<unsigned int> changed_prio{0};
-    std::atomic<bool> set_ok{false};
 
     auto t = task::make(task::config{.name = "self_prio", .priority = 7}, [&](task::self& self) {
         initial_prio.store(self.priority().value());
-        set_ok.store(self.try_set_priority(12).has_value());
+        self.set_priority(12);
         changed_prio.store(self.priority().value());
         idfxx::delay(100ms);
     });
@@ -870,27 +864,34 @@ TEST_CASE("task::self priority round-trip", "[idfxx][task][self]") {
     // Wait for task to complete its priority operations
     idfxx::delay(50ms);
     TEST_ASSERT_EQUAL(7, initial_prio.load());
-    TEST_ASSERT_TRUE(set_ok.load());
     TEST_ASSERT_EQUAL(12, changed_prio.load());
 }
 
-TEST_CASE("task::self try_set_priority rejects out-of-range priority", "[idfxx][task][self]") {
-    std::atomic<bool> done{false};
-    std::atomic<int> err{0};
-    std::atomic<unsigned int> prio_after{0};
+TEST_CASE("task::current_priority returns the current task's priority", "[idfxx][task]") {
+    std::atomic<unsigned int> prio{0};
 
-    auto t = task::make({.name = "self_prio_bad", .priority = 7}, [&](task::self& self) {
-        auto r = self.try_set_priority(configMAX_PRIORITIES);
-        err.store(r.has_value() ? 0 : r.error().value());
-        prio_after.store(self.priority().value());
-        done.store(true);
+    auto t = task::make(task::config{.name = "cur_prio", .priority = 7}, [&](task::self&) {
+        prio.store(task::current_priority().value());
+        idfxx::delay(100ms);
     });
     TEST_ASSERT_TRUE(t.has_value());
 
-    TEST_ASSERT_TRUE(t->try_join(1s).has_value());
-    TEST_ASSERT_TRUE(done.load());
-    TEST_ASSERT_EQUAL_INT32(std::to_underlying(errc::invalid_arg), err.load());
-    TEST_ASSERT_EQUAL_INT32(7, prio_after.load());
+    idfxx::delay(50ms);
+    TEST_ASSERT_EQUAL(7, prio.load());
+}
+
+TEST_CASE("task::set_current_priority changes the current task's priority", "[idfxx][task]") {
+    std::atomic<unsigned int> prio{0};
+
+    auto t = task::make(task::config{.name = "set_cur_prio", .priority = 7}, [&](task::self&) {
+        task::set_current_priority(9);
+        prio.store(task::current_priority().value());
+        idfxx::delay(100ms);
+    });
+    TEST_ASSERT_TRUE(t.has_value());
+
+    idfxx::delay(50ms);
+    TEST_ASSERT_EQUAL(9, prio.load());
 }
 
 TEST_CASE("task::self stack_high_water_mark returns sensible value", "[idfxx][task][self]") {
@@ -1712,17 +1713,6 @@ TEST_CASE("task constructor throws invalid_arg on an invalid config", "[idfxx][t
     std::atomic<bool> ran{false};
     bool threw = false;
     try {
-        task t({.name = "exc_bad_prio", .priority = configMAX_PRIORITIES}, [&ran](task::self&) {
-            ran.store(true);
-        });
-    } catch (const std::system_error& e) {
-        threw = true;
-        TEST_ASSERT_EQUAL_INT32(std::to_underlying(errc::invalid_arg), e.code().value());
-    }
-    TEST_ASSERT_TRUE(threw);
-
-    threw = false;
-    try {
         task::config cfg{.name = "exc_small", .stack_size = configMINIMAL_STACK_SIZE - 1};
         task t(cfg, [&ran](task::self&) { ran.store(true); });
     } catch (const std::system_error& e) {
@@ -1741,7 +1731,7 @@ TEST_CASE("task::spawn throws invalid_arg on an invalid config", "[idfxx][task][
 
     bool threw = false;
     try {
-        task::config cfg{.name = "exc_spawn_bad", .priority = configMAX_PRIORITIES};
+        task::config cfg{.name = "exc_spawn_bad", .stack_size = configMINIMAL_STACK_SIZE - 1};
         task::spawn(cfg, [](task::self&) { ran.store(true); });
     } catch (const std::system_error& e) {
         threw = true;
@@ -1761,37 +1751,6 @@ TEST_CASE("task::spawn runs a valid config", "[idfxx][task]") {
 
     idfxx::delay(100ms);
     TEST_ASSERT_TRUE(ran.load());
-}
-
-TEST_CASE("set_priority throws invalid_arg on an out-of-range priority", "[idfxx][task]") {
-    std::atomic<bool> self_threw{false};
-    std::atomic<int> self_err{0};
-    task t({.name = "exc_set_prio", .priority = 5}, [&](task::self& self) {
-        try {
-            self.set_priority(configMAX_PRIORITIES);
-        } catch (const std::system_error& e) {
-            self_threw.store(true);
-            self_err.store(e.code().value());
-        }
-        while (!self.stop_requested()) {
-            idfxx::delay(10ms);
-        }
-    });
-
-    bool threw = false;
-    try {
-        t.set_priority(configMAX_PRIORITIES);
-    } catch (const std::system_error& e) {
-        threw = true;
-        TEST_ASSERT_EQUAL_INT32(std::to_underlying(errc::invalid_arg), e.code().value());
-    }
-    TEST_ASSERT_TRUE(threw);
-    TEST_ASSERT_EQUAL_INT32(5, t.priority().value());
-
-    t.request_stop();
-    t.join(1s);
-    TEST_ASSERT_TRUE(self_threw.load());
-    TEST_ASSERT_EQUAL_INT32(std::to_underlying(errc::invalid_arg), self_err.load());
 }
 
 #endif // CONFIG_COMPILER_CXX_EXCEPTIONS

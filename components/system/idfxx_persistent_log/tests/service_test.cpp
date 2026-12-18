@@ -1928,23 +1928,19 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "persistent_log writer priority and stack must be ones FreeRTOS takes",
+    "persistent_log writer stack must be one FreeRTOS takes, and the highest priority starts",
     "[persistent_log]"
 ) {
     idfxx::test::run_after_each_test(stop_log);
-    constexpr unsigned priorities = configMAX_PRIORITIES;
-
-    TEST_ASSERT_TRUE(fails_with(
-        pl::try_start(writer_config_of({.priority = priorities})), idfxx::errc::invalid_arg
-    ));
-    TEST_ASSERT_TRUE(fails_with(pl::try_read_text(), idfxx::errc::invalid_state));
 
     TEST_ASSERT_TRUE(
         fails_with(pl::try_start(writer_config_of({.stack_size = 0})), idfxx::errc::invalid_arg)
     );
     TEST_ASSERT_TRUE(fails_with(pl::try_read_text(), idfxx::errc::invalid_state));
 
-    TEST_ASSERT_TRUE(pl::try_start(writer_config_of({.priority = priorities - 1})).has_value());
+    TEST_ASSERT_TRUE(
+        pl::try_start(writer_config_of({.priority = idfxx::task_priority::max()})).has_value()
+    );
     stop_checked();
 }
 

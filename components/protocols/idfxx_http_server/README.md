@@ -33,7 +33,7 @@ Add to your project's `idf_component.yml`:
 ```yaml
 dependencies:
   idfxx_http_server:
-    version: "^3.0.0"
+    version: "^4.0.0"
 ```
 
 Or add `idfxx_http_server` to the `REQUIRES` list in your component's `CMakeLists.txt`.
@@ -125,7 +125,7 @@ srv.on_get("/items", [&](idfxx::http::request& req) -> idfxx::result<void> {
 
 Only the status codes that the server can pass to an error handler are accepted (`error_status`). A
 constant `status_code` outside that set fails to compile. A status code known only at run time is
-checked with `error_status::from()`.
+checked with `error_status::make()`.
 
 ### Reading Large WebSocket Frames
 
@@ -167,9 +167,9 @@ idfxx::http::server srv({.server_port = 80, .bind_to_device = "st1"});
 - `request` - Non-owning view of an HTTP request (valid only during handler invocation)
 - `request::ws_frame_reader` - Reads one WebSocket frame's payload in parts (ESP-IDF 6.1+)
 - `server` - HTTP server with RAII lifecycle and handler registration
-- `status_code` - HTTP response status codes
+- `status_code` - HTTP response status codes (from `idfxx_http`)
 - `error_status` - A `status_code` that the server can pass to an error handler (checked at compile
-  time, or at run time with `error_status::from()`)
+  time, or at run time with `error_status::make()`)
 
 ### `request`
 
@@ -323,7 +323,15 @@ idfxx::http::server srv({.server_port = 80, .bind_to_device = "st1"});
 - **Limits and keep-alive tuning**: `max_req_hdr_len` and `max_uri_len` default to the project's
   `CONFIG_HTTPD_MAX_REQ_HDR_LEN` and `CONFIG_HTTPD_MAX_URI_LEN` settings. `keep_alive_idle`,
   `keep_alive_interval` and `keep_alive_count` default to `std::nullopt` to let the driver choose.
-  An explicit value of zero or less is rejected with `invalid_arg`
+  An explicit keep-alive time of zero or less, or a `keep_alive_count` of zero, is rejected with
+  `invalid_arg`. The idle time plus the count times the interval is limited to `UINT32_MAX`
+  milliseconds (about 49.7 days). A longer combination is shortened. The idle time is kept. The
+  count is reduced first, then the interval. For a setting that is `std::nullopt`, the combination
+  uses the driver's value, which can also be reduced
+- **Socket timeouts**: `recv_wait_timeout` and `send_wait_timeout` default to 5 seconds. Set them
+  to `std::nullopt` to wait without a limit. A value of zero or less is rejected with
+  `invalid_arg`. A negative `linger_timeout` is also rejected with `invalid_arg`. A
+  `linger_timeout` longer than 32767 seconds (about 9.1 hours) is shortened to 32767 seconds
 - **Interface binding**: `bind_to_device` takes the lwIP interface name (e.g. `"st1"`, from
   `esp_netif_get_netif_impl_name()`), not the esp_netif key. The interface must exist when the
   server starts. Otherwise, starting fails. Names of 6 or more characters are rejected with

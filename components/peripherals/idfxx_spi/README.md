@@ -25,7 +25,7 @@ Add to your project's `idf_component.yml`:
 ```yaml
 dependencies:
   idfxx_spi:
-    version: "^3.0.0"
+    version: "^4.0.0"
 ```
 
 Or add `idfxx_spi` to the `REQUIRES` list in your component's `CMakeLists.txt`.

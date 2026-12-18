@@ -62,12 +62,40 @@ static_assert(task_priority{3} > task_priority{2});
 static_assert(task_priority{2} <= task_priority{2});
 static_assert(task_priority{2} >= task_priority{2});
 
-// Implicit conversion from unsigned int
+// Implicit conversion from a constant unsigned int
 static_assert(std::is_convertible_v<unsigned int, task_priority>);
+
+// The lowest priority is level 0, the priority of the idle task
+static_assert(task_priority::min().value() == 0);
+static_assert(task_priority::min() == task_priority{});
+
+// The highest priority is the highest level that FreeRTOS takes
+static_assert(task_priority::max().value() == configMAX_PRIORITIES - 1);
+static_assert(task_priority{configMAX_PRIORITIES - 1} == task_priority::max());
 
 // =============================================================================
 // task_priority runtime tests
 // =============================================================================
+
+TEST_CASE("task_priority::make accepts the highest priority", "[idfxx][cpu]") {
+    auto r = task_priority::make(configMAX_PRIORITIES - 1);
+    TEST_ASSERT_TRUE(r.has_value());
+    TEST_ASSERT_EQUAL_UINT32(configMAX_PRIORITIES - 1, r->value());
+    TEST_ASSERT_TRUE(*r == task_priority::max());
+}
+
+TEST_CASE("task_priority::make rejects a level above the highest priority", "[idfxx][cpu]") {
+    auto r = task_priority::make(task_priority::max().value() + 1);
+    TEST_ASSERT_FALSE(r.has_value());
+    TEST_ASSERT_TRUE(r.error() == errc::invalid_arg);
+}
+
+TEST_CASE("task_priority from a constant equals one from make", "[idfxx][cpu]") {
+    constexpr task_priority constant = 7;
+    auto made = task_priority::make(7);
+    TEST_ASSERT_TRUE(made.has_value());
+    TEST_ASSERT_TRUE(constant == *made);
+}
 
 TEST_CASE("to_string(task_priority) outputs value", "[idfxx][cpu]") {
     auto s = to_string(task_priority{0});

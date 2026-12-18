@@ -59,7 +59,7 @@ public:
         /// GPIO number for hardware reset, or idfxx::gpio::nc() if not used
         gpio reset_gpio = gpio::nc();
         /// Display height in pixels (64 or 32)
-        uint32_t height = 64;
+        size_t height = 64;
         /// Active level for the panel reset signal
         gpio::level reset_active_level = gpio::level::low;
         /**
@@ -171,8 +171,13 @@ private:
 
     // lcd::panel customization hooks.
     [[nodiscard]] esp_lcd_panel_handle_t do_idf_handle() const override;
-    [[nodiscard]] result<void>
-    do_draw_bitmap(int x_start, int y_start, int x_end, int y_end, byte_view color_data) override;
+    [[nodiscard]] result<void> do_draw_bitmap(
+        size_t x_start,
+        size_t y_start,
+        size_t x_end,
+        size_t y_end,
+        byte_view color_data
+    ) override;
 
     esp_lcd_panel_io_handle_t _io_handle = nullptr;
     esp_lcd_panel_handle_t _handle = nullptr;

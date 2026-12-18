@@ -8,8 +8,13 @@
 
 /// @cond INTERNAL
 
+#include <idfxx/chrono>
+#include <idfxx/http/detail/keepalive.hpp>
+#include <idfxx/http/detail/linger.hpp>
 #include <idfxx/http/server>
 
+#include <chrono>
+#include <cstdint>
 #include <esp_http_server.h>
 #include <utility>
 
@@ -28,9 +33,14 @@ idfxx::result<void> idfxx::http::server::_populate_httpd_config(
     if (cfg.max_req_hdr_len == 0 || cfg.max_uri_len == 0) {
         return idfxx::error(idfxx::errc::invalid_arg);
     }
+    if ((cfg.recv_wait_timeout.has_value() && cfg.recv_wait_timeout->count() <= 0) ||
+        (cfg.send_wait_timeout.has_value() && cfg.send_wait_timeout->count() <= 0) ||
+        cfg.linger_timeout.count() < 0) {
+        return idfxx::error(idfxx::errc::invalid_arg);
+    }
     if ((cfg.keep_alive_idle.has_value() && cfg.keep_alive_idle->count() <= 0) ||
         (cfg.keep_alive_interval.has_value() && cfg.keep_alive_interval->count() <= 0) ||
-        (cfg.keep_alive_count.has_value() && *cfg.keep_alive_count <= 0)) {
+        (cfg.keep_alive_count.has_value() && *cfg.keep_alive_count == 0)) {
         return idfxx::error(idfxx::errc::invalid_arg);
     }
 
@@ -47,18 +57,24 @@ idfxx::result<void> idfxx::http::server::_populate_httpd_config(
     httpd_cfg.max_resp_headers = cfg.max_resp_headers;
     httpd_cfg.max_req_hdr_len = cfg.max_req_hdr_len;
     httpd_cfg.max_uri_len = cfg.max_uri_len;
-    httpd_cfg.recv_wait_timeout = static_cast<uint16_t>(cfg.recv_wait_timeout.count());
-    httpd_cfg.send_wait_timeout = static_cast<uint16_t>(cfg.send_wait_timeout.count());
+    using idfxx::chrono::detail::saturating_ceil;
+    // For a value of zero, httpd waits without a limit
+    httpd_cfg.recv_wait_timeout = cfg.recv_wait_timeout
+        ? saturating_ceil<std::chrono::duration<uint16_t>>(*cfg.recv_wait_timeout).count()
+        : 0;
+    httpd_cfg.send_wait_timeout = cfg.send_wait_timeout
+        ? saturating_ceil<std::chrono::duration<uint16_t>>(*cfg.send_wait_timeout).count()
+        : 0;
     httpd_cfg.lru_purge_enable = cfg.lru_purge_enable;
     httpd_cfg.enable_so_linger = cfg.enable_so_linger;
-    httpd_cfg.linger_timeout = static_cast<int>(cfg.linger_timeout.count());
+    httpd_cfg.linger_timeout = idfxx::http::detail::linger_field(cfg.linger_timeout);
     httpd_cfg.keep_alive_enable = cfg.keep_alive_enable;
-    // For a value of zero, httpd uses its own keep-alive defaults.
-    httpd_cfg.keep_alive_idle =
-        cfg.keep_alive_idle ? static_cast<int>(cfg.keep_alive_idle->count()) : 0;
-    httpd_cfg.keep_alive_interval =
-        cfg.keep_alive_interval ? static_cast<int>(cfg.keep_alive_interval->count()) : 0;
-    httpd_cfg.keep_alive_count = cfg.keep_alive_count.value_or(0);
+    const auto keep_alive = idfxx::http::detail::make_keep_alive_fields(
+        cfg.keep_alive_idle, cfg.keep_alive_interval, cfg.keep_alive_count
+    );
+    httpd_cfg.keep_alive_idle = keep_alive.idle;
+    httpd_cfg.keep_alive_interval = keep_alive.interval;
+    httpd_cfg.keep_alive_count = keep_alive.count;
 
     if (cfg.wildcard_uri_match) {
         httpd_cfg.uri_match_fn = httpd_uri_match_wildcard;

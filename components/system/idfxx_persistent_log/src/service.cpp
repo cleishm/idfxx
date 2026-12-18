@@ -759,10 +759,8 @@ void count_wake() noexcept {
         if (w.threshold == 0 || w.threshold >= ring_size) {
             return idfxx::error(idfxx::errc::invalid_arg);
         }
-        // These are checked here, because FreeRTOS asserts on a priority that is out of range or a
-        // stack that is too small to run.
-        if (w.priority.value() >= static_cast<unsigned>(configMAX_PRIORITIES) ||
-            w.stack_size < static_cast<size_t>(configMINIMAL_STACK_SIZE)) {
+        // This is checked here, because FreeRTOS asserts on a stack that is too small to run.
+        if (w.stack_size < static_cast<size_t>(configMINIMAL_STACK_SIZE)) {
             return idfxx::error(idfxx::errc::invalid_arg);
         }
     }
@@ -1968,7 +1966,7 @@ bool take_interrupted_record(idfxx::reset_reason r) {
             idfxx::task::config{
                 .name = "pl_reset",
                 .stack_size = reset_task_stack,
-                .priority = static_cast<unsigned>(uxTaskPriorityGet(nullptr)),
+                .priority = idfxx::task::current_priority(),
             },
             [r](idfxx::task::self&) {
                 flash_lock lock;
@@ -1979,11 +1977,10 @@ bool take_interrupted_record(idfxx::reset_reason r) {
             (void)recorder->try_join();
             return;
         }
-        // task::make returns an error only for a config that it rejects: a priority that is not
-        // less than configMAX_PRIORITIES, a stack smaller than configMINIMAL_STACK_SIZE, or a core
-        // that doesn't exist. The config above has none of these, so this branch isn't reached.
-        // If it were, the fault wouldn't be recorded, as when there are no fault slots, and the
-        // reset would only be logged by name below.
+        // task::make returns an error only for a config that it rejects: a stack smaller than
+        // configMINIMAL_STACK_SIZE, or a core that doesn't exist. The config above has none of
+        // these, so this branch isn't reached. If it were, the fault wouldn't be recorded, as when
+        // there are no fault slots, and the reset would only be logged by name below.
         ESP_LOGW(TAG, "reset fault not recorded: %s", recorder.error().message().c_str());
     }
     flash_lock lock;

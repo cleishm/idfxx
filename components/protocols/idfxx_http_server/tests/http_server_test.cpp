@@ -15,12 +15,14 @@
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <esp_http_server.h>
 #include <esp_idf_version.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
+#include <limits>
 #include <map>
 #include <memory>
 #include <netinet/in.h>
@@ -76,22 +78,10 @@ static_assert(!std::is_move_assignable_v<request>);
 // server::errc is an error_code_enum
 static_assert(std::is_error_code_enum_v<server::errc>);
 
-// status_code values are the HTTP status numbers
-static_assert(std::to_underlying(status_code::continue_) == 100);
-static_assert(std::to_underlying(status_code::ok) == 200);
-static_assert(std::to_underlying(status_code::permanent_redirect) == 308);
-static_assert(std::to_underlying(status_code::not_found) == 404);
-static_assert(std::to_underlying(status_code::request_header_fields_too_large) == 431);
-static_assert(std::to_underlying(status_code::internal_server_error) == 500);
-static_assert(std::to_underlying(status_code::network_authentication_required) == 511);
-
 // error_status accepts only the codes that the server can pass to an error handler
 static_assert(error_status{status_code::not_found}.code() == status_code::not_found);
-static_assert(error_status::from(status_code::not_found)->code() == status_code::not_found);
-static_assert(error_status::from(status_code::http_version_not_supported).has_value());
-static_assert(error_status::from(status_code::ok) == std::nullopt);
-static_assert(error_status::from(status_code::service_unavailable) == std::nullopt);
-static_assert(error_status::from(static_cast<status_code>(418)) == std::nullopt);
+static_assert(error_status::make(status_code::not_found)->code() == status_code::not_found);
+static_assert(error_status::make(status_code::http_version_not_supported).has_value());
 static_assert(error_status{status_code::forbidden} == error_status{status_code::forbidden});
 static_assert(error_status{status_code::forbidden} != error_status{status_code::not_found});
 static_assert(std::is_convertible_v<status_code, error_status>);
@@ -137,22 +127,22 @@ static_assert(std::is_same_v<decltype(server::config::bind_to_device), std::opti
 // Keep-alive tuning is optional: with std::nullopt, the driver chooses
 static_assert(std::is_same_v<decltype(server::config::keep_alive_idle), std::optional<std::chrono::seconds>>);
 static_assert(std::is_same_v<decltype(server::config::keep_alive_interval), std::optional<std::chrono::seconds>>);
-static_assert(std::is_same_v<decltype(server::config::keep_alive_count), std::optional<int>>);
+static_assert(std::is_same_v<decltype(server::config::keep_alive_count), std::optional<uint32_t>>);
+
+// Socket timeouts are optional: with std::nullopt, the server waits without a limit
+static_assert(std::is_same_v<decltype(server::config::recv_wait_timeout), std::optional<std::chrono::seconds>>);
+static_assert(std::is_same_v<decltype(server::config::send_wait_timeout), std::optional<std::chrono::seconds>>);
 
 // =============================================================================
 // Runtime tests (Unity TEST_CASE)
 // =============================================================================
 
-// -- status_code to_string tests ---------------------------------------------
-
-TEST_CASE("http status_code to_string and formatter", "[idfxx][http]") {
-    TEST_ASSERT_EQUAL_STRING("200 OK", idfxx::to_string(status_code::ok).c_str());
-    TEST_ASSERT_EQUAL_STRING("404 Not Found", idfxx::to_string(status_code::not_found).c_str());
-    TEST_ASSERT_EQUAL_STRING("599", idfxx::to_string(static_cast<status_code>(599)).c_str());
-#ifdef CONFIG_IDFXX_STD_FORMAT
-    auto s = std::format("{}", status_code::not_found);
-    TEST_ASSERT_EQUAL_STRING("404 Not Found", s.c_str());
-#endif
+TEST_CASE("error_status::make rejects a code that is not an error status", "[idfxx][http]") {
+    for (auto code : {status_code::ok, status_code::service_unavailable, static_cast<status_code>(418)}) {
+        auto status = error_status::make(code);
+        TEST_ASSERT_FALSE(status.has_value());
+        TEST_ASSERT_TRUE(status.error() == idfxx::errc::invalid_arg);
+    }
 }
 
 // -- Error category tests ----------------------------------------------------
@@ -655,6 +645,8 @@ TEST_CASE("http server config defaults", "[idfxx][http]") {
     server::config cfg{};
     TEST_ASSERT_EQUAL(CONFIG_HTTPD_MAX_REQ_HDR_LEN, cfg.max_req_hdr_len);
     TEST_ASSERT_EQUAL(CONFIG_HTTPD_MAX_URI_LEN, cfg.max_uri_len);
+    TEST_ASSERT_TRUE(cfg.recv_wait_timeout == std::chrono::seconds{5});
+    TEST_ASSERT_TRUE(cfg.send_wait_timeout == std::chrono::seconds{5});
     TEST_ASSERT_FALSE(cfg.keep_alive_idle.has_value());
     TEST_ASSERT_FALSE(cfg.keep_alive_interval.has_value());
     TEST_ASSERT_FALSE(cfg.keep_alive_count.has_value());
@@ -717,6 +709,153 @@ TEST_CASE("http server rejects zero keep-alive settings", "[idfxx][http]") {
     });
     TEST_ASSERT_FALSE(count.has_value());
     TEST_ASSERT_TRUE(count.error() == idfxx::errc::invalid_arg);
+}
+
+TEST_CASE("http server rejects zero or negative socket timeouts and a negative linger", "[idfxx][http]") {
+    ensure_event_loop();
+    for (auto timeout : {std::chrono::seconds{0}, std::chrono::seconds{-1}}) {
+        auto recv = server::make({
+            .server_port = alloc_test_port(),
+            .ctrl_port = alloc_ctrl_port(),
+            .recv_wait_timeout = timeout,
+        });
+        TEST_ASSERT_FALSE(recv.has_value());
+        TEST_ASSERT_TRUE(recv.error() == idfxx::errc::invalid_arg);
+
+        auto send = server::make({
+            .server_port = alloc_test_port(),
+            .ctrl_port = alloc_ctrl_port(),
+            .send_wait_timeout = timeout,
+        });
+        TEST_ASSERT_FALSE(send.has_value());
+        TEST_ASSERT_TRUE(send.error() == idfxx::errc::invalid_arg);
+    }
+
+    auto linger = server::make({
+        .server_port = alloc_test_port(),
+        .ctrl_port = alloc_ctrl_port(),
+        .enable_so_linger = true,
+        .linger_timeout = std::chrono::seconds{-1},
+    });
+    TEST_ASSERT_FALSE(linger.has_value());
+    TEST_ASSERT_TRUE(linger.error() == idfxx::errc::invalid_arg);
+}
+
+TEST_CASE("http server without socket timeouts gives the session socket no timeout", "[idfxx][http]") {
+    ensure_event_loop();
+    // The timeouts that the server set on the session socket, read when the session opens
+    struct session_options {
+        std::atomic<int> recv_timeout_ms{-1};
+        std::atomic<int> send_timeout_ms{-1};
+    };
+    auto seen = std::make_shared<session_options>();
+
+    auto port = alloc_test_port();
+    auto srv = server::make({
+        .server_port = port,
+        .ctrl_port = alloc_ctrl_port(),
+        .recv_wait_timeout = std::nullopt,
+        .send_wait_timeout = std::nullopt,
+        .on_session_open = [seen](int fd) -> result<void> {
+            seen->recv_timeout_ms.store(test::socket_timeout_ms(fd, SO_RCVTIMEO));
+            seen->send_timeout_ms.store(test::socket_timeout_ms(fd, SO_SNDTIMEO));
+            return {};
+        },
+    });
+    TEST_ASSERT_TRUE(srv.has_value());
+    auto r = srv->try_on_get("/hello", [](request& req) -> result<void> { return req.try_send("hello"); });
+    TEST_ASSERT_TRUE(r.has_value());
+
+    auto resp = fetch(port, "/hello");
+    TEST_ASSERT_EQUAL(200, resp.status);
+    TEST_ASSERT_EQUAL_INT(0, seen->recv_timeout_ms.load());
+    TEST_ASSERT_EQUAL_INT(0, seen->send_timeout_ms.load());
+}
+
+TEST_CASE("http server clamps huge socket timeouts and keep-alive times", "[idfxx][http]") {
+    ensure_event_loop();
+    // The options that the server set on the session socket, read when the session opens
+    struct session_options {
+        std::atomic<int> recv_timeout_ms{-1};
+        std::atomic<int> send_timeout_ms{-1};
+        std::atomic<int> keep_idle{-1};
+        std::atomic<int> keep_interval{-1};
+        std::atomic<int> keep_count{-1};
+    };
+    auto seen = std::make_shared<session_options>();
+
+    auto port = alloc_test_port();
+    // The keep-alive count is not set. The driver's count is reduced too. The idle time is kept, so
+    // the interval is shortened.
+    auto srv = server::make({
+        .server_port = port,
+        .ctrl_port = alloc_ctrl_port(),
+        .recv_wait_timeout = std::chrono::seconds{65536},
+        .send_wait_timeout = std::chrono::seconds::max(),
+        .keep_alive_enable = true,
+        .keep_alive_idle = std::chrono::seconds::max(),
+        .keep_alive_interval = std::chrono::seconds::max(),
+        .on_session_open = [seen](int fd) -> result<void> {
+            seen->recv_timeout_ms.store(test::socket_timeout_ms(fd, SO_RCVTIMEO));
+            seen->send_timeout_ms.store(test::socket_timeout_ms(fd, SO_SNDTIMEO));
+            auto k = test::read_keep_alive(fd);
+            seen->keep_idle.store(k.idle);
+            seen->keep_interval.store(k.interval);
+            seen->keep_count.store(k.count);
+            return {};
+        },
+    });
+    TEST_ASSERT_TRUE(srv.has_value());
+    auto r = srv->try_on_get("/hello", [](request& req) -> result<void> { return req.try_send("hello"); });
+    TEST_ASSERT_TRUE(r.has_value());
+
+    auto resp = fetch(port, "/hello");
+    TEST_ASSERT_EQUAL(200, resp.status);
+    TEST_ASSERT_EQUAL_INT(65535 * 1000, seen->recv_timeout_ms.load());
+    TEST_ASSERT_EQUAL_INT(65535 * 1000, seen->send_timeout_ms.load());
+    test::keep_alive_values k{seen->keep_idle.load(), seen->keep_interval.load(), seen->keep_count.load()};
+    test::assert_keep_alive_fits(k);
+    TEST_ASSERT_EQUAL_INT(test::max_keep_alive_seconds - 1, k.idle);
+    TEST_ASSERT_EQUAL_INT(1, k.interval);
+    TEST_ASSERT_EQUAL_INT(1, k.count);
+}
+
+TEST_CASE("http server reduces a huge keep-alive count to fit", "[idfxx][http]") {
+    ensure_event_loop();
+    struct session_options {
+        std::atomic<int> keep_idle{-1};
+        std::atomic<int> keep_interval{-1};
+        std::atomic<int> keep_count{-1};
+    };
+    auto seen = std::make_shared<session_options>();
+
+    auto port = alloc_test_port();
+    auto srv = server::make({
+        .server_port = port,
+        .ctrl_port = alloc_ctrl_port(),
+        .keep_alive_enable = true,
+        .keep_alive_idle = std::chrono::seconds{1},
+        .keep_alive_interval = std::chrono::seconds{2},
+        .keep_alive_count = std::numeric_limits<uint32_t>::max(),
+        .on_session_open = [seen](int fd) -> result<void> {
+            auto k = test::read_keep_alive(fd);
+            seen->keep_idle.store(k.idle);
+            seen->keep_interval.store(k.interval);
+            seen->keep_count.store(k.count);
+            return {};
+        },
+    });
+    TEST_ASSERT_TRUE(srv.has_value());
+    auto r = srv->try_on_get("/hello", [](request& req) -> result<void> { return req.try_send("hello"); });
+    TEST_ASSERT_TRUE(r.has_value());
+
+    auto resp = fetch(port, "/hello");
+    TEST_ASSERT_EQUAL(200, resp.status);
+    test::keep_alive_values k{seen->keep_idle.load(), seen->keep_interval.load(), seen->keep_count.load()};
+    test::assert_keep_alive_fits(k);
+    TEST_ASSERT_EQUAL_INT(1, k.idle);
+    TEST_ASSERT_EQUAL_INT(2, k.interval);
+    TEST_ASSERT_EQUAL_INT(2147483, k.count);
 }
 
 // =============================================================================

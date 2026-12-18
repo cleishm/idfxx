@@ -271,16 +271,16 @@ std::optional<int> master_bus::_xfer_timeout_ms(std::chrono::steady_clock::time_
     return xfer_timeout_ms_for(idfxx::detail::single_wait_ticks(deadline - now));
 }
 
-std::vector<uint8_t> master_bus::_scan_devices(std::chrono::microseconds timeout) const {
+std::vector<uint16_t> master_bus::_scan_devices(std::chrono::microseconds timeout) const {
     if (_handle == nullptr) {
         return {};
     }
-    std::vector<uint8_t> devices;
+    std::vector<uint16_t> devices;
 
     ESP_LOGD(TAG, "Scanning I2C bus %d...", std::to_underlying(_port));
 
     // Scan addresses 0x08 to 0x77 (standard 7-bit address range, excluding reserved addresses)
-    for (uint8_t addr = 0x08; addr <= 0x77; addr++) {
+    for (uint16_t addr = 0x08; addr <= 0x77; addr++) {
         _probe(addr, idfxx::detail::deadline_after(timeout))
             .transform([&] {
                 devices.push_back(addr);

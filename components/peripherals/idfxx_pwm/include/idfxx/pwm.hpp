@@ -290,7 +290,7 @@ public:
      *
      * @return Maximum duty ticks.
      */
-    [[nodiscard]] uint32_t ticks_max() const noexcept;
+    [[nodiscard]] uint32_t max_ticks() const noexcept;
 
     /**
      * @brief Returns the current timer frequency.
@@ -314,7 +314,7 @@ public:
     /**
      * @brief Returns the duration of a single timer tick.
      *
-     * Equal to period() / ticks_max(). Returns zero if the timer is not
+     * Equal to period() / max_ticks(). Returns zero if the timer is not
      * configured.
      *
      * @return Tick duration in nanoseconds, or 0 if not configured.
@@ -493,8 +493,9 @@ struct output_config {
     /// Initial duty cycle ratio, in range [0.0, 1.0]. A value outside this range is clamped to it.
     /// NaN is rejected with `invalid_arg`.
     float duty = 0.0f;
-    /// High point in the PWM cycle.
-    int hpoint = 0;
+    /// High point in the PWM cycle, in ticks, in range [0, max_ticks()). A value outside this range
+    /// is rejected with `invalid_arg`.
+    uint32_t hpoint = 0;
     /// Invert the output signal.
     bool output_invert = false;
     /// Behavior during light sleep.
@@ -759,7 +760,7 @@ public:
     [[nodiscard]] bool is_active() const noexcept;
 
     /** @brief Returns the maximum duty ticks for the configured resolution. */
-    [[nodiscard]] uint32_t ticks_max() const noexcept;
+    [[nodiscard]] uint32_t max_ticks() const noexcept;
 
     /**
      * @brief Returns the current duty cycle as a ratio.
@@ -811,7 +812,7 @@ public:
      *
      * Thread-safe.
      *
-     * @param duty Duty in ticks, in range [0, ticks_max()].
+     * @param duty Duty in ticks, in range [0, max_ticks()].
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
      * @throws std::system_error on failure.
      */
@@ -822,10 +823,11 @@ public:
      *
      * Thread-safe.
      *
-     * @param duty Duty in ticks, in range [0, ticks_max()].
-     * @param hpoint High point in the PWM cycle.
+     * @param duty Duty in ticks, in range [0, max_ticks()].
+     * @param hpoint High point in the PWM cycle, in ticks, in range [0, max_ticks()).
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
-     * @throws std::system_error on failure.
+     * @throws std::system_error with `idfxx::errc::invalid_arg` if @p hpoint is out of range.
+     * @throws std::system_error on other failures.
      */
     void set_duty_ticks(uint32_t duty, uint32_t hpoint) {
         unwrap(try_set_duty_ticks(duty, hpoint));
@@ -837,7 +839,7 @@ public:
      *
      * Thread-safe.
      *
-     * @param duty Duty in ticks, in range [0, ticks_max()].
+     * @param duty Duty in ticks, in range [0, max_ticks()].
      * @return Success, or an error.
      */
     [[nodiscard]] result<void> try_set_duty_ticks(uint32_t duty);
@@ -847,9 +849,10 @@ public:
      *
      * Thread-safe.
      *
-     * @param duty Duty in ticks, in range [0, ticks_max()].
-     * @param hpoint High point in the PWM cycle.
+     * @param duty Duty in ticks, in range [0, max_ticks()].
+     * @param hpoint High point in the PWM cycle, in ticks, in range [0, max_ticks()).
      * @return Success, or an error.
+     * @retval idfxx::errc::invalid_arg @p hpoint is out of range.
      */
     [[nodiscard]] result<void> try_set_duty_ticks(uint32_t duty, uint32_t hpoint);
 
@@ -952,7 +955,7 @@ public:
             return error(errc::invalid_arg);
         }
         return _try_fade_to_duty(
-            static_cast<uint32_t>(std::clamp(target, 0.0f, 1.0f) * static_cast<float>(ticks_max())),
+            static_cast<uint32_t>(std::clamp(target, 0.0f, 1.0f) * static_cast<float>(max_ticks())),
             idfxx::chrono::detail::saturating_ceil<std::chrono::milliseconds>(duration),
             mode
         );
@@ -966,7 +969,7 @@ public:
      *
      * @tparam Rep Duration representation type.
      * @tparam Period Duration period type.
-     * @param target_duty Duty in ticks, in range [0, ticks_max()].
+     * @param target_duty Duty in ticks, in range [0, max_ticks()].
      * @param duration Fade duration, rounded up to whole milliseconds. A negative duration is
      *                 treated as zero. A duration longer than the driver supports is clamped to
      *                 the longest duration that it supports.
@@ -991,7 +994,7 @@ public:
      *
      * @tparam Rep Duration representation type.
      * @tparam Period Duration period type.
-     * @param target_duty Duty in ticks, in range [0, ticks_max()].
+     * @param target_duty Duty in ticks, in range [0, max_ticks()].
      * @param duration Fade duration, rounded up to whole milliseconds. A negative duration is
      *                 treated as zero. A duration longer than the driver supports is clamped to
      *                 the longest duration that it supports.
@@ -1081,7 +1084,7 @@ public:
      *
      * Requires the fade service to be installed via install_fade_service().
      *
-     * @param target_duty Duty in ticks, in range [0, ticks_max()].
+     * @param target_duty Duty in ticks, in range [0, max_ticks()].
      * @param scale Duty change per step.
      * @param cycle_num Number of PWM cycles per step.
      * @param mode Whether to block until the fade completes.
@@ -1103,7 +1106,7 @@ public:
      *
      * Requires the fade service to be installed via install_fade_service().
      *
-     * @param target_duty Target duty in ticks, in range [0, ticks_max()].
+     * @param target_duty Target duty in ticks, in range [0, max_ticks()].
      * @param scale Duty change per step.
      * @param cycle_num Number of PWM cycles per step.
      * @param mode Whether to block until the fade completes.

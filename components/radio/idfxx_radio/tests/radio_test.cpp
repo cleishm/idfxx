@@ -116,6 +116,10 @@ static_assert(!receivable<std::array<char, 4>&>);
 // Chip-presence verification is part of the chip-agnostic interface.
 static_assert(std::is_same_v<decltype(std::declval<lora_transceiver&>().try_probe()), idfxx::result<void>>);
 
+// The payload-length limit is a size_t, the type of the payload sizes that it is compared with.
+static_assert(std::is_same_v<decltype(lora_transceiver::max_payload_length), const size_t>);
+static_assert(lora_transceiver::max_payload_length == 255);
+
 // =============================================================================
 // Time-on-air (airtime.hpp)
 //
@@ -162,6 +166,37 @@ static_assert(
 static_assert(
     time_on_air({.sf = spreading_factor::sf7, .bw = bandwidth::bw_125, .low_data_rate_optimize = true}, {}, 16)
         .count() == 61696
+);
+
+// The longest payload, 255 bytes.
+static_assert(time_on_air({.sf = spreading_factor::sf7, .bw = bandwidth::bw_125}, {}, 255).count() == 399616);
+static_assert(
+    time_on_air({.sf = spreading_factor::sf12, .bw = bandwidth::bw_125, .low_data_rate_optimize = true}, {}, 255)
+        .count() == 9019392
+);
+
+// A length above max_payload_length gives the air time that the equation gives for it.
+static_assert(time_on_air({.sf = spreading_factor::sf7, .bw = bandwidth::bw_125}, {}, 1000).count() == 1490176);
+
+// The longest size_t length gives the air time that the equation gives for it, with no overflow.
+static_assert(
+    time_on_air({.sf = spreading_factor::sf7, .bw = bandwidth::bw_125}, {}, SIZE_MAX) >
+    time_on_air({.sf = spreading_factor::sf7, .bw = bandwidth::bw_125}, {}, 1000)
+);
+static_assert(
+    time_on_air({.sf = spreading_factor::sf7, .bw = bandwidth::bw_125}, {}, SIZE_MAX).count() == 6282923612416
+);
+// The longest air time: the slowest modulation, the longest preamble and the longest size_t length.
+static_assert(
+    time_on_air(
+        {.sf = spreading_factor::sf12,
+         .bw = bandwidth::bw_7_8,
+         .cr = coding_rate::cr_4_8,
+         .low_data_rate_optimize = true},
+        {.preamble_length = 65535},
+        SIZE_MAX
+    )
+        .count() == 3602914066694144
 );
 
 // =============================================================================
@@ -259,6 +294,22 @@ TEST_CASE("time_on_air matches Semtech reference air-times", "[idfxx][radio]") {
 
     // The example's SF9/BW125 config with an 11-byte payload.
     TEST_ASSERT_EQUAL_INT32(144384, airtime_us({.sf = spreading_factor::sf9, .bw = bandwidth::bw_125}, {}, 11));
+
+    // The longest payload, 255 bytes.
+    TEST_ASSERT_EQUAL_INT32(399616, airtime_us({.sf = spreading_factor::sf7, .bw = bandwidth::bw_125}, {}, 255));
+    TEST_ASSERT_EQUAL_INT32(
+        9019392,
+        airtime_us({.sf = spreading_factor::sf12, .bw = bandwidth::bw_125, .low_data_rate_optimize = true}, {}, 255)
+    );
+
+    // A length above max_payload_length gives the air time that the equation gives for it.
+    TEST_ASSERT_EQUAL_INT32(1490176, airtime_us({.sf = spreading_factor::sf7, .bw = bandwidth::bw_125}, {}, 1000));
+
+    // The longest size_t length gives a positive air time with no overflow.
+    const lora_modulation sf7{.sf = spreading_factor::sf7, .bw = bandwidth::bw_125};
+    const auto longest = time_on_air(sf7, {}, SIZE_MAX);
+    TEST_ASSERT_TRUE(longest > std::chrono::microseconds{0});
+    TEST_ASSERT_TRUE(longest > time_on_air(sf7, {}, 1000));
 
     // Wider bandwidth shortens air-time proportionally (BW500 = 4 × BW125).
     TEST_ASSERT_INT32_WITHIN(2, 51456, airtime_us({.sf = spreading_factor::sf7, .bw = bandwidth::bw_500}, {}, 16) * 4);

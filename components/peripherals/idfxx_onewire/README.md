@@ -28,7 +28,7 @@ Add to your project's `idf_component.yml`:
 ```yaml
 dependencies:
   idfxx_onewire:
-    version: "^2.0.0"
+    version: "^3.0.0"
 ```
 
 Or add `idfxx_onewire` to the `REQUIRES` list in your component's `CMakeLists.txt`.
@@ -52,7 +52,7 @@ try {
     }
 
     // Read each DS18B20's 9-byte scratchpad and verify its CRC
-    for (auto addr : bus.search(0x28)) {
+    for (auto addr : bus.search_family(0x28)) {
         if (!bus.reset()) {
             continue;
         }
@@ -87,7 +87,7 @@ try {
     }
 
     // Find only DS18B20 devices (family code 0x28)
-    auto sensors = bus.search(0x28);
+    auto sensors = bus.search_family(0x28);
 
 } catch (const std::system_error& e) {
     idfxx::log::error("OW", "Error: {}", e.what());
@@ -188,7 +188,7 @@ idfxx::onewire::bus bus(idfxx::gpio_4);
 
 **Search:**
 - `search(max)` / `try_search(max)` - Find all devices
-- `search(family, max)` / `try_search(family, max)` - Find by family code
+- `search_family(family, max)` / `try_search_family(family, max)` - Find by family code
 
 ### Free Functions
 
