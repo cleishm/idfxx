@@ -800,6 +800,21 @@ TEST_CASE(
     auto sleep_result = by_sleep->try_wait_for(std::chrono::milliseconds{0});
     TEST_ASSERT_FALSE(sleep_result.has_value());
     TEST_ASSERT_TRUE(sleep_result.error() == std::errc::operation_canceled);
+    TEST_ASSERT_TRUE(radio->current_mode() == idfxx::radio::chip_mode::sleep);
+
+    // A radio that sleeps can be put to sleep again, in either mode.
+    TEST_ASSERT_TRUE(radio->try_sleep().has_value());
+    TEST_ASSERT_TRUE(radio->try_sleep(sx126x::sleep_mode::cold).has_value());
+    TEST_ASSERT_TRUE(radio->current_mode() == idfxx::radio::chip_mode::sleep);
+    TEST_ASSERT_TRUE(radio->try_standby().has_value());
+
+    // Sleep cancels a transmit.
+    auto transmit = radio->try_start_transmit(buf);
+    TEST_ASSERT_TRUE(transmit.has_value());
+    TEST_ASSERT_TRUE(radio->try_sleep().has_value());
+    auto transmit_result = transmit->try_wait_for(std::chrono::milliseconds{0});
+    TEST_ASSERT_FALSE(transmit_result.has_value());
+    TEST_ASSERT_TRUE(transmit_result.error() == std::errc::operation_canceled);
     TEST_ASSERT_TRUE(radio->try_standby().has_value());
 
     // Destroying the driver cancels the receive. The future outlives the driver.

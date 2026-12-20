@@ -409,7 +409,8 @@ public:
      *
      * The inherited @ref lora_transceiver::sleep performs a warm sleep (configuration
      * retained). Select @ref sleep_mode::cold for the lowest-power sleep, in
-     * which all configuration is lost and must be reapplied on wake.
+     * which all configuration is lost and must be reapplied on wake. Both
+     * modes stop any in-progress transmit, receive or channel scan.
      *
      * @param mode Configuration-retention mode.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
@@ -427,6 +428,9 @@ public:
 
     /**
      * @brief Puts the radio in sleep mode with the selected retention.
+     *
+     * Both modes stop any in-progress transmit, receive or channel scan.
+     *
      * @param mode Configuration-retention mode.
      * @return Success, or an error.
      */

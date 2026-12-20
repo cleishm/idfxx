@@ -170,8 +170,10 @@ public:
     /**
      * @brief Puts the radio in standby mode.
      *
-     * Standby stops any in-progress receive or channel scan. The radio keeps
-     * its configuration and is ready for the next operation.
+     * Standby stops any in-progress transmit, receive or channel scan. The
+     * future of a stopped operation completes with
+     * `std::errc::operation_canceled`. The radio keeps its configuration and
+     * is ready for the next operation.
      *
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error on failure.
@@ -180,6 +182,10 @@ public:
 
     /**
      * @brief Puts the radio in its lowest-power sleep mode.
+     *
+     * Sleep stops any in-progress transmit, receive or channel scan. The
+     * future of a stopped operation completes with
+     * `std::errc::operation_canceled`.
      *
      * Configuration is retained where the chip supports it, so the next
      * operation wakes the radio without a full reconfiguration.
@@ -320,8 +326,10 @@ public:
     /**
      * @brief Puts the radio in standby mode.
      *
-     * Standby stops any in-progress receive or channel scan. The radio keeps
-     * its configuration and is ready for the next operation.
+     * Standby stops any in-progress transmit, receive or channel scan. The
+     * future of a stopped operation completes with
+     * `std::errc::operation_canceled`. The radio keeps its configuration and
+     * is ready for the next operation.
      *
      * @return Success, or an error.
      */
@@ -329,6 +337,10 @@ public:
 
     /**
      * @brief Puts the radio in its lowest-power sleep mode.
+     *
+     * Sleep stops any in-progress transmit, receive or channel scan. The
+     * future of a stopped operation completes with
+     * `std::errc::operation_canceled`.
      *
      * Configuration is retained where the chip supports it, so the next
      * operation wakes the radio without a full reconfiguration.

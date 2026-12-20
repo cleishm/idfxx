@@ -985,7 +985,10 @@ sx126x::state::~state() {
         std::lock_guard g(mu);
         cancel_active_op(*this);
     }
-    (void)command1(internal::op_set_sleep, internal::sleep_warm_start); // SetSleep, §13.1.1
+    // SetSleep (§13.1.1) is valid only in standby. The chip can still transmit
+    // or receive here, so stop it first.
+    (void)command1(internal::op_set_standby, internal::stdby_rc);
+    (void)command1(internal::op_set_sleep, internal::sleep_warm_start);
     // Park the RF switch and release the pins. The driver no longer controls
     // them, so it must not leave them held.
     sx126x_set_rf_switch(*this, chip_mode::sleep);
@@ -1130,6 +1133,24 @@ chip_mode sx126x::do_current_mode() const noexcept {
 // Mode control
 // =============================================================================
 
+namespace {
+
+// Puts the chip in standby (SetStandby, §13.1.2) with the given clock, which
+// stops a transmit, receive or scan that is in progress. Requires `mode_mu`
+// held. The caller resets the driver-side state.
+result<void> stop_chip(sx126x::state& s, uint8_t clock) {
+    auto cmd = s.command1(internal::op_set_standby, clock);
+    if (cmd) {
+        // Clear all chip IRQs (ClearIrqStatus, §13.3.4) so that an operation
+        // canceled while in flight can't leave a stale DIO1 edge for the next
+        // operation to misread.
+        (void)s.clear_irq_status(0xFFFF);
+    }
+    return cmd;
+}
+
+} // namespace
+
 result<void> sx126x::do_standby() {
     return try_standby(standby_clock::rc);
 }
@@ -1141,13 +1162,7 @@ result<void> sx126x::try_standby(standby_clock clock) {
     // Waits for a start of a stream receive that is in progress.
     std::lock_guard mode_lock(_state->mode_mu);
     uint8_t cfg = clock == standby_clock::xosc ? internal::stdby_xosc : internal::stdby_rc;
-    auto cmd = _state->command1(internal::op_set_standby, cfg); // SetStandby, §13.1.2
-    if (cmd) {
-        // Clear all chip IRQs (ClearIrqStatus, §13.3.4) so that an operation
-        // canceled while in flight can't leave a stale DIO1 edge for the next
-        // operation to misread.
-        (void)_state->clear_irq_status(0xFFFF);
-    }
+    auto cmd = stop_chip(*_state, cfg);
     // Reset the driver-side state and cancel any in-flight async operation
     // even when the standby command failed. Callers, including the base
     // class's blocking-timeout recovery, rely on standby to detach the
@@ -1167,8 +1182,11 @@ result<void> sx126x::try_sleep(sleep_mode mode) {
     }
     // Waits for a start of a stream receive that is in progress.
     std::lock_guard mode_lock(_state->mode_mu);
+    // SetSleep (§13.1.1) is valid only in standby. Send it even when the
+    // standby command failed, because the chip can already be in standby.
+    auto stopped = stop_chip(*_state, internal::stdby_rc);
     uint8_t cfg = mode == sleep_mode::warm ? internal::sleep_warm_start : 0x00;
-    auto cmd = _state->command1(internal::op_set_sleep, cfg); // SetSleep, §13.1.1
+    auto cmd = _state->command1(internal::op_set_sleep, cfg);
     // The chip can lose its IRQs in a sleep, without ClearIrqStatus. Forget
     // the DIO1 edge, as a clear does, so that it gives no receive time to a
     // later packet.
@@ -1185,7 +1203,7 @@ result<void> sx126x::try_sleep(sleep_mode mode) {
     // in-flight async operation can never leave its waiters blocked or write a
     // caller's buffer after this returns.
     reset_idle(*_state, chip_mode::sleep);
-    return cmd;
+    return stopped ? cmd : stopped;
 }
 
 result<void> sx126x::do_start_listening() {
