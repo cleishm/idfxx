@@ -5,15 +5,13 @@
 
 #include <idfxx/chrono>
 #include <idfxx/dht.hpp>
+#include <idfxx/rmt>
 #include <idfxx/sched>
 
+#include <array>
 #include <chrono>
-#include <driver/rmt_rx.h>
 #include <esp_log.h>
 #include <esp_timer.h>
-#include <freertos/FreeRTOS.h>
-#include <freertos/queue.h>
-#include <freertos/task.h>
 #include <memory>
 #include <utility>
 
@@ -30,8 +28,10 @@ constexpr size_t rx_buffer_symbols = 64;
 
 // End of frame: in the middle of a frame, no level on the wire lasts longer
 // than ~200 us. The line idles high after the frame.
-constexpr uint32_t signal_range_min_ns = 1'000;     // glitch filter
-constexpr uint32_t signal_range_max_ns = 1'000'000; // 1 ms idle ends the capture
+constexpr rmt::receive_options capture_options{
+    .min_pulse = 1us,      // glitch filter
+    .idle_threshold = 1ms, // 1 ms idle ends the capture
+};
 
 // Per-model timing. The two models have different start-signal specs and
 // refresh rates, so each value is model-specific. Keep the values together so
@@ -56,42 +56,16 @@ constexpr auto dht22_min_interval = 2000ms;
 // The full reply (release + preamble + 40 bits) takes under 6 ms, and the
 // capture ends after 1 ms of idle. The timeout adds generous scheduling slack
 // to both.
-constexpr TickType_t reply_timeout_ticks = pdMS_TO_TICKS(100);
+constexpr auto reply_timeout = 100ms;
 
 } // namespace
 
 struct sensor::state {
-    explicit state(config c)
-        : cfg(c) {}
-
     config cfg;
-    rmt_channel_handle_t channel = nullptr;
-    QueueHandle_t done_queue = nullptr;
-    std::array<rmt_symbol_word_t, rx_buffer_symbols> buffer{};
+    rmt::rx_channel channel;
+    std::array<rmt::symbol, rx_buffer_symbols> buffer{};
     int64_t last_read_us = 0; // esp_timer time of last completed start pulse, or 0 if none
-
-    ~state() {
-        if (channel) {
-            (void)rmt_disable(channel);
-            (void)rmt_del_channel(channel);
-        }
-        if (done_queue) {
-            vQueueDelete(done_queue);
-        }
-    }
 };
-
-namespace {
-
-bool IRAM_ATTR
-on_recv_done(rmt_channel_handle_t, const rmt_rx_done_event_data_t* edata, void* user_ctx) {
-    auto* queue = static_cast<QueueHandle_t>(user_ctx);
-    BaseType_t high_task_wakeup = pdFALSE;
-    xQueueSendFromISR(queue, edata, &high_task_wakeup);
-    return high_task_wakeup == pdTRUE;
-}
-
-} // namespace
 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
 sensor::sensor(config cfg)
@@ -106,33 +80,19 @@ result<sensor> sensor::make(config cfg) {
         return error(errc::invalid_arg);
     }
 
-    auto s = std::make_unique<state>(cfg);
-
-    s->done_queue = xQueueCreate(1, sizeof(rmt_rx_done_event_data_t));
-    if (!s->done_queue) {
-        return error(errc::fail);
-    }
-
     // The RMT channel reads the pad's input path through the GPIO matrix. The
     // pad itself is then configured as an open-drain output, so that the same
     // line can carry the host's start pulse.
-    rmt_rx_channel_config_t rx_cfg{};
-    rx_cfg.gpio_num = cfg.pin->idf_num();
-    rx_cfg.clk_src = RMT_CLK_SRC_DEFAULT;
-    rx_cfg.resolution_hz = internal::rmt_resolution_hz;
-    rx_cfg.mem_block_symbols = rx_buffer_symbols;
-    if (auto e = wrap(rmt_new_rx_channel(&rx_cfg, &s->channel)); !e) {
-        return error(e.error());
+    auto channel = rmt::rx_channel::make({
+        .pin = cfg.pin,
+        .resolution = internal::rmt_resolution,
+        .mem_block_symbols = rx_buffer_symbols,
+    });
+    if (!channel) {
+        return error(channel.error());
     }
 
-    rmt_rx_event_callbacks_t cbs{};
-    cbs.on_recv_done = on_recv_done;
-    if (auto e = wrap(rmt_rx_register_event_callbacks(s->channel, &cbs, s->done_queue)); !e) {
-        return error(e.error());
-    }
-    if (auto e = wrap(rmt_enable(s->channel)); !e) {
-        return error(e.error());
-    }
+    auto s = std::make_unique<state>(cfg, std::move(*channel));
 
     auto pin = cfg.pin.get();
     if (auto e = pin.try_set_direction(gpio::mode::input_output_od); !e) {
@@ -180,7 +140,6 @@ result<reading> sensor::try_read() {
     }
 
     auto pin = s.cfg.pin.get();
-    xQueueReset(s.done_queue);
 
     // Start pulse: hold the line low, then arm the capture while the line is
     // still low. The first captured edge is then the host's own release. The
@@ -197,39 +156,35 @@ result<reading> sensor::try_read() {
     // below fails.
     s.last_read_us = esp_timer_get_time();
 
-    rmt_receive_config_t rx_cfg{};
-    rx_cfg.signal_range_min_ns = signal_range_min_ns;
-    rx_cfg.signal_range_max_ns = signal_range_max_ns;
-    if (auto e = wrap(rmt_receive(s.channel, s.buffer.data(), sizeof(s.buffer), &rx_cfg)); !e) {
+    auto capture = s.channel.try_start_receive(s.buffer, capture_options);
+    if (!capture) {
         pin.set_level(gpio::level::high);
-        return error(e.error());
+        return error(capture.error());
     }
 
     pin.set_level(gpio::level::high);
 
-    rmt_rx_done_event_data_t done{};
-    if (xQueueReceive(s.done_queue, &done, reply_timeout_ticks) != pdTRUE) {
-        // Cancel the in-flight capture so the next read can re-arm.
-        (void)rmt_disable(s.channel);
-        (void)rmt_enable(s.channel);
+    auto symbols = capture->try_wait_for(reply_timeout);
+    if (!symbols) {
+        // The capture's destructor stops it, so that the next read can start one.
         return error(errc::timeout);
     }
 
-    auto frame = internal::decode_frame({done.received_symbols, done.num_symbols});
+    auto frame = internal::decode_frame(*symbols);
     if (!frame) {
         ESP_LOGD(
-            "idfxx::dht", "undecodable reply: %u symbols", static_cast<unsigned>(done.num_symbols)
+            "idfxx::dht", "undecodable reply: %u symbols", static_cast<unsigned>(symbols->size())
         );
-        for (size_t i = 0; i < done.num_symbols && i < 8; ++i) {
-            const auto& sym = done.received_symbols[i];
+        for (size_t i = 0; i < symbols->size() && i < 8; ++i) {
+            const auto& sym = (*symbols)[i];
             ESP_LOGD(
                 "idfxx::dht",
                 "  sym[%u]: l%u=%uus l%u=%uus",
                 static_cast<unsigned>(i),
-                sym.level0,
-                sym.duration0,
-                sym.level1,
-                sym.duration1
+                static_cast<unsigned>(std::to_underlying(sym.level0())),
+                static_cast<unsigned>(sym.duration0().count()),
+                static_cast<unsigned>(std::to_underlying(sym.level1())),
+                static_cast<unsigned>(sym.duration1().count())
             );
         }
         return error(frame.error());

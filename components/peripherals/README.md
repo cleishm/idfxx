@@ -1,6 +1,6 @@
 # Peripherals
 
-GPIO, I2C, SPI, 1-Wire, PWM and ADC peripherals, push-buttons, and rotary encoders. See the
+GPIO, I2C, SPI, 1-Wire, PWM, ADC and RMT peripherals, push-buttons, and rotary encoders. See the
 [component catalog](../README.md) for every area.
 
 | Component | Description | Documentation |
@@ -13,3 +13,4 @@ GPIO, I2C, SPI, 1-Wire, PWM and ADC peripherals, push-buttons, and rotary encode
 | [idfxx_rotary_encoder](idfxx_rotary_encoder/README.md) | Incremental rotary encoder position tracking with acceleration | [API Docs](https://cleishm.github.io/idfxx/group__idfxx__rotary__encoder.html) |
 | [idfxx_pwm](idfxx_pwm/README.md) | PWM output with automatic or explicit timer and channel allocation | [API Docs](https://cleishm.github.io/idfxx/group__idfxx__pwm.html) |
 | [idfxx_adc](idfxx_adc/README.md) | One-shot and continuous ADC reads with calibrated voltages | [API Docs](https://cleishm.github.io/idfxx/group__idfxx__adc.html) |
+| [idfxx_rmt](idfxx_rmt/README.md) | Pulse trains on the RMT peripheral: addressable LEDs, infrared and other timed signals | [API Docs](https://cleishm.github.io/idfxx/group__idfxx__rmt.html) |

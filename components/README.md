@@ -11,7 +11,7 @@ README](../README.md) for installation and for the conventions that every compon
 - **[Networking](network/README.md):** idfxx_net, idfxx_netif, idfxx_wifi
 - **[Radio](radio/README.md):** idfxx_radio, idfxx_radio_sx126x
 - **[Peripherals](peripherals/README.md):** idfxx_gpio, idfxx_i2c, idfxx_spi, idfxx_onewire,
-  idfxx_button, idfxx_rotary_encoder, idfxx_pwm, idfxx_adc
+  idfxx_button, idfxx_rotary_encoder, idfxx_pwm, idfxx_adc, idfxx_rmt
 - **[Storage](storage/README.md):** idfxx_nvs, idfxx_ota, idfxx_partition, idfxx_sdcard, idfxx_fatfs
 - **[Displays](displays/README.md):** idfxx_panel_io, idfxx_lcd, idfxx_lcd_ili9341,
   idfxx_lcd_ssd1306, idfxx_lcd_image, idfxx_lcd_touch, idfxx_lcd_touch_stmpe610, idfxx_epaper,

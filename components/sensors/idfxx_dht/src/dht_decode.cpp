@@ -15,32 +15,34 @@ namespace {
 // means the line held that level until the idle threshold. This happens only
 // in the capture's final half.
 
+using rmt::level;
+
 struct half {
-    uint8_t level;
+    rmt::level level;
     uint16_t duration;
 };
 
-constexpr half half_at(std::span<const rmt_symbol_word_t> symbols, size_t h) {
+constexpr half half_at(std::span<const rmt::symbol> symbols, size_t h) {
     const auto& s = symbols[h / 2];
-    return (h % 2) == 0 ? half{static_cast<uint8_t>(s.level0), s.duration0}
-                        : half{static_cast<uint8_t>(s.level1), s.duration1};
+    return (h % 2) == 0 ? half{s.level0(), s.duration0().count()}
+                        : half{s.level1(), s.duration1().count()};
 }
 
 // Sensor response preamble: ~80 us low, then ~80 us high.
 constexpr bool is_preamble(const half& lo, const half& hi) {
-    return lo.level == 0 && hi.level == 1 && lo.duration >= 60 && lo.duration <= 100 &&
-        hi.duration >= 60 && hi.duration <= 100;
+    return lo.level == level::low && hi.level == level::high && lo.duration >= 60 &&
+        lo.duration <= 100 && hi.duration >= 60 && hi.duration <= 100;
 }
 
 // Data bit: ~50 us low, then ~26–28 us high (0) or ~70 us high (1).
 constexpr bool is_bit(const half& lo, const half& hi) {
-    return lo.level == 0 && hi.level == 1 && lo.duration >= 30 && lo.duration <= 70 &&
-        hi.duration >= 10 && hi.duration <= 100;
+    return lo.level == level::low && hi.level == level::high && lo.duration >= 30 &&
+        lo.duration <= 70 && hi.duration >= 10 && hi.duration <= 100;
 }
 
 } // namespace
 
-result<std::array<uint8_t, 5>> decode_frame(std::span<const rmt_symbol_word_t> symbols) {
+result<std::array<uint8_t, 5>> decode_frame(std::span<const rmt::symbol> symbols) {
     const size_t halves = symbols.size() * 2;
 
     // Find the response preamble at any phase, skipping anything that the

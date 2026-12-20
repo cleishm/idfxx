@@ -7,6 +7,7 @@
 
 #include "../src/dht_decode.hpp"
 #include "idfxx/dht"
+#include "idfxx/rmt"
 #include "unity.h"
 
 #include <array>
@@ -31,7 +32,7 @@ static_assert(std::is_move_assignable_v<sensor>);
 static_assert(!std::is_default_constructible_v<sensor::config>);
 
 // Captures are decoded at microsecond resolution.
-static_assert(decode::rmt_resolution_hz == 1'000'000);
+static_assert(decode::rmt_resolution.count() == 1'000'000);
 
 // =============================================================================
 // Canned-capture helpers
@@ -39,20 +40,19 @@ static_assert(decode::rmt_resolution_hz == 1'000'000);
 
 namespace {
 
-rmt_symbol_word_t sym(uint16_t low_us, uint16_t high_us, uint16_t level1 = 1) {
-    rmt_symbol_word_t s{};
-    s.duration0 = low_us;
-    s.level0 = 0;
-    s.duration1 = high_us;
-    s.level1 = level1;
-    return s;
+using idfxx::rmt::level;
+using idfxx::rmt::symbol;
+using idfxx::rmt::ticks;
+
+symbol sym(uint16_t low_us, uint16_t high_us, level level1 = level::high) {
+    return symbol{level::low, *ticks::make(low_us), level1, *ticks::make(high_us)};
 }
 
 // Builds a full capture as the driver receives it: the tail of the host's own
 // start pulse, the sensor's response preamble, 40 data bits (MSB first), and
 // the sensor's closing low.
-std::vector<rmt_symbol_word_t> frame_symbols(const std::array<uint8_t, 5>& bytes, bool include_start = true) {
-    std::vector<rmt_symbol_word_t> v;
+std::vector<symbol> frame_symbols(const std::array<uint8_t, 5>& bytes, bool include_start = true) {
+    std::vector<symbol> v;
     if (include_start) {
         v.push_back(sym(15, 35)); // remainder of start pulse, release high
     }
@@ -61,7 +61,7 @@ std::vector<rmt_symbol_word_t> frame_symbols(const std::array<uint8_t, 5>& bytes
         const bool one = (bytes[i / 8] >> (7 - i % 8)) & 1;
         v.push_back(sym(52, one ? 70 : 26));
     }
-    v.push_back(sym(48, 0, 0)); // closing low, line then idles high
+    v.push_back(sym(48, 0, level::low)); // closing low, line then idles high
     return v;
 }
 
@@ -74,16 +74,11 @@ constexpr std::array<uint8_t, 5> checksummed(uint8_t b0, uint8_t b1, uint8_t b2,
 // start pulse still held the line low, so every symbol is a (high, low)
 // pair. For example, the response preamble's 80 us high is in the same
 // symbol as the first bit's 50 us low.
-std::vector<rmt_symbol_word_t> frame_symbols_high_first(const std::array<uint8_t, 5>& bytes) {
-    auto hl = [](uint16_t high_us, uint16_t low_us, uint16_t level1 = 0) {
-        rmt_symbol_word_t s{};
-        s.duration0 = high_us;
-        s.level0 = 1;
-        s.duration1 = low_us;
-        s.level1 = level1;
-        return s;
+std::vector<symbol> frame_symbols_high_first(const std::array<uint8_t, 5>& bytes) {
+    auto hl = [](uint16_t high_us, uint16_t low_us, level level1 = level::low) {
+        return symbol{level::high, *ticks::make(high_us), level1, *ticks::make(low_us)};
     };
-    std::vector<rmt_symbol_word_t> v;
+    std::vector<symbol> v;
     v.push_back(hl(15, 78)); // release-high tail, then response low
     uint16_t prev_high = 81; // response high pairs with the first bit's low
     for (int i = 0; i < 40; ++i) {
@@ -146,7 +141,7 @@ TEST_CASE("dht decode_frame rejects a truncated frame", "[idfxx][dht]") {
 
 TEST_CASE("dht decode_frame reports timeout when no preamble (sensor silent)", "[idfxx][dht]") {
     // No preamble anywhere means the sensor never answered the start pulse.
-    std::vector<rmt_symbol_word_t> capture(45, sym(15, 20));
+    std::vector<symbol> capture(45, sym(15, 20));
     auto decoded = decode::decode_frame(capture);
     TEST_ASSERT_FALSE(decoded.has_value());
     TEST_ASSERT_TRUE(decoded.error() == idfxx::errc::timeout);

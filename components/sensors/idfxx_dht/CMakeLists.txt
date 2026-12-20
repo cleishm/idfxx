@@ -1,7 +1,7 @@
 idf_component_register(
     SRCS "src/dht.cpp" "src/dht_decode.cpp"
     INCLUDE_DIRS "include"
-    PRIV_REQUIRES esp_driver_rmt esp_timer
+    PRIV_REQUIRES idfxx_rmt esp_timer
 )
 
 target_compile_features(${COMPONENT_LIB} PUBLIC cxx_std_23)
