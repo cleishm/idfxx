@@ -131,7 +131,8 @@ Each public header `include/idfxx/<name>.hpp` has a header without an extension,
 that the short header provides the symbols of the `.hpp`. Without it, clangd reports the short
 header as unused.
 
-Supported targets: esp32, esp32s2, esp32s3, esp32c3, esp32c6, esp32h2
+Supported targets: esp32, esp32s2, esp32s3, esp32c3, esp32c6, esp32h2, esp32p4. CI builds esp32,
+esp32s3, esp32c6 and esp32p4.
 
 ### Core Patterns
 
