@@ -456,6 +456,25 @@ invoke_guarded(const char* tag, const char* context, F&& fn) noexcept {
 }
 
 /**
+ * @brief Invokes a user callback that returns `void` from a context that an exception must never
+ * escape.
+ *
+ * Same as invoke_guarded(const char*, const char*, F&&). The caller can ignore the result, because
+ * an error is already logged.
+ *
+ * @tparam F The callable type.
+ * @param tag The log tag to use.
+ * @param context What was invoked, for the log message (e.g. "Timer callback").
+ * @param fn The callable to invoke, taking no arguments.
+ * @return Success, or the error that the callback threw.
+ */
+template<typename F>
+    requires std::invocable<F> && std::is_void_v<std::invoke_result_t<F>>
+result<void> invoke_guarded(const char* tag, const char* context, F&& fn) noexcept {
+    return detail::invoke_guarded_impl(tag, context, nullptr, std::forward<F>(fn));
+}
+
+/**
  * @brief Invokes a user callback from a context that an exception must never escape.
  *
  * Same as invoke_guarded(const char*, const char*, F&&), but the log message
@@ -472,6 +491,27 @@ invoke_guarded(const char* tag, const char* context, F&& fn) noexcept {
 template<typename F>
     requires std::invocable<F>
 [[nodiscard]] detail::guarded_result_t<F>
+invoke_guarded(const char* tag, const char* context, const char* subject, F&& fn) noexcept {
+    return detail::invoke_guarded_impl(tag, context, subject, std::forward<F>(fn));
+}
+
+/**
+ * @brief Invokes a user callback that returns `void` from a context that an exception must never
+ * escape.
+ *
+ * Same as invoke_guarded(const char*, const char*, const char*, F&&). The caller can ignore the
+ * result, because an error is already logged.
+ *
+ * @tparam F The callable type.
+ * @param tag The log tag to use.
+ * @param context What was invoked, for the log message.
+ * @param subject The subject of the call, appended to the context in the log message.
+ * @param fn The callable to invoke, taking no arguments.
+ * @return Success, or the error that the callback threw.
+ */
+template<typename F>
+    requires std::invocable<F> && std::is_void_v<std::invoke_result_t<F>>
+result<void>
 invoke_guarded(const char* tag, const char* context, const char* subject, F&& fn) noexcept {
     return detail::invoke_guarded_impl(tag, context, subject, std::forward<F>(fn));
 }
