@@ -50,6 +50,18 @@ void park_and_complete(sx126x::state& s, internal::driver_activity expected, Fil
     }
 }
 
+// Posts an event if an event loop is configured. The worker has no caller to
+// return an error to, so it logs the failure.
+template<typename... Args>
+void post_event(event_loop* loop, const Args&... args) {
+    if (!loop) {
+        return;
+    }
+    if (auto r = loop->try_post(args...); !r) {
+        ESP_LOGW(TAG, "failed to post an event: %s", r.error().message().c_str());
+    }
+}
+
 } // namespace
 
 // Drains one received packet out of the chip. It reads GetRxBufferStatus and
@@ -333,9 +345,7 @@ void sx126x_worker_fn(task::self& self, sx126x::state* sp) {
                 park_and_complete(
                     s, internal::driver_activity::tx_in_flight, [](internal::op_latch&) {}
                 );
-                if (loop) {
-                    (void)loop->try_post(tx_done);
-                }
+                post_event(loop, tx_done);
             }
 
             // RX done: drain the payload, then post the event. Draining also
@@ -343,22 +353,19 @@ void sx126x_worker_fn(task::self& self, sx126x::state* sp) {
             if (irqs.contains(sx126x::irq_flag::rx_done)) {
                 bool crc_failed = irqs.contains(sx126x::irq_flag::crc_err);
                 auto drained = sx126x_drain_received(s, crc_failed, rx_edge_us);
-                if (loop) {
-                    if (crc_failed) {
-                        (void)loop->try_post(crc_error);
-                    } else if (drained) {
-                        (void)loop->try_post(rx_done, *drained);
-                    }
+                if (crc_failed) {
+                    post_event(loop, crc_error);
+                } else if (drained) {
+                    post_event(loop, rx_done, *drained);
                 }
             } else if ((mask & s.dio1_mask() &
-                        (internal::irq_bit_crc_err | internal::irq_bit_header_err)) != 0 &&
-                       loop) {
+                        (internal::irq_bit_crc_err | internal::irq_bit_header_err)) != 0) {
                 // CRC or header error without rx_done: post it as an event. A
                 // header error also fires when an explicit-header packet's
                 // received length exceeds the programmed payload_length. As
                 // for preamble_detected below, the event is posted only for an
                 // IRQ on DIO1.
-                (void)loop->try_post(crc_error);
+                post_event(loop, crc_error);
             }
 
             // CAD done: complete the scan's latch with the detected flag, post
@@ -370,18 +377,15 @@ void sx126x_worker_fn(task::self& self, sx126x::state* sp) {
                         l.cad_detected = ci.detected;
                     }
                 );
-                if (loop) {
-                    (void)loop->try_post(cad_done, ci);
-                }
+                post_event(loop, cad_done, ci);
             }
 
             // Preamble detected (continuous RX only). The chip records the IRQ
             // even when it is not routed to DIO1. Post the event only when it
             // is, because otherwise the poll finds it up to a second late.
             if (irqs.contains(sx126x::irq_flag::preamble_detected) &&
-                (s.dio1_mask() & std::to_underlying(sx126x::irq_flag::preamble_detected)) != 0 &&
-                loop) {
-                (void)loop->try_post(preamble_detected);
+                (s.dio1_mask() & std::to_underlying(sx126x::irq_flag::preamble_detected)) != 0) {
+                post_event(loop, preamble_detected);
             }
         }
     }
