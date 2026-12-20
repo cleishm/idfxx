@@ -496,7 +496,7 @@ public:
      * @retval invalid_state If called on gpio::nc().
      * @retval invalid_arg If called on a gpio that is not output-capable.
      */
-    result<drive_cap> try_get_drive_capability() const;
+    [[nodiscard]] result<drive_cap> try_get_drive_capability() const;
 
     // ISR service (must be installed before adding handlers)
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
