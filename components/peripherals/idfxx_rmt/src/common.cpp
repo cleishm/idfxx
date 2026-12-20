@@ -124,7 +124,7 @@ void isr_barrier() {
     const auto self = static_cast<uint32_t>(xPortGetCoreID());
     for (uint32_t core = 0; core < CONFIG_FREERTOS_NUMBER_OF_CORES; ++core) {
         if (core != self) {
-            (void)esp_ipc_call_blocking(core, &ipc_barrier_call, nullptr);
+            esp_ipc_call_blocking(core, &ipc_barrier_call, nullptr);
         }
     }
 #endif

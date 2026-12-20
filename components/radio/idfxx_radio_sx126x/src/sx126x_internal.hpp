@@ -264,7 +264,7 @@ struct op_latch {
     void complete(std::error_code ec = {}) noexcept {
         error = ec;
         done.store(true, std::memory_order_release);
-        (void)eg.set(completion_bit::done);
+        eg.set(completion_bit::done);
     }
 };
 

@@ -114,7 +114,7 @@ static void promiscuous_trampoline(void* buf, wifi_promiscuous_pkt_type_t type) 
     if (cb == nullptr) {
         return;
     }
-    (void)invoke_guarded(TAG, "Promiscuous callback", [&] {
+    invoke_guarded(TAG, "Promiscuous callback", [&] {
         cb(static_cast<const wifi_promiscuous_pkt_t*>(buf),
            static_cast<promiscuous_pkt_type>(type));
     });
@@ -139,7 +139,7 @@ static void vendor_ie_trampoline(
     if (vnd_ie != nullptr) {
         ie = idfxx::byte_view{static_cast<const void*>(vnd_ie), size_t{2} + vnd_ie->length};
     }
-    (void)invoke_guarded(TAG, "Vendor IE callback", [&] {
+    invoke_guarded(TAG, "Vendor IE callback", [&] {
         cb(ctx, static_cast<vendor_ie_type>(type), mac, ie, quanta::electro::dbm{rssi});
     });
 }
@@ -150,7 +150,7 @@ static void csi_trampoline(void* /*idf_ctx*/, wifi_csi_info_t* info) {
     if (cb == nullptr) {
         return;
     }
-    (void)invoke_guarded(TAG, "CSI callback", [&] { cb(ctx, info); });
+    invoke_guarded(TAG, "CSI callback", [&] { cb(ctx, info); });
 }
 
 // The contents of a fixed-size driver string field: up to its first NUL, or the whole field when
@@ -808,7 +808,7 @@ result<net::ipv4_info> try_connect(std::chrono::milliseconds timeout) {
         lock.lock();
         if (w.generation != generation) {
             lock.unlock();
-            (void)esp_wifi_disconnect();
+            esp_wifi_disconnect();
             lock.lock();
         }
         if (retry && err == ESP_ERR_WIFI_CONN) {
@@ -854,7 +854,7 @@ result<net::ipv4_info> try_connect(std::chrono::milliseconds timeout) {
 
     // Stop the attempt in progress, so that the station does not connect after a failed call.
     // Call the driver directly, so that other waits do not end.
-    (void)esp_wifi_disconnect();
+    esp_wifi_disconnect();
     if (last_reason) {
         ESP_LOGW(
             TAG,

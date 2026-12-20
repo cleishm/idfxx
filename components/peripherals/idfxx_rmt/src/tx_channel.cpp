@@ -13,6 +13,7 @@
 #include <esp_memory_utils.h>
 #include <limits>
 #include <memory>
+#include <tuple>
 #include <utility>
 
 namespace idfxx::rmt {
@@ -75,7 +76,7 @@ struct tx_channel::state : internal::internal_ram {
 
     ~state() {
         if (copy) {
-            (void)rmt_del_encoder(copy);
+            rmt_del_encoder(copy);
         }
     }
 
@@ -249,7 +250,7 @@ struct tx_channel::state : internal::internal_ram {
         // The driver starts a transmission in the interrupt handler call that ends the one before
         // it, right after on_trans_done() wakes this task, or in rmt_transmit() or rmt_enable()
         // when nothing is ahead of it. Wait until the record is the oldest that the driver holds.
-        (void)waiters.wait(
+        waiters.wait(
             [&] {
                 portENTER_CRITICAL(&lock);
                 const bool b = !f.in_driver || &records[head] == &f;
@@ -304,7 +305,7 @@ RMT_ENCODER_FUNC_ATTR size_t tx_channel::state::dispatch_encode(
         d->skip = rec->canceled || d->owner->disabling;
         portEXIT_CRITICAL_SAFE(&d->owner->lock);
         if (!d->skip) {
-            (void)rec->encoder->reset(rec->encoder);
+            rec->encoder->reset(rec->encoder);
         }
     }
     if (d->skip) {
@@ -510,7 +511,7 @@ tx_channel::_start(rmt_encoder_t* enc, byte_view data, level end_level, int loop
         if (free) {
             break;
         }
-        (void)s.waiters.wait([&] { return s.released(rec); }, std::nullopt);
+        s.waiters.wait([&] { return s.released(rec); }, std::nullopt);
     }
 
     rmt_transmit_config_t tc{};
@@ -659,7 +660,7 @@ void tx_channel::transfer::_finish() noexcept {
     // A transmission in the queue of a disabled channel would start only when the channel is
     // enabled again, so it is canceled instead of waited for.
     if (!done() && !s.core.enabled) {
-        (void)s.cancel_queued(*_record, *_cell);
+        s.cancel_queued(*_record, *_cell);
     }
     if (!done()) {
         if (_forever) {
@@ -667,7 +668,7 @@ void tx_channel::transfer::_finish() noexcept {
                 ESP_LOGE(TAG, "failed to stop a transmission: %s", r.error().message().c_str());
             }
         } else {
-            (void)try_wait();
+            std::ignore = try_wait();
         }
     }
     // The record must not report to the cell after it is freed. It reports to it only until the
@@ -707,7 +708,7 @@ result<void> tx_channel::transfer::try_stop() {
     if (!s.core.enabled) {
         // disable() ended a started transmission, so this one has not started. On the next
         // enable(), the channel stops it when it starts.
-        (void)s.cancel_queued(*_record, *_cell);
+        s.cancel_queued(*_record, *_cell);
         s.waiters.notify();
         return {};
     }

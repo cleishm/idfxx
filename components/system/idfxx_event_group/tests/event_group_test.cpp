@@ -11,6 +11,7 @@
 #include <chrono>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <tuple>
 #include <idfxx/chrono>
 #include <idfxx/sched>
 #include <idfxx/task>
@@ -347,7 +348,7 @@ TEST_CASE("event_group try_sync_until succeeds", "[idfxx][event_group]") {
     // Task sets event_b
     auto t = task::make(task::config{.name = "sync_until"}, [&eg](task::self&) {
         idfxx::delay(50ms);
-        (void)eg.try_sync(test_event::event_b, test_event::event_a | test_event::event_b, 500ms);
+        std::ignore = eg.try_sync(test_event::event_b, test_event::event_a | test_event::event_b, 500ms);
     });
     TEST_ASSERT_TRUE(t.has_value());
 
@@ -386,7 +387,7 @@ TEST_CASE("event_group try_sync_until with a coarse max() deadline waits for the
     // Task sets event_b
     auto t = task::make(task::config{.name = "sync_coarse"}, [&eg](task::self&) {
         idfxx::delay(50ms);
-        (void)eg.try_sync(test_event::event_b, test_event::event_a | test_event::event_b, 500ms);
+        std::ignore = eg.try_sync(test_event::event_b, test_event::event_a | test_event::event_b, 500ms);
     });
     TEST_ASSERT_TRUE(t.has_value());
 

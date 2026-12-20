@@ -79,7 +79,7 @@ void poll_encoder(encoder_context* ctx) {
     }
 
     // An exception is logged and the encoder keeps operating
-    (void)invoke_guarded(TAG, "Rotary encoder callback", [&] { (*ctx->cfg.callback)(diff); });
+    invoke_guarded(TAG, "Rotary encoder callback", [&] { (*ctx->cfg.callback)(diff); });
 }
 
 void timer_callback(void* arg) {

@@ -23,6 +23,7 @@
 #include <span>
 #include <system_error>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <unity.h>
 #include <vector>
@@ -671,14 +672,14 @@ TEST_CASE("master_device transmit API compiles", "[idfxx][i2c][master_device]") 
                 std::vector<uint8_t> data{0x01, 0x02, 0x03};
                 std::array<std::byte, 2> payload{std::byte{0x04}, std::byte{0x05}};
                 std::array<idfxx::byte_view, 2> parts{data, payload};
-                [[maybe_unused]] auto result1 = device.try_transmit(data);
-                [[maybe_unused]] auto result2 = device.try_transmit({data.data(), data.size()});
-                [[maybe_unused]] auto result3 = device.try_transmit(data, std::chrono::milliseconds(100));
-                [[maybe_unused]] auto result4 = device.try_transmit({0x01, 0x02});
-                [[maybe_unused]] auto result5 = device.try_transmit({0x01, 0x02}, std::chrono::milliseconds(100));
-                [[maybe_unused]] auto result6 = device.try_transmit(data, payload);
-                [[maybe_unused]] auto result7 = device.try_transmit(parts);
-                [[maybe_unused]] auto result8 = device.try_transmit(parts, std::chrono::milliseconds(100));
+                std::ignore = device.try_transmit(data);
+                std::ignore = device.try_transmit({data.data(), data.size()});
+                std::ignore = device.try_transmit(data, std::chrono::milliseconds(100));
+                std::ignore = device.try_transmit({0x01, 0x02});
+                std::ignore = device.try_transmit({0x01, 0x02}, std::chrono::milliseconds(100));
+                std::ignore = device.try_transmit(data, payload);
+                std::ignore = device.try_transmit(parts);
+                std::ignore = device.try_transmit(parts, std::chrono::milliseconds(100));
             }
         }
     }
@@ -697,11 +698,11 @@ TEST_CASE("master_device receive API compiles", "[idfxx][i2c][master_device]") {
 
                 // Verify API exists
                 std::vector<uint8_t> buffer(10);
-                [[maybe_unused]] auto result1 = device.try_receive(buffer);
-                [[maybe_unused]] auto result2 = device.try_receive({buffer.data(), buffer.size()});
-                [[maybe_unused]] auto result3 = device.try_receive(buffer, std::chrono::milliseconds(100));
-                [[maybe_unused]] auto result4 = device.try_receive<4>();
-                [[maybe_unused]] auto result5 = device.try_receive<4>(std::chrono::milliseconds(100));
+                std::ignore = device.try_receive(buffer);
+                std::ignore = device.try_receive({buffer.data(), buffer.size()});
+                std::ignore = device.try_receive(buffer, std::chrono::milliseconds(100));
+                std::ignore = device.try_receive<4>();
+                std::ignore = device.try_receive<4>(std::chrono::milliseconds(100));
             }
         }
     }
@@ -720,11 +721,11 @@ TEST_CASE("master_device write_register API compiles", "[idfxx][i2c][master_devi
 
                 // Verify register API exists
                 std::vector<uint8_t> data{0xAB, 0xCD};
-                [[maybe_unused]] auto result1 = device.try_write_register(0x0010, data);
-                [[maybe_unused]] auto result2 = device.try_write_register(0x0010, {data.data(), data.size()});
-                [[maybe_unused]] auto result3 = device.try_write_register(0x0010, data, std::chrono::milliseconds(100));
-                [[maybe_unused]] auto result4 = device.try_write_register(0x0010, {0xAB, 0xCD});
-                [[maybe_unused]] auto result5 = device.try_write_register(0x0010, {0xAB, 0xCD}, std::chrono::milliseconds(100));
+                std::ignore = device.try_write_register(0x0010, data);
+                std::ignore = device.try_write_register(0x0010, {data.data(), data.size()});
+                std::ignore = device.try_write_register(0x0010, data, std::chrono::milliseconds(100));
+                std::ignore = device.try_write_register(0x0010, {0xAB, 0xCD});
+                std::ignore = device.try_write_register(0x0010, {0xAB, 0xCD}, std::chrono::milliseconds(100));
             }
         }
     }
@@ -743,11 +744,11 @@ TEST_CASE("master_device read_register API compiles", "[idfxx][i2c][master_devic
 
                 // Verify register API exists
                 std::vector<uint8_t> buffer(10);
-                [[maybe_unused]] auto result1 = device.try_read_register(0x0010, buffer);
-                [[maybe_unused]] auto result2 = device.try_read_register(0x0010, {buffer.data(), buffer.size()});
-                [[maybe_unused]] auto result3 = device.try_read_register(0x0010, buffer, std::chrono::milliseconds(100));
-                [[maybe_unused]] auto result4 = device.try_read_register<4>(0x0010);
-                [[maybe_unused]] auto result5 = device.try_read_register<4>(0x0010, std::chrono::milliseconds(100));
+                std::ignore = device.try_read_register(0x0010, buffer);
+                std::ignore = device.try_read_register(0x0010, {buffer.data(), buffer.size()});
+                std::ignore = device.try_read_register(0x0010, buffer, std::chrono::milliseconds(100));
+                std::ignore = device.try_read_register<4>(0x0010);
+                std::ignore = device.try_read_register<4>(0x0010, std::chrono::milliseconds(100));
             }
         }
     }
@@ -767,12 +768,12 @@ TEST_CASE("master_device write_registers API compiles", "[idfxx][i2c][master_dev
                 // Verify multi-register write API exists
                 std::vector<uint16_t> registers{0x0010, 0x0011, 0x0012};
                 std::vector<uint8_t> data{0xAB, 0xCD, 0xEF};
-                [[maybe_unused]] auto result1 = device.try_write_registers(registers, data);
-                [[maybe_unused]] auto result2 = device.try_write_registers(registers, {data.data(), data.size()});
-                [[maybe_unused]] auto result3 = device.try_write_registers(registers, data, std::chrono::milliseconds(10));
-                [[maybe_unused]] auto result4 = device.try_write_registers(registers, {0xAB, 0xCD});
-                [[maybe_unused]] auto result5 = device.try_write_registers({0x0010, 0x0011}, data);
-                [[maybe_unused]] auto result6 = device.try_write_registers({0x0010, 0x0011}, {0xAB}, std::chrono::milliseconds(10));
+                std::ignore = device.try_write_registers(registers, data);
+                std::ignore = device.try_write_registers(registers, {data.data(), data.size()});
+                std::ignore = device.try_write_registers(registers, data, std::chrono::milliseconds(10));
+                std::ignore = device.try_write_registers(registers, {0xAB, 0xCD});
+                std::ignore = device.try_write_registers({0x0010, 0x0011}, data);
+                std::ignore = device.try_write_registers({0x0010, 0x0011}, {0xAB}, std::chrono::milliseconds(10));
             }
         }
     }

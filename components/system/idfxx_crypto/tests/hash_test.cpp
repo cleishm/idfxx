@@ -18,6 +18,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -1264,8 +1265,8 @@ TEST_CASE("crypto hash::operation exception-based API", "[idfxx][crypto]") {
     TEST_ASSERT_TRUE(throws([] { operation bad{alg_none}; }, errc::invalid_argument));
     TEST_ASSERT_TRUE(throws([] { operation bad{alg_unassigned}; }, errc::not_supported));
     TEST_ASSERT_TRUE(
-        throws([&] { (void)operation::compute(alg, msg_abc, small); }, errc::buffer_too_small)
+        throws([&] { std::ignore = operation::compute(alg, msg_abc, small); }, errc::buffer_too_small)
     );
-    TEST_ASSERT_TRUE(throws([&] { (void)op.finish(small); }, errc::buffer_too_small));
+    TEST_ASSERT_TRUE(throws([&] { std::ignore = op.finish(small); }, errc::buffer_too_small));
 }
 #endif

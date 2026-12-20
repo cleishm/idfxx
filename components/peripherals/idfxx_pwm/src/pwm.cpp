@@ -509,9 +509,7 @@ void output::_delete() noexcept {
         if (state.active && _gen == state.gen) {
             if (_fade_cb) {
                 ledc_cbs_t cbs{.fade_cb = nullptr};
-                (void)ledc_cb_register(
-                    to_ledc(_timer.speed_mode()), to_ledc(_channel), &cbs, nullptr
-                );
+                ledc_cb_register(to_ledc(_timer.speed_mode()), to_ledc(_channel), &cbs, nullptr);
             }
             _deconfigure_channel(_channel, _timer.speed_mode(), idfxx::gpio::level::low);
         }

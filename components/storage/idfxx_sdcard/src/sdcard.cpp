@@ -701,7 +701,7 @@ result<card> card::make(const sdmmc_config& cfg) {
         // Zero-initialized: ESP-IDF 6.x leaves the struct untouched when the host is not
         // initialized.
         sdmmc_host_state_t host_state{};
-        (void)sdmmc_host_get_state(&host_state);
+        sdmmc_host_get_state(&host_state);
         // The host is shared between slots, and may already be initialized by other code. ESP-IDF
         // then returns ESP_OK. ESP_ERR_INVALID_STATE is also accepted.
         if (auto err = sdmmc_host_init(); err != ESP_OK && err != ESP_ERR_INVALID_STATE) {

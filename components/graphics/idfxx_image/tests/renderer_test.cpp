@@ -33,6 +33,7 @@
 #include <optional>
 #include <span>
 #include <system_error>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -487,7 +488,7 @@ asked_size asked_for(size_t w, size_t h, orientation own, const placement& where
     // Only the scale_to_cover request matters: the decode is a single pixel.
     const buffer<> half(1, 1);
     scaling_fake_decoder dec(view<const rgb888>(nullptr, w, h), own, half);
-    (void)try_render(
+    std::ignore = try_render(
         dec,
         [](point, view<const rgb888>) -> result<void> { return {}; },
         where,
@@ -1069,7 +1070,7 @@ TEST_CASE("renderer allocates only the frame from frame_mem", "[idfxx][image]") 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
     bool threw = false;
     try {
-        (void)renderer::make(24, 16, orientation::identity, rotated, config);
+        std::ignore = renderer::make(24, 16, orientation::identity, rotated, config);
     } catch (const std::bad_alloc&) {
         threw = true;
     }

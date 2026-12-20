@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstring>
 #include <esp_lcd_panel_io.h>
+#include <tuple>
 #include <utility>
 
 using namespace std::chrono_literals;
@@ -196,8 +197,8 @@ ssd1680::ssd1680(ssd1680&& other) noexcept
 ssd1680& ssd1680::operator=(ssd1680&& other) noexcept {
     if (this != &other) {
         if (_io_handle != nullptr && !asleep()) {
-            (void)_settle();
-            (void)_cmd(cmd_deep_sleep, {0x01});
+            std::ignore = _settle();
+            std::ignore = _cmd(cmd_deep_sleep, {0x01});
         }
         panel::operator=(std::move(other));
         _io_handle = std::exchange(other._io_handle, nullptr);
@@ -215,8 +216,8 @@ ssd1680::~ssd1680() {
     // finishes first, because deep sleep during a waveform also stresses the
     // glass.
     if (_io_handle != nullptr && !asleep()) {
-        (void)_settle();
-        (void)_cmd(cmd_deep_sleep, {0x01});
+        std::ignore = _settle();
+        std::ignore = _cmd(cmd_deep_sleep, {0x01});
     }
 }
 
@@ -489,7 +490,7 @@ result<void> ssd1680::_stream(uint8_t cmd, std::span<const uint8_t> data) {
         // A failed call can leave earlier transfers queued and still reading
         // their data. Wait for them, so the caller may return and release
         // the data.
-        (void)_drain();
+        std::ignore = _drain();
     }
     return r;
 }

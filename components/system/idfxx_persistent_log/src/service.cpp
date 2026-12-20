@@ -49,6 +49,7 @@
 #include <span>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <type_traits>
 #include <variant>
 
@@ -1228,7 +1229,7 @@ class start_undo {
 public:
     ~start_undo() {
         if (_armed) {
-            (void)shut_down(false);
+            shut_down(false);
         }
     }
 
@@ -1974,7 +1975,7 @@ bool take_interrupted_record(idfxx::reset_reason r) {
             }
         );
         if (recorder) {
-            (void)recorder->try_join();
+            std::ignore = recorder->try_join();
             return;
         }
         // task::make returns an error only for a config that it rejects: a stack smaller than
@@ -2112,12 +2113,12 @@ size_t esp_panic_reason(std::span<char>) {
         },
         [interval](idfxx::task::self& self) {
             while (!self.stop_requested()) {
-                (void)self.take_for(interval);
+                self.take_for(interval);
                 if (self.stop_requested()) {
                     break;
                 }
                 flash_lock lock;
-                (void)flush_locked();
+                flush_locked();
             }
         }
     );
@@ -2236,10 +2237,10 @@ internal::rtc_state& internal::rtc() noexcept {
 }
 
 void internal::check_rtc(bool deep_sleep_wake) noexcept {
-    (void)keep_or_reset(s_rtc.hint);
-    (void)keep_or_reset(s_rtc.faults);
-    (void)keep_or_reset(s_rtc.counters);
-    (void)keep_or_reset(s_rtc.flush);
+    keep_or_reset(s_rtc.hint);
+    keep_or_reset(s_rtc.faults);
+    keep_or_reset(s_rtc.counters);
+    keep_or_reset(s_rtc.flush);
     const bool woke = keep_or_reset(s_rtc.wake) && deep_sleep_wake;
     s_rtc.wake.wake = woke ? s_rtc.wake.wake + 1 : 0;
     // The boot count is kept only through deep sleep. After any other reset, start finds it again.
@@ -2413,7 +2414,7 @@ idfxx::result<text_reader> try_read_text() {
     }
     // A failed flush logs its error. The reader then reads what is in flash, without the lines
     // that the flush could not write.
-    (void)flush_locked();
+    flush_locked();
     auto r = s_log->try_read();
     if (!r) {
         return idfxx::error(r.error());
@@ -2464,7 +2465,7 @@ idfxx::result<entry_reader> try_read() {
     }
     // A failed flush logs its error. The reader then reads what is in flash, without the lines
     // that the flush could not write.
-    (void)flush_locked();
+    flush_locked();
     auto r = s_log->try_read();
     if (!r) {
         return idfxx::error(r.error());
@@ -2485,7 +2486,7 @@ idfxx::result<entry_reader> try_read_newest(size_t count) {
     }
     // A failed flush logs its error. The reader then reads what is in flash, without the lines
     // that the flush could not write.
-    (void)flush_locked();
+    flush_locked();
     auto r = s_log->try_read_newest(count, max_entry_size, buffer.scratch());
     if (!r) {
         return idfxx::error(r.error());
@@ -2550,7 +2551,7 @@ idfxx::result<std::string_view> try_copy_newest(std::span<char> out) {
     }
     // A failed flush logs its error. The copy then holds what is in flash, without the lines that
     // the flush could not write.
-    (void)flush_locked();
+    flush_locked();
     auto n = s_log->try_tail(out);
     if (!n) {
         return idfxx::error(n.error());

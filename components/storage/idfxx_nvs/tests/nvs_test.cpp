@@ -14,6 +14,7 @@
 #include <limits>
 #include <span>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -1161,7 +1162,7 @@ TEST_CASE("nvs get non-existent key throws", "[idfxx][nvs]") {
 
     bool threw = false;
     try {
-        (void)ns.get_string("nonexistent");
+        std::ignore = ns.get_string("nonexistent");
     } catch (const std::system_error& e) {
         threw = true;
         TEST_ASSERT_EQUAL(std::to_underlying(nvs::errc::not_found), e.code().value());
@@ -1211,7 +1212,7 @@ TEST_CASE("nvs blobs via exception API", "[idfxx][nvs]") {
     bool threw = false;
     try {
         std::array<uint8_t, 2> small{};
-        (void)ns.get_blob("bytes", small);
+        std::ignore = ns.get_blob("bytes", small);
     } catch (const std::system_error& e) {
         threw = true;
         TEST_ASSERT_TRUE(e.code() == idfxx::errc::invalid_size);
@@ -1220,7 +1221,7 @@ TEST_CASE("nvs blobs via exception API", "[idfxx][nvs]") {
 
     threw = false;
     try {
-        (void)ns.get_blob<blob_cfg>("bytes");
+        std::ignore = ns.get_blob<blob_cfg>("bytes");
     } catch (const std::system_error& e) {
         threw = true;
         TEST_ASSERT_TRUE(e.code() == idfxx::errc::invalid_size);
@@ -1279,7 +1280,7 @@ TEST_CASE("nvs find_value, find_string and find_blob via exception API", "[idfxx
     auto moved = std::move(ns);
     bool threw = false;
     try {
-        (void)ns.find_value<uint32_t>("boots");
+        std::ignore = ns.find_value<uint32_t>("boots");
     } catch (const std::system_error& e) {
         threw = true;
         TEST_ASSERT_EQUAL(std::to_underlying(nvs::errc::invalid_handle), e.code().value());

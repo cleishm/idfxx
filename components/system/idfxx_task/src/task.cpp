@@ -91,7 +91,7 @@ void task::trampoline(void* arg) {
     if (ctx->func) {
         self s{ctx};
         // An exception is logged and the task completes as if the function returned
-        (void)invoke_guarded(TAG, "Task function", [&] { ctx->func(s); });
+        invoke_guarded(TAG, "Task function", [&] { ctx->func(s); });
     }
 
     auto expected = context::state_t::running;

@@ -301,7 +301,7 @@ TEST_CASE("https server rejects a session when the open handler returns an error
         });
         TEST_ASSERT_TRUE(c.has_value());
         bool responded = c->try_open().has_value() && c->try_fetch_headers().has_value() && c->status_code() == 200;
-        (void)c->try_close();
+        c->try_close();
         TEST_ASSERT_FALSE(responded);
     }
     // The handshake completed and the open handler was called for the session

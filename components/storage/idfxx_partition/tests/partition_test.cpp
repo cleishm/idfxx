@@ -10,6 +10,7 @@
 #include <array>
 #include <cstddef>
 #include <cstring>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -290,7 +291,7 @@ TEST_CASE("partition find by label succeeds", "[idfxx][partition]") {
 TEST_CASE("partition find nonexistent throws", "[idfxx][partition]") {
     bool threw = false;
     try {
-        (void)partition::find(partition::type::data, partition::subtype::any, "nonexistent_xyz");
+        std::ignore = partition::find(partition::type::data, partition::subtype::any, "nonexistent_xyz");
     } catch (const std::system_error& e) {
         threw = true;
         TEST_ASSERT_EQUAL(std::to_underlying(errc::not_found), e.code().value());

@@ -1220,7 +1220,7 @@ private:
         if (f.done()) {
             return f.try_wait();
         }
-        (void)try_standby();
+        try_standby();
         auto late = f.try_wait_for(std::chrono::milliseconds{0});
         if (late || late.error() != std::errc::operation_canceled) {
             return late;

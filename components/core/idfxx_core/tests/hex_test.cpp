@@ -12,6 +12,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -330,12 +331,12 @@ TEST_CASE("parse_hex throws on error", "[idfxx][core][hex]") {
         TEST_ASSERT_TRUE(threw);
     };
     std::array<std::byte, 2> buf{};
-    throws(errc::invalid_arg, [&] { (void)parse_hex("0g", buf); });
-    throws(errc::invalid_arg, [&] { (void)parse_hex("aa:", buf, ":"); });
-    throws(errc::invalid_size, [&] { (void)parse_hex("aabbcc", buf); });
-    throws(errc::invalid_arg, [] { (void)parse_hex<2>("abc"); });
-    throws(errc::invalid_size, [] { (void)parse_hex<2>("aa"); });
-    throws(errc::invalid_size, [] { (void)parse_hex<2>(""); });
+    throws(errc::invalid_arg, [&] { std::ignore = parse_hex("0g", buf); });
+    throws(errc::invalid_arg, [&] { std::ignore = parse_hex("aa:", buf, ":"); });
+    throws(errc::invalid_size, [&] { std::ignore = parse_hex("aabbcc", buf); });
+    throws(errc::invalid_arg, [] { std::ignore = parse_hex<2>("abc"); });
+    throws(errc::invalid_size, [] { std::ignore = parse_hex<2>("aa"); });
+    throws(errc::invalid_size, [] { std::ignore = parse_hex<2>(""); });
 }
 #endif // CONFIG_COMPILER_CXX_EXCEPTIONS
 
@@ -385,7 +386,7 @@ TEST_CASE("hex format rejects specs other than fill, align and width", "[idfxx][
     int precision = 3;
     auto rejects = [](std::string_view fmt, auto&&... args) {
         try {
-            (void)std::vformat(fmt, std::make_format_args(args...));
+            std::ignore = std::vformat(fmt, std::make_format_args(args...));
         } catch (const std::format_error&) {
             return true;
         }

@@ -42,6 +42,7 @@
 #include <span>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -701,7 +702,7 @@ TEST_CASE("calibration::preset throws for a name the panel has no preset for", "
     TEST_ASSERT_TRUE(color.preset("Bright").lift == 16.0f);
     bool thrown = false;
     try {
-        (void)color.preset("Vivid");
+        std::ignore = color.preset("Vivid");
     } catch (const std::system_error& e) {
         thrown = e.code() == errc::not_found;
     }

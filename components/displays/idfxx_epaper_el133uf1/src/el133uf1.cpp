@@ -13,6 +13,7 @@
 #include <cstring>
 #include <esp_log.h>
 #include <mutex>
+#include <tuple>
 #include <utility>
 
 using namespace std::chrono_literals;
@@ -277,8 +278,8 @@ el133uf1::el133uf1(el133uf1&& other) noexcept
 el133uf1& el133uf1::operator=(el133uf1&& other) noexcept {
     if (this != &other) {
         if (!_moved_from() && !asleep()) {
-            (void)_settle();
-            (void)_enter_deep_sleep();
+            std::ignore = _settle();
+            std::ignore = _enter_deep_sleep();
         }
         panel::operator=(std::move(other));
         _device = std::move(other._device);
@@ -300,8 +301,8 @@ el133uf1::~el133uf1() {
     // that is still running finishes first, because powering off during a
     // waveform also stresses the glass.
     if (!_moved_from() && !asleep()) {
-        (void)_settle();
-        (void)_enter_deep_sleep();
+        std::ignore = _settle();
+        std::ignore = _enter_deep_sleep();
     }
 }
 

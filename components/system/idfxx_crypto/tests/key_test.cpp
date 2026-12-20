@@ -16,6 +16,7 @@
 #include <span>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -589,7 +590,7 @@ TEST_CASE("crypto key exception-based API", "[idfxx][crypto]") {
 
     bool threw = false;
     try {
-        (void)crypto::key::import({.type = crypto::key_type::hmac, .usage = {}}, byte_view{});
+        std::ignore = crypto::key::import({.type = crypto::key_type::hmac, .usage = {}}, byte_view{});
     } catch (const std::system_error& e) {
         threw = true;
         TEST_ASSERT_TRUE(e.code() == crypto::errc::invalid_argument);
@@ -598,7 +599,7 @@ TEST_CASE("crypto key exception-based API", "[idfxx][crypto]") {
 
     threw = false;
     try {
-        (void)crypto::key::generate(
+        std::ignore = crypto::key::generate(
             {.type = crypto::key_type::aes,
              .usage = sign_verify,
              .algorithm = crypto::mac::algorithm::hmac_sha256},
@@ -616,7 +617,7 @@ TEST_CASE("crypto key exception-based API", "[idfxx][crypto]") {
     );
     threw = false;
     try {
-        (void)crypto::key_algorithm::truncated(crypto::mac::algorithm::hmac_sha256, 3);
+        std::ignore = crypto::key_algorithm::truncated(crypto::mac::algorithm::hmac_sha256, 3);
     } catch (const std::system_error& e) {
         threw = true;
         TEST_ASSERT_TRUE(e.code() == crypto::errc::invalid_argument);
@@ -631,7 +632,7 @@ TEST_CASE("crypto key exception-based API", "[idfxx][crypto]") {
 
     threw = false;
     try {
-        (void)g.copy(sign_verify);
+        std::ignore = g.copy(sign_verify);
     } catch (const std::system_error& e) {
         threw = true;
         TEST_ASSERT_TRUE(e.code() == crypto::errc::not_permitted);
@@ -640,7 +641,7 @@ TEST_CASE("crypto key exception-based API", "[idfxx][crypto]") {
 
     threw = false;
     try {
-        (void)g.export_to(out);
+        std::ignore = g.export_to(out);
     } catch (const std::system_error& e) {
         threw = true;
         TEST_ASSERT_TRUE(e.code() == crypto::errc::not_permitted);

@@ -38,7 +38,7 @@ struct button_context {
 // Delivers an event to the user callback. An exception is logged and the
 // button keeps operating.
 void notify(button_context* ctx, button::event_type event) {
-    (void)invoke_guarded(TAG, "Button callback", [&] { (*ctx->cfg.callback)(event); });
+    invoke_guarded(TAG, "Button callback", [&] { (*ctx->cfg.callback)(event); });
 }
 
 void poll_button(button_context* ctx) {

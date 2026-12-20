@@ -29,6 +29,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -65,7 +66,7 @@ size_t occurrences(std::string_view hay, std::string_view needle) {
 }
 
 void stop_log() {
-    (void)pl::try_stop();
+    pl::try_stop();
 }
 
 std::optional<std::chrono::system_clock::time_point> fixed_clock() {
@@ -1011,9 +1012,9 @@ TEST_CASE("persistent_log fault calls throw what the try_ calls return", "[persi
         code_of([] { pl::record_fault("pl_kind", pl::suppress_repeats); })
         == idfxx::errc::invalid_state
     );
-    TEST_ASSERT_TRUE(code_of([] { (void)pl::read_faults(); }) == idfxx::errc::invalid_state);
+    TEST_ASSERT_TRUE(code_of([] { std::ignore = pl::read_faults(); }) == idfxx::errc::invalid_state);
     TEST_ASSERT_TRUE(code_of([] { pl::clear_faults(); }) == idfxx::errc::invalid_state);
-    TEST_ASSERT_TRUE(code_of([] { (void)pl::fault_count(); }) == idfxx::errc::invalid_state);
+    TEST_ASSERT_TRUE(code_of([] { std::ignore = pl::fault_count(); }) == idfxx::errc::invalid_state);
 
     start_clean();
     TEST_ASSERT_TRUE(code_of([] { pl::record_fault("bad kind"); }) == idfxx::errc::invalid_arg);
@@ -1049,7 +1050,7 @@ TEST_CASE("persistent_log fault calls throw what the try_ calls return", "[persi
     pl::clear_faults();
     TEST_ASSERT_EQUAL_size_t(0, pl::fault_count());
     TEST_ASSERT_TRUE(pl::try_stop().has_value());
-    TEST_ASSERT_TRUE(code_of([&] { (void)r.next(f); }) == idfxx::errc::invalid_state);
-    TEST_ASSERT_TRUE(code_of([&] { (void)entries.next_context(e); }) == idfxx::errc::invalid_state);
+    TEST_ASSERT_TRUE(code_of([&] { std::ignore = r.next(f); }) == idfxx::errc::invalid_state);
+    TEST_ASSERT_TRUE(code_of([&] { std::ignore = entries.next_context(e); }) == idfxx::errc::invalid_state);
 }
 #endif

@@ -604,7 +604,7 @@ TEST_CASE("try_receive_until with future deadline succeeds", "[idfxx][queue]") {
     TEST_ASSERT_TRUE(result.has_value());
     auto& q = *result;
 
-    (void)q.try_send(99, 0ms);
+    TEST_ASSERT_TRUE(q.try_send(99, 0ms).has_value());
 
     auto deadline = idfxx::chrono::tick_clock::now() + 100ms;
     auto recv_result = q.try_receive_until(deadline);
@@ -628,7 +628,7 @@ TEST_CASE("try_send_until on full queue with past deadline returns timeout", "[i
     TEST_ASSERT_TRUE(result.has_value());
     auto& q = *result;
 
-    (void)q.try_send(1, 0ms);
+    TEST_ASSERT_TRUE(q.try_send(1, 0ms).has_value());
 
     auto deadline = idfxx::chrono::tick_clock::now(); // already past
     auto send_result = q.try_send_until(2, deadline);
@@ -877,7 +877,7 @@ TEST_CASE("queue ISR methods work through member pointers", "[idfxx][queue]") {
 
     TEST_ASSERT_TRUE((local_q.*local_send)(local_point{1, 1}).success);
     TEST_ASSERT_FALSE((local_q.*local_send_to_front)(local_point{2, 2}).success);
-    (void)(local_q.*local_overwrite)(local_point{3, 3});
+    (local_q.*local_overwrite)(local_point{3, 3});
     auto local_peeked = (local_q.*local_peek)();
     TEST_ASSERT_TRUE(local_peeked.has_value());
     TEST_ASSERT_EQUAL(3, local_peeked->x);
@@ -901,8 +901,8 @@ TEST_CASE("queue ISR methods work through member pointers", "[idfxx][queue]") {
     auto single_result = queue<point>::make(1);
     TEST_ASSERT_TRUE(single_result.has_value());
     auto& single_q = *single_result;
-    (void)(single_q.*point_overwrite)(point{4, 4});
-    (void)(single_q.*point_overwrite)(point{5, 5});
+    (single_q.*point_overwrite)(point{4, 4});
+    (single_q.*point_overwrite)(point{5, 5});
     TEST_ASSERT_EQUAL(1, single_q.size());
     auto single_received = (single_q.*point_receive)();
     TEST_ASSERT_TRUE(single_received.item.has_value());
@@ -948,7 +948,7 @@ TEST_CASE("queue receive throws on empty with timeout", "[idfxx][queue]") {
 
     bool threw = false;
     try {
-        (void)q.receive(0ms);
+        q.receive(0ms);
     } catch (const std::system_error& e) {
         threw = true;
         TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), e.code().value());

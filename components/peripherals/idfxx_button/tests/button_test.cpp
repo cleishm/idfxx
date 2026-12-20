@@ -276,7 +276,7 @@ TEST_CASE("button in interrupt mode made released reports a later press", "[idfx
 
         // Drive the pin from its own output to press and release the button.
         pin.set_level(gpio::level::low);
-        (void)pin.try_set_direction(gpio::mode::input_output);
+        TEST_ASSERT_TRUE(pin.try_set_direction(gpio::mode::input_output).has_value());
         pin.set_level(gpio::level::high);
         vTaskDelay(pdMS_TO_TICKS(150));
         pin.set_level(gpio::level::low);

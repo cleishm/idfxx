@@ -27,6 +27,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -49,7 +50,7 @@ std::string_view text_of(std::span<const std::byte> bytes) {
 }
 
 void stop_log() {
-    (void)pl::try_stop();
+    pl::try_stop();
 }
 
 // A store for the tests to pass to the log. It passes each call on to a RAM store that outlives
@@ -862,7 +863,7 @@ TEST_CASE("persistent_log entry ranges throw a read's error and keep it", "[pers
         for (int again = 0; again < 2; ++again) {
             std::optional<std::error_code> thrown;
             try {
-                (void)r.begin();
+                std::ignore = r.begin();
             } catch (const std::system_error& ex) {
                 thrown = ex.code();
             }
@@ -870,7 +871,7 @@ TEST_CASE("persistent_log entry ranges throw a read's error and keep it", "[pers
             thrown.reset();
             pl::entry e;
             try {
-                (void)r.next(e);
+                std::ignore = r.next(e);
             } catch (const std::system_error& ex) {
                 thrown = ex.code();
             }
@@ -912,9 +913,9 @@ TEST_CASE("persistent_log fault ranges throw a read's error and keep it", "[pers
         TEST_ASSERT_FALSE(it == faults.end());
         TEST_ASSERT_TRUE((*it).kind() == "pl_r1");
         *reads = 0;
-        const auto error = throws([&] { (void)faults.context().begin(); });
+        const auto error = throws([&] { std::ignore = faults.context().begin(); });
         TEST_ASSERT_TRUE(error == std::error_code(idfxx::errc::fail));
-        TEST_ASSERT_TRUE(throws([&] { (void)faults.context().begin(); }) == error);
+        TEST_ASSERT_TRUE(throws([&] { std::ignore = faults.context().begin(); }) == error);
         ++it;
         TEST_ASSERT_FALSE(it == faults.end());
         TEST_ASSERT_TRUE((*it).kind() == "pl_r2");
@@ -930,7 +931,7 @@ TEST_CASE("persistent_log fault ranges throw a read's error and keep it", "[pers
         std::optional<std::error_code> error;
         if (at == 0) {
             *reads = 0;
-            error = throws([&] { (void)faults.begin(); });
+            error = throws([&] { std::ignore = faults.begin(); });
         } else {
             auto it = faults.begin();
             TEST_ASSERT_FALSE(it == faults.end());
@@ -938,10 +939,10 @@ TEST_CASE("persistent_log fault ranges throw a read's error and keep it", "[pers
             error = throws([&] { ++it; });
         }
         TEST_ASSERT_TRUE(error == std::error_code(idfxx::errc::fail));
-        TEST_ASSERT_TRUE(throws([&] { (void)faults.begin(); }) == error);
-        TEST_ASSERT_TRUE(throws([&] { (void)faults.context().begin(); }) == error);
+        TEST_ASSERT_TRUE(throws([&] { std::ignore = faults.begin(); }) == error);
+        TEST_ASSERT_TRUE(throws([&] { std::ignore = faults.context().begin(); }) == error);
         pl::fault f;
-        TEST_ASSERT_TRUE(throws([&] { (void)faults.next(f); }) == error);
+        TEST_ASSERT_TRUE(throws([&] { std::ignore = faults.next(f); }) == error);
     }
     TEST_ASSERT_TRUE(pl::try_stop().has_value());
 }

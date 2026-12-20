@@ -13,6 +13,7 @@
 #include <psa/crypto.h>
 #include <string>
 #include <system_error>
+#include <tuple>
 #include <utility>
 
 using namespace idfxx;
@@ -153,7 +154,7 @@ TEST_CASE("crypto PSA status mapping", "[idfxx][crypto]") {
 TEST_CASE("crypto PSA out-of-memory raises bad_alloc", "[idfxx][crypto]") {
     bool thrown = false;
     try {
-        (void)crypto::detail::psa_error_code(PSA_ERROR_INSUFFICIENT_MEMORY);
+        std::ignore = crypto::detail::psa_error_code(PSA_ERROR_INSUFFICIENT_MEMORY);
     } catch (const std::bad_alloc&) {
         thrown = true;
     }

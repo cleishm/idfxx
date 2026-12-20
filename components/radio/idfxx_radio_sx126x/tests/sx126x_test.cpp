@@ -867,8 +867,8 @@ constexpr idfxx::gpio test_txen = idfxx::gpio_7;
 
 void release_test_rf_pins() {
     for (idfxx::gpio pin : {test_rxen, test_txen}) {
-        (void)pin.try_hold_disable();
-        (void)pin.try_set_direction(idfxx::gpio::mode::disable);
+        pin.try_hold_disable();
+        pin.try_set_direction(idfxx::gpio::mode::disable);
     }
 }
 

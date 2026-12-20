@@ -1132,7 +1132,7 @@ struct volume::state : detail::mount_base {
     // part-way through a mount, make() destroys the state after releasing mount_mutex, which
     // close() takes. Every other state is destroyed after close() has run (in volume's destructor,
     // move assignment or try_unmount()), and has nothing left to undo.
-    ~state() { (void)close(); }
+    ~state() { close(); }
 };
 
 namespace {
@@ -1483,7 +1483,7 @@ struct image::state : detail::mount_base {
     // make() part-way through the mount, make() destroys the state after releasing mount_mutex,
     // which close() takes. Every other state is destroyed after close() has run (in image's
     // destructor, move assignment or try_unmount()), and has nothing left to undo.
-    ~state() { (void)close(); }
+    ~state() { close(); }
 };
 
 // --- On an SD card -----------------------------------------------------------

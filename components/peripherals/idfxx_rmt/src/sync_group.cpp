@@ -17,7 +17,7 @@ struct sync_group::state {
 
     ~state() {
         if (handle) {
-            (void)rmt_del_sync_manager(handle);
+            rmt_del_sync_manager(handle);
         }
     }
 };

@@ -38,6 +38,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <system_error>
+#include <tuple>
 #include <type_traits>
 #include <unistd.h>
 #include <utility>
@@ -180,7 +181,7 @@ TEST_CASE("fatfs_error converts a FatFs result", "[idfxx][fatfs]") {
 TEST_CASE("fatfs_error treats FR_NOT_ENOUGH_CORE as out of memory", "[idfxx][fatfs]") {
     bool threw = false;
     try {
-        (void)fatfs_error(FR_NOT_ENOUGH_CORE);
+        std::ignore = fatfs_error(FR_NOT_ENOUGH_CORE);
     } catch (const std::bad_alloc&) {
         threw = true;
     }

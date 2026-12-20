@@ -14,6 +14,7 @@
 #include <cstring>
 #include <span>
 #include <system_error>
+#include <tuple>
 #include <type_traits>
 #include <vector>
 
@@ -475,7 +476,7 @@ TEST_CASE("file_source read throws on a stream read error", "[idfxx][byte_source
     std::array<uint8_t, 4> buf{};
     bool threw = false;
     try {
-        (void)src.read(buf);
+        std::ignore = src.read(buf);
     } catch (const std::system_error& e) {
         threw = true;
         TEST_ASSERT_TRUE(e.code() == std::error_code(EIO, std::generic_category()));

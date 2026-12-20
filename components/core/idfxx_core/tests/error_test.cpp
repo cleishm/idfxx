@@ -10,6 +10,7 @@
 #include <esp_err.h>
 #include <stdexcept>
 #include <system_error>
+#include <tuple>
 #include <type_traits>
 
 using namespace idfxx;
@@ -229,7 +230,7 @@ TEST_CASE("unwrap throws system_error on error", "[idfxx][error]") {
     result<int> r = error(errc::timeout);
     bool threw = false;
     try {
-        (void)unwrap(std::move(r));
+        std::ignore = unwrap(std::move(r));
     } catch (const std::system_error& e) {
         threw = true;
         TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), e.code().value());
@@ -272,6 +273,14 @@ TEST_CASE("invoke_guarded passes through a void callback", "[idfxx][error]") {
     auto r = invoke_guarded(TEST_TAG, "test", [&calls] { ++calls; });
     TEST_ASSERT_TRUE(r.has_value());
     TEST_ASSERT_EQUAL(1, calls);
+}
+
+TEST_CASE("invoke_guarded lets the caller ignore the result of a void callback", "[idfxx][error]") {
+    // The build fails if either call returns a [[nodiscard]] result
+    int calls = 0;
+    invoke_guarded(TEST_TAG, "test", [&calls] { ++calls; });
+    invoke_guarded(TEST_TAG, "test", "subject", [&calls] { ++calls; });
+    TEST_ASSERT_EQUAL(2, calls);
 }
 
 TEST_CASE("invoke_guarded passes through a value", "[idfxx][error]") {

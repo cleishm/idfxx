@@ -419,7 +419,7 @@ TEST_CASE("sdcard SPI clock on this target's bus is at or below max_frequency", 
     for (size_t i = 0; i < std::size(caps); ++i) {
         const auto choice = clk::choose_sdspi_clock(handle, SPI2_HOST, caps[i]);
         outcomes[i] = {choice.has_value(), choice ? choice->request_khz : 0, choice ? choice->hz : 0, -1};
-        (void)sdspi_host_get_real_freq(handle, &outcomes[i].left_khz);
+        sdspi_host_get_real_freq(handle, &outcomes[i].left_khz);
     }
     const auto too_low = clk::choose_sdspi_clock(handle, SPI2_HOST, 399_kHz);
     // Removed before asserting, so that a failure doesn't leave the device on the bus

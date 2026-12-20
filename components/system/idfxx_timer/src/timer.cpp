@@ -37,7 +37,7 @@ void timer::trampoline(void* arg) {
     xSemaphoreTake(ctx->mutex, portMAX_DELAY);
     if (ctx->callback) {
         // An exception is logged and the timer keeps running
-        (void)invoke_guarded(TAG, "Timer callback", [&] { ctx->callback(); });
+        invoke_guarded(TAG, "Timer callback", [&] { ctx->callback(); });
     }
     xSemaphoreGive(ctx->mutex);
 }
