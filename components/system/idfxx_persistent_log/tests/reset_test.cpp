@@ -33,6 +33,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -125,7 +126,7 @@ int64_t fake_uptime_us() {
 // Restores ESP-IDF's reset source. The reset stays marked as taken for the rest of the boot, so
 // that later starts add nothing for it.
 void restore_source() {
-    (void)pl::try_stop();
+    pl::try_stop();
     internal::reset_hooks() = internal::esp_reset_source();
 }
 
@@ -244,7 +245,7 @@ void start_crashing_boot() {
 // the suppressed faults and both notes of which dump was taken: the one in RTC memory, and the one
 // in the fault slots, which a clear of the faults keeps. The partition is erased.
 void start_clean() {
-    (void)pl::try_stop();
+    pl::try_stop();
     use_fake();
     s_fake.reason = reset_reason::deep_sleep;
     internal::rearm_reset();
@@ -262,7 +263,7 @@ void start_clean() {
 
 // Starts as if after a reset of `reason`, with the dump that s_fake holds.
 void start_after(reset_reason reason, pl::config c) {
-    (void)pl::try_stop();
+    pl::try_stop();
     s_fake.reason = reason;
     internal::rearm_reset();
     TEST_ASSERT_TRUE_MESSAGE(pl::try_start(std::move(c)).has_value(), "try_start failed");
@@ -271,7 +272,7 @@ void start_after(reset_reason reason, pl::config c) {
 // Loses what RTC memory holds for the faults, as a power cycle does: the note of which dump was
 // taken, and the suppressed kinds. Then starts as if after the power-on reset.
 void power_cycle(pl::config c = reset_config()) {
-    (void)pl::try_stop();
+    pl::try_stop();
     internal::rtc().faults = {};
     internal::seal(internal::rtc().faults);
     start_after(reset_reason::power_on, std::move(c));
@@ -620,7 +621,7 @@ namespace {
 // Stops the log, and loses the boot count that RTC memory holds and the ring's lines, as a
 // power-on does. Then the ring holds `ring`.
 void lose_rtc(std::string_view ring = {}) {
-    (void)pl::try_stop();
+    pl::try_stop();
     internal::check_rtc(false);
     internal::rtc_ring().reset();
     internal::rtc_ring().append(ring);
@@ -654,7 +655,7 @@ void start_on_task(void*) {
 // a count, RTC memory holds no count and the ring holds no entry, so that start reads flash to find
 // the count.
 size_t start_stack(reset_reason reason, std::optional<uint32_t> boot) {
-    (void)pl::try_stop();
+    pl::try_stop();
     if (!boot) {
         lose_rtc();
     }
@@ -1028,7 +1029,7 @@ namespace {
 
 // Leaves RTC memory as a reset in the middle of a fault record leaves it.
 void reset_while_recording() {
-    (void)pl::try_stop();
+    pl::try_stop();
     internal::rtc().faults.recording = 1;
     internal::seal(internal::rtc().faults);
 }
@@ -1188,7 +1189,7 @@ static_assert(sizeof(old_fault_record) < sizeof(internal::fault_record));
 } // namespace
 
 TEST_CASE("persistent_log start rejects a fault record of an older layout", "[persistent_log]") {
-    (void)pl::try_stop();
+    pl::try_stop();
     old_fault_record old{};
     old.has_core_dump_crc = 1;
     old.core_dump_crc = 190;
@@ -1708,13 +1709,13 @@ std::shared_ptr<pl::ram_sector_store> reset_during_flush(
     }
     arm(internal::rtc().hint);
     s_reset.armed = true;
-    (void)pl::try_flush();
+    std::ignore = pl::try_flush();
     s_reset.armed = false;
     s_reset.fail_write = nullptr;
     TEST_ASSERT_TRUE(s_reset.kept);
 
     ram->cut_after(0);
-    (void)pl::try_stop();
+    pl::try_stop();
     ram->restore_power();
     internal::rtc_ring() = s_reset.ring;
     internal::rtc() = s_reset.rtc;

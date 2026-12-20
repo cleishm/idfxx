@@ -25,6 +25,7 @@
 #include <ranges>
 #include <system_error>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <vector>
 
@@ -855,7 +856,7 @@ TEST_CASE("a blocking transmit that disable stops reports operation_canceled", "
     std::vector<symbol> burst(100, pulse(1000, 1000)); // 200 ms
     std::thread disabler([&]() {
         idfxx::delay(20ms);
-        (void)tx.try_disable();
+        tx.try_disable();
     });
     auto r = tx.try_transmit(burst);
     disabler.join();
@@ -901,7 +902,7 @@ TEST_CASE("transfer try_wait with a huge timeout has no limit", "[idfxx][rmt]") 
     TEST_ASSERT_TRUE(t.has_value());
     std::thread disabler([&]() {
         idfxx::delay(20ms);
-        (void)tx.try_disable();
+        tx.try_disable();
     });
     auto r = t->try_wait_for(std::chrono::hours::max());
     disabler.join();
@@ -912,7 +913,7 @@ TEST_CASE("transfer try_wait with a huge timeout has no limit", "[idfxx][rmt]") 
     TEST_ASSERT_TRUE(t2.has_value());
     std::thread disabler2([&]() {
         idfxx::delay(20ms);
-        (void)tx.try_disable();
+        tx.try_disable();
     });
     auto r2 = t2->try_wait_for(std::chrono::duration<double>(1e300));
     disabler2.join();
@@ -1283,7 +1284,7 @@ TEST_CASE("a blocking receive that disable stops reports operation_canceled", "[
     std::array<symbol, 16> buf{};
     std::thread disabler([&]() {
         idfxx::delay(20ms);
-        (void)rx.try_disable();
+        rx.try_disable();
     });
     auto r = rx.try_receive(buf, loopback_receive, 1s);
     disabler.join();
@@ -1308,7 +1309,7 @@ TEST_CASE("receive with a huge timeout has no limit", "[idfxx][rmt]") {
     std::array<symbol, 16> buf{};
     std::thread disabler([&]() {
         idfxx::delay(20ms);
-        (void)rx.try_disable();
+        rx.try_disable();
     });
     auto r = rx.try_receive(buf, loopback_receive, std::chrono::hours::max());
     disabler.join();
@@ -1365,7 +1366,7 @@ TEST_CASE("exception API: loopback through the throwing methods", "[idfxx][rmt][
 
     bool threw = false;
     try {
-        (void)tx.to_ticks(40ms);
+        std::ignore = tx.to_ticks(40ms);
     } catch (const std::system_error& e) {
         threw = e.code() == idfxx::errc::invalid_arg;
     }

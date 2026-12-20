@@ -185,7 +185,7 @@ void release_holds([[maybe_unused]] uint64_t mask) noexcept {
     for (uint64_t bits = mask; bits != 0; bits &= bits - 1) {
         const auto pin = static_cast<gpio_num_t>(std::countr_zero(bits));
         if (rtc_gpio_is_valid_gpio(pin)) {
-            (void)rtc_gpio_hold_dis(pin);
+            rtc_gpio_hold_dis(pin);
         }
     }
 #endif
@@ -208,7 +208,7 @@ result<void> arm(const timer_wake& source) {
 }
 
 void disarm(const timer_wake& /*source*/) noexcept {
-    (void)esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
 }
 
 result<void> arm(const gpio_wake& source) {
@@ -228,7 +228,7 @@ void disarm(const gpio_wake& source) noexcept {
     // Disarms only the pin. The GPIO wake-up source itself stays enabled. It
     // has no effect when no pins are armed, and other pins may still be armed.
     auto pin = source.pin;
-    (void)pin.try_wakeup_disable();
+    pin.try_wakeup_disable();
 }
 
 #if SOC_PM_SUPPORT_EXT0_WAKEUP
@@ -248,14 +248,14 @@ result<void> arm(const ext0_wake& source) {
     }
     release_holds(uint64_t{1} << num);
     if (auto e = set_wake_pull(num, source.pull, source.level == idfxx::gpio::level::high); !e) {
-        (void)esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_EXT0);
+        esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_EXT0);
         return e;
     }
     return {};
 }
 
 void disarm(const ext0_wake& /*source*/) noexcept {
-    (void)esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_EXT0);
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_EXT0);
 }
 #endif // SOC_PM_SUPPORT_EXT0_WAKEUP
 
@@ -280,7 +280,7 @@ result<void> arm(const ext1_wake& source) {
     const bool wake_high = source.mode() == ext1_mode::any_high;
     for (uint64_t bits = mask; bits != 0; bits &= bits - 1) {
         if (auto e = set_wake_pull(std::countr_zero(bits), source.pull(), wake_high); !e) {
-            (void)esp_sleep_disable_ext1_wakeup_io(mask);
+            esp_sleep_disable_ext1_wakeup_io(mask);
             return e;
         }
     }
@@ -288,7 +288,7 @@ result<void> arm(const ext1_wake& source) {
 }
 
 void disarm(const ext1_wake& source) noexcept {
-    (void)esp_sleep_disable_ext1_wakeup_io(source.pin_mask());
+    esp_sleep_disable_ext1_wakeup_io(source.pin_mask());
     release_holds(source.pin_mask());
 }
 #endif // SOC_PM_SUPPORT_EXT1_WAKEUP
@@ -310,7 +310,7 @@ result<void> arm(const deep_sleep_gpio_wake& source) {
 }
 
 void disarm(const deep_sleep_gpio_wake& /*source*/) noexcept {
-    (void)esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
 }
 #endif // SOC_GPIO_SUPPORT_DEEPSLEEP_WAKEUP
 

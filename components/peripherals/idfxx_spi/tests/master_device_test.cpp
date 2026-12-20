@@ -17,6 +17,7 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -808,7 +809,7 @@ TEST_CASE("master_device wait with a negative timeout returns at once while anot
     TEST_ASSERT_TRUE(f2.has_value());
 
     // The other task holds the wait lock while it waits for the first transaction.
-    std::thread waiter([&]() { (void)f1->try_wait_for(std::chrono::milliseconds(1000)); });
+    std::thread waiter([&]() { std::ignore = f1->try_wait_for(std::chrono::milliseconds(1000)); });
     vTaskDelay(pdMS_TO_TICKS(50));
 
     const auto start = xTaskGetTickCount();

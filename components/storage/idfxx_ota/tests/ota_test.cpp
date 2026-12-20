@@ -11,6 +11,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -157,7 +158,7 @@ TEST_CASE("ota app_partition_count returns non-zero", "[idfxx][ota]") {
 
 TEST_CASE("ota rollback_possible returns a boolean", "[idfxx][ota]") {
     // Just verify it doesn't crash. The result depends on the partition layout
-    (void)rollback_possible();
+    std::ignore = rollback_possible();
 }
 
 TEST_CASE("ota partition_state for running partition", "[idfxx][ota]") {

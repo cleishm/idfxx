@@ -49,6 +49,7 @@
 #include <string_view>
 #include <sys/time.h>
 #include <system_error>
+#include <tuple>
 #include <vector>
 
 #ifdef CONFIG_IDFXX_PERSISTENT_LOG_CAPTURE_ALL_LINES
@@ -145,7 +146,7 @@ bool wait_for_flash(std::string_view marker, int ms) {
 }
 
 void stop_log() {
-    (void)pl::try_stop();
+    pl::try_stop();
 }
 
 // A configuration with no writer, boot 7, no wall clock, and the default capture.
@@ -485,7 +486,7 @@ TEST_CASE("persistent_log without capture keeps only the appended lines", "[pers
 
 TEST_CASE("persistent_log is idle before start", "[persistent_log]") {
     idfxx::test::run_after_each_test(stop_log);
-    (void)pl::try_stop();
+    pl::try_stop();
     std::array<char, 64> buf;
     TEST_ASSERT_TRUE(fails_with(pl::try_stop(), idfxx::errc::invalid_state));
     TEST_ASSERT_TRUE(fails_with(pl::try_flush(), idfxx::errc::invalid_state));
@@ -1764,9 +1765,9 @@ TEST_CASE("persistent_log reads throw what the try_ calls return", "[persistent_
         return std::error_code();
     };
     stop_log();
-    TEST_ASSERT_TRUE(code_of([] { (void)pl::read(); }) == idfxx::errc::invalid_state);
-    TEST_ASSERT_TRUE(code_of([] { (void)pl::read_newest(1); }) == idfxx::errc::invalid_state);
-    TEST_ASSERT_TRUE(code_of([] { (void)pl::read_text(); }) == idfxx::errc::invalid_state);
+    TEST_ASSERT_TRUE(code_of([] { std::ignore = pl::read(); }) == idfxx::errc::invalid_state);
+    TEST_ASSERT_TRUE(code_of([] { std::ignore = pl::read_newest(1); }) == idfxx::errc::invalid_state);
+    TEST_ASSERT_TRUE(code_of([] { std::ignore = pl::read_text(); }) == idfxx::errc::invalid_state);
 
     start_clean(quiet_config());
     pl::append("pl thrown");
@@ -1789,8 +1790,8 @@ TEST_CASE("persistent_log reads throw what the try_ calls return", "[persistent_
     TEST_ASSERT_TRUE(copied.data() == buffer.data());
     TEST_ASSERT_TRUE(copied.ends_with(" pl thrown\n"));
     stop_checked();
-    TEST_ASSERT_TRUE(code_of([&] { (void)newest.next(e); }) == idfxx::errc::invalid_state);
-    TEST_ASSERT_TRUE(code_of([&] { (void)text.next(chunk); }) == idfxx::errc::invalid_state);
+    TEST_ASSERT_TRUE(code_of([&] { std::ignore = newest.next(e); }) == idfxx::errc::invalid_state);
+    TEST_ASSERT_TRUE(code_of([&] { std::ignore = text.next(chunk); }) == idfxx::errc::invalid_state);
 }
 #endif
 
@@ -2885,7 +2886,7 @@ TEST_CASE("persistent_log status counts the newline that start writes", "[persis
 
 TEST_CASE("persistent_log started is true while the log takes lines", "[persistent_log]") {
     idfxx::test::run_after_each_test(stop_log);
-    (void)pl::try_stop();
+    pl::try_stop();
     TEST_ASSERT_FALSE(pl::started());
     started_probe probe;
     auto c = quiet_config();
@@ -2910,10 +2911,10 @@ TEST_CASE("persistent_log started is true while the log takes lines", "[persiste
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
 TEST_CASE("persistent_log status throws what try_status returns", "[persistent_log]") {
     idfxx::test::run_after_each_test(stop_log);
-    (void)pl::try_stop();
+    pl::try_stop();
     bool threw = false;
     try {
-        (void)pl::status();
+        std::ignore = pl::status();
     } catch (const std::system_error& e) {
         threw = e.code() == idfxx::errc::invalid_state;
     }

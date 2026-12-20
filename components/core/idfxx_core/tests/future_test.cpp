@@ -16,6 +16,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -164,7 +165,7 @@ TEST_CASE("future try_wait_for rounds up sub-millisecond durations", "[idfxx][fu
         return {};
     }};
 
-    (void)f.try_wait_for(std::chrono::microseconds(1001));
+    std::ignore = f.try_wait_for(std::chrono::microseconds(1001));
     TEST_ASSERT_TRUE(observed->has_value());
     TEST_ASSERT_EQUAL(2, observed->value().count());
 }
@@ -181,55 +182,55 @@ TEST_CASE("future try_wait_for shortens timeouts that do not fit in a FreeRTOS w
     }};
 
     *observed = sentinel;
-    (void)f.try_wait_for(std::chrono::hours::max());
+    std::ignore = f.try_wait_for(std::chrono::hours::max());
     TEST_ASSERT_TRUE(observed->has_value());
     TEST_ASSERT_TRUE(observed->value() == hundred_years);
 
     *observed = sentinel;
-    (void)f.try_wait_for(std::chrono::milliseconds::max());
+    std::ignore = f.try_wait_for(std::chrono::milliseconds::max());
     TEST_ASSERT_TRUE(observed->has_value());
     TEST_ASSERT_TRUE(observed->value() == hundred_years);
 
     *observed = sentinel;
-    (void)f.try_wait_for(std::chrono::duration<double>(1e300));
+    std::ignore = f.try_wait_for(std::chrono::duration<double>(1e300));
     TEST_ASSERT_TRUE(observed->has_value());
     TEST_ASSERT_TRUE(observed->value() == hundred_years);
 
     *observed = sentinel;
-    (void)f.try_wait_for(std::chrono::duration<double>(std::numeric_limits<double>::infinity()));
+    std::ignore = f.try_wait_for(std::chrono::duration<double>(std::numeric_limits<double>::infinity()));
     TEST_ASSERT_TRUE(observed->has_value());
     TEST_ASSERT_TRUE(observed->value() == hundred_years);
 
     // A timeout of portMAX_DELAY - 1 ticks is the shortest one that is shortened.
     *observed = sentinel;
-    (void)f.try_wait_for(idfxx::chrono::tick_clock::duration{portMAX_DELAY - 1});
+    std::ignore = f.try_wait_for(idfxx::chrono::tick_clock::duration{portMAX_DELAY - 1});
     TEST_ASSERT_TRUE(observed->has_value());
     TEST_ASSERT_TRUE(observed->value() == hundred_years);
 
     *observed = sentinel;
-    (void)f.try_wait_for(idfxx::chrono::tick_clock::duration{portMAX_DELAY - 2});
+    std::ignore = f.try_wait_for(idfxx::chrono::tick_clock::duration{portMAX_DELAY - 2});
     TEST_ASSERT_TRUE(observed->has_value());
     TEST_ASSERT_TRUE(observed->value() == std::chrono::ceil<std::chrono::milliseconds>(
                                               idfxx::chrono::tick_clock::duration{portMAX_DELAY - 2}
                                           ));
 
     *observed = sentinel;
-    (void)f.try_wait_for(std::chrono::hours::min());
+    std::ignore = f.try_wait_for(std::chrono::hours::min());
     TEST_ASSERT_TRUE(observed->has_value());
     TEST_ASSERT_TRUE(observed->value() == std::chrono::milliseconds::zero());
 
     *observed = sentinel;
-    (void)f.try_wait_for(std::chrono::duration<double>(-1e300));
+    std::ignore = f.try_wait_for(std::chrono::duration<double>(-1e300));
     TEST_ASSERT_TRUE(observed->has_value());
     TEST_ASSERT_TRUE(observed->value() == std::chrono::milliseconds::zero());
 
     *observed = sentinel;
-    (void)f.try_wait_for(std::chrono::duration<double>(std::numeric_limits<double>::quiet_NaN()));
+    std::ignore = f.try_wait_for(std::chrono::duration<double>(std::numeric_limits<double>::quiet_NaN()));
     TEST_ASSERT_TRUE(observed->has_value());
     TEST_ASSERT_TRUE(observed->value() == std::chrono::milliseconds::zero());
 
     *observed = sentinel;
-    (void)f.try_wait_for(-1ms);
+    std::ignore = f.try_wait_for(-1ms);
     TEST_ASSERT_TRUE(observed->has_value());
     TEST_ASSERT_TRUE(observed->value() == std::chrono::milliseconds::zero());
 }
@@ -365,7 +366,7 @@ TEST_CASE("future wait_for throws on timeout", "[idfxx][future]") {
     future<int> f{[](std::optional<std::chrono::milliseconds>) -> result<int> { return error(errc::timeout); }};
     bool threw = false;
     try {
-        (void)f.wait_for(1ms);
+        f.wait_for(1ms);
     } catch (const std::system_error& e) {
         threw = true;
         TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), e.code().value());

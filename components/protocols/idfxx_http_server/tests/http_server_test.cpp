@@ -2232,7 +2232,7 @@ void assert_serves_ok(uint16_t port) {
 void assert_closed_without_response(uint16_t port, std::string_view uri) {
     http_test_conn conn(port);
     // The server may already have closed the connection, so the send may fail
-    (void)conn.send_get(uri);
+    conn.send_get(uri);
     TEST_ASSERT_TRUE(conn.closed());
 }
 

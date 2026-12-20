@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <unity.h>
 #include <vector>
 
@@ -197,7 +198,7 @@ TEST_CASE("netconn: tcp read throws on a receive timeout", "[net]") {
     std::array<uint8_t, 8> buf{};
     bool threw = false;
     try {
-        (void)client->read(buf);
+        std::ignore = client->read(buf);
     } catch (const std::system_error&) {
         threw = true;
     }

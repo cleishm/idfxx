@@ -293,7 +293,7 @@ esp_err_t client::_http_event_handler(esp_http_client_event* evt) {
                 evt->header_value ? std::string_view(evt->header_value) : std::string_view{},
         };
         // An exception is logged and otherwise ignored
-        (void)invoke_guarded(TAG, "Event callback", [&] { self->_on_event(data); });
+        invoke_guarded(TAG, "Event callback", [&] { self->_on_event(data); });
     }
     return ESP_OK;
 }

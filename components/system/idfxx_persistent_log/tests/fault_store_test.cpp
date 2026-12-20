@@ -21,6 +21,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -1647,7 +1648,7 @@ TEST_CASE("fault formatting refuses a format spec", "[persistent_log]") {
     const fault e;
     bool refused = false;
     try {
-        (void)std::vformat("{:x}", std::make_format_args(e));
+        std::ignore = std::vformat("{:x}", std::make_format_args(e));
     } catch (const std::format_error&) {
         refused = true;
     }
@@ -1876,7 +1877,7 @@ TEST_CASE("fault_store's throwing calls throw what the try_ calls return", "[per
 
     ram_sector_store store = make_store(false, small_sectors, small_sector);
     TEST_ASSERT_TRUE(
-        code_of([&] { (void)fault_store::open(store, small_slot + 1); }) == idfxx::errc::invalid_arg
+        code_of([&] { std::ignore = fault_store::open(store, small_slot + 1); }) == idfxx::errc::invalid_arg
     );
 
     auto faults = fault_store::open(store, small_slot);
@@ -1884,7 +1885,7 @@ TEST_CASE("fault_store's throwing calls throw what the try_ calls return", "[per
     TEST_ASSERT_EQUAL_UINT32(1, faults.record(make_fault("second"), "two\n"));
     TEST_ASSERT_EQUAL_size_t(2, faults.count());
     TEST_ASSERT_TRUE(
-        code_of([&] { (void)faults.record(make_fault("")); }) == idfxx::errc::invalid_arg
+        code_of([&] { std::ignore = faults.record(make_fault("")); }) == idfxx::errc::invalid_arg
     );
 
     auto r = faults.read();
@@ -1907,8 +1908,8 @@ TEST_CASE("fault_store's throwing calls throw what the try_ calls return", "[per
 
     store.cut_after(0);
     TEST_ASSERT_TRUE(code_of([&] { faults.clear(); }) == idfxx::errc::invalid_state);
-    TEST_ASSERT_TRUE(code_of([&] { (void)faults.count(); }) == idfxx::errc::invalid_state);
-    TEST_ASSERT_TRUE(code_of([&] { (void)again.next_context(buf); }) == idfxx::errc::invalid_state);
-    TEST_ASSERT_TRUE(code_of([&] { (void)again.next(e); }) == idfxx::errc::invalid_state);
+    TEST_ASSERT_TRUE(code_of([&] { std::ignore = faults.count(); }) == idfxx::errc::invalid_state);
+    TEST_ASSERT_TRUE(code_of([&] { std::ignore = again.next_context(buf); }) == idfxx::errc::invalid_state);
+    TEST_ASSERT_TRUE(code_of([&] { std::ignore = again.next(e); }) == idfxx::errc::invalid_state);
 }
 #endif

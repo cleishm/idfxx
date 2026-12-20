@@ -56,7 +56,7 @@ bool& console_initialized() {
 void release_console() {
     if (console_initialized()) {
         console_initialized() = false;
-        (void)try_deinit();
+        try_deinit();
     }
 }
 

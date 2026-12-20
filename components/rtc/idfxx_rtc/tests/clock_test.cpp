@@ -10,6 +10,7 @@
 
 #include <chrono>
 #include <optional>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -150,7 +151,7 @@ TEST_CASE("rtc::clock throwing forms", "[idfxx][rtc]") {
     fake.transfer_fails = true;
     bool threw = false;
     try {
-        (void)rtc.now();
+        std::ignore = rtc.now();
     } catch (const std::system_error& e) {
         threw = e.code() == idfxx::errc::timeout;
     }

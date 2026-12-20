@@ -219,7 +219,7 @@ TEST_CASE("timer start_once fails when already running", "[idfxx][timer]") {
     TEST_ASSERT_FALSE(second_start.has_value());
     TEST_ASSERT_EQUAL(std::to_underlying(errc::invalid_state), second_start.error().value());
 
-    (void)t.try_stop();
+    t.try_stop();
 }
 
 TEST_CASE("timer stop fails when not running", "[idfxx][timer]") {
@@ -248,7 +248,7 @@ TEST_CASE("timer restart works", "[idfxx][timer]") {
     TEST_ASSERT_TRUE(restart_result.has_value());
     TEST_ASSERT_TRUE(t.is_active());
 
-    (void)t.try_stop();
+    t.try_stop();
 }
 
 TEST_CASE("timer restart starts a non-running timer", "[idfxx][timer]") {
@@ -262,7 +262,7 @@ TEST_CASE("timer restart starts a non-running timer", "[idfxx][timer]") {
     TEST_ASSERT_TRUE(restart_result.has_value());
     TEST_ASSERT_TRUE(t.is_active());
 
-    (void)t.try_stop();
+    t.try_stop();
 }
 
 TEST_CASE("timer one-shot callback fires", "[idfxx][timer][hw]") {
@@ -298,7 +298,7 @@ TEST_CASE("timer periodic callback fires multiple times", "[idfxx][timer][hw]") 
     // Should have fired at least 3 times (100ms / 20ms = 5, but allow some margin)
     TEST_ASSERT_GREATER_OR_EQUAL(3, count.load());
 
-    (void)t.try_stop();
+    t.try_stop();
 }
 
 TEST_CASE("timer raw callback fires", "[idfxx][timer][hw]") {
@@ -343,7 +343,7 @@ TEST_CASE("timer expiry_time returns valid time", "[idfxx][timer]") {
     TEST_ASSERT_TRUE(expiry >= expected_min);
     TEST_ASSERT_TRUE(expiry <= expected_max);
 
-    (void)t.try_stop();
+    t.try_stop();
 }
 
 TEST_CASE("timer destructor stops running timer", "[idfxx][timer]") {
@@ -377,7 +377,7 @@ TEST_CASE("timer next_alarm returns valid time", "[idfxx][timer][hw]") {
     // Next alarm should be in the future
     TEST_ASSERT_TRUE(next > now);
 
-    (void)t.try_stop();
+    t.try_stop();
 }
 
 TEST_CASE("timer with empty name works", "[idfxx][timer]") {
@@ -409,19 +409,19 @@ TEST_CASE("timer accepts various duration types", "[idfxx][timer]") {
 
     // Milliseconds
     TEST_ASSERT_TRUE(t.try_start_once(100ms).has_value());
-    (void)t.try_stop();
+    t.try_stop();
 
     // Seconds
     TEST_ASSERT_TRUE(t.try_start_once(1s).has_value());
-    (void)t.try_stop();
+    t.try_stop();
 
     // Microseconds
     TEST_ASSERT_TRUE(t.try_start_once(std::chrono::microseconds(50000)).has_value());
-    (void)t.try_stop();
+    t.try_stop();
 
     // Mixed arithmetic
     TEST_ASSERT_TRUE(t.try_start_once(500ms + 500ms).has_value());
-    (void)t.try_stop();
+    t.try_stop();
 }
 
 // =============================================================================
@@ -481,7 +481,7 @@ TEST_CASE("timer restart_isr starts a non-running timer", "[idfxx][timer]") {
     TEST_ASSERT_EQUAL(ESP_OK, err);
     TEST_ASSERT_TRUE(t.is_active());
 
-    (void)t.try_stop_isr();
+    t.try_stop_isr();
 }
 
 TEST_CASE("timer stop_isr fails when not running", "[idfxx][timer]") {
@@ -504,7 +504,7 @@ TEST_CASE("timer start_once_isr fails when already running", "[idfxx][timer]") {
     err = t.try_start_once_isr(1000000);
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, err);
 
-    (void)t.try_stop_isr();
+    t.try_stop_isr();
 }
 
 // =============================================================================
@@ -578,7 +578,7 @@ TEST_CASE("timer::try_start_periodic static with functional callback", "[idfxx][
 
     TEST_ASSERT_GREATER_OR_EQUAL(3, count.load());
 
-    (void)result->try_stop();
+    result->try_stop();
 }
 
 TEST_CASE("timer::try_start_periodic static with raw callback", "[idfxx][timer][hw]") {
@@ -599,7 +599,7 @@ TEST_CASE("timer::try_start_periodic static with raw callback", "[idfxx][timer][
 
     TEST_ASSERT_GREATER_OR_EQUAL(3, count.load());
 
-    (void)result->try_stop();
+    result->try_stop();
 }
 
 TEST_CASE("timer from static factory cleans up on destruction", "[idfxx][timer]") {
@@ -813,7 +813,7 @@ TEST_CASE("timer try_restart with time_point keeps the period of a periodic time
     TEST_ASSERT_EQUAL_INT32(10000000, static_cast<int32_t>(result->period().count()));
     TEST_ASSERT_EQUAL(1, count.load());
 
-    (void)result->try_stop();
+    result->try_stop();
 }
 
 TEST_CASE("timer try_restart with time_point and period sets a new period", "[idfxx][timer]") {
@@ -840,7 +840,7 @@ TEST_CASE("timer try_restart with time_point and period sets a new period", "[id
     TEST_ASSERT_GREATER_OR_EQUAL_INT32(0, late);
     TEST_ASSERT_LESS_THAN_INT32(100000, late);
 
-    (void)result->try_stop();
+    result->try_stop();
 }
 
 TEST_CASE("timer try_restart with time_point in the past keeps the period of a periodic timer", "[idfxx][timer]") {
@@ -869,7 +869,7 @@ TEST_CASE("timer try_restart with time_point in the past keeps the period of a p
     TEST_ASSERT_TRUE(result->is_active());
     TEST_ASSERT_EQUAL_INT32(10000000, static_cast<int32_t>(result->period().count()));
 
-    (void)result->try_stop();
+    result->try_stop();
 }
 
 TEST_CASE("timer try_restart with time_point in the past and period sets the period", "[idfxx][timer]") {
@@ -896,7 +896,7 @@ TEST_CASE("timer try_restart with time_point in the past and period sets the per
     TEST_ASSERT_EQUAL(1, count.load());
     TEST_ASSERT_EQUAL_INT32(5000000, static_cast<int32_t>(result->period().count()));
 
-    (void)result->try_stop();
+    result->try_stop();
 }
 
 TEST_CASE("timer try_restart with time_point and period on a one-shot ignores the period", "[idfxx][timer]") {
@@ -947,7 +947,7 @@ TEST_CASE("timer try_start_periodic with time_point fires first at the target", 
     TEST_ASSERT_GREATER_OR_EQUAL_INT32(0, late);
     TEST_ASSERT_LESS_THAN_INT32(100000, late);
 
-    (void)result->try_stop();
+    result->try_stop();
 }
 
 TEST_CASE("timer try_start_periodic with time_point in the past fires promptly", "[idfxx][timer]") {
@@ -968,7 +968,7 @@ TEST_CASE("timer try_start_periodic with time_point in the past fires promptly",
     TEST_ASSERT_LESS_THAN_INT32(100000, us_after(started, first_at.load()));
     TEST_ASSERT_TRUE(result->is_active());
 
-    (void)result->try_stop();
+    result->try_stop();
 }
 
 TEST_CASE("timer try_start_periodic with time_point fails when already running", "[idfxx][timer]") {
@@ -1422,9 +1422,9 @@ TEST_CASE("multiple timers running concurrently", "[idfxx][timer][hw]") {
     TEST_ASSERT_GREATER_OR_EQUAL(4, count_b.load());
     TEST_ASSERT_GREATER_OR_EQUAL(3, count_c.load());
 
-    (void)ra->try_stop();
-    (void)rb->try_stop();
-    (void)rc->try_stop();
+    ra->try_stop();
+    rb->try_stop();
+    rc->try_stop();
 }
 
 TEST_CASE("timer move assignment cleans up target", "[idfxx][timer]") {

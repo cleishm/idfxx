@@ -11,6 +11,7 @@
 #include <charconv>
 #include <cstring>
 #include <limits>
+#include <tuple>
 #include <vector>
 
 namespace idfxx::persistent_log {
@@ -601,7 +602,7 @@ fault_store::_write_entry(std::string_view kind, const fault_input& f, fault_con
     if (!seq) {
         // The failed entry may have erased an entry, or left a slot that holds part of an entry,
         // so every slot's header is read again. If that fails too, try_count() reads them.
-        (void)_read_slots();
+        std::ignore = _read_slots();
         return seq;
     }
     _slot_ids[slot] = {.entry = true, .seq = *seq};

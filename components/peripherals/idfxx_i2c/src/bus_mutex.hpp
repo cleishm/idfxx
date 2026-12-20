@@ -22,13 +22,13 @@ public:
     bus_mutex(const bus_mutex&) = delete;
     bus_mutex& operator=(const bus_mutex&) = delete;
 
-    void lock() { (void)xSemaphoreTakeRecursive(_handle, portMAX_DELAY); }
+    void lock() { xSemaphoreTakeRecursive(_handle, portMAX_DELAY); }
 
     [[nodiscard]] bool try_lock(TickType_t ticks) {
         return xSemaphoreTakeRecursive(_handle, ticks) == pdTRUE;
     }
 
-    void unlock() { (void)xSemaphoreGiveRecursive(_handle); }
+    void unlock() { xSemaphoreGiveRecursive(_handle); }
 
 private:
     StaticSemaphore_t _storage;

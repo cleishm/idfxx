@@ -19,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -791,7 +792,7 @@ void check_throwing_api(const std::vector<kat>& kats) {
     );
     bool threw = false;
     try {
-        (void)M::compute(verify_only, v.data);
+        std::ignore = M::compute(verify_only, v.data);
     } catch (const std::system_error& e) {
         threw = true;
         TEST_ASSERT_TRUE(e.code() == crypto::errc::not_permitted);
@@ -802,7 +803,7 @@ void check_throwing_api(const std::vector<kat>& kats) {
     M vm{verify_only};
     try {
         vm.update(v.data);
-        (void)vm.finish();
+        std::ignore = vm.finish();
     } catch (const std::system_error& e) {
         threw = true;
         TEST_ASSERT_TRUE(e.code() == crypto::errc::not_permitted);
@@ -819,7 +820,7 @@ void check_throwing_api(const std::vector<kat>& kats) {
 
     threw = false;
     try {
-        (void)M::import_key(byte_view{});
+        std::ignore = M::import_key(byte_view{});
     } catch (const std::system_error& e) {
         threw = true;
         TEST_ASSERT_TRUE(e.code() == crypto::errc::invalid_argument);
@@ -868,7 +869,7 @@ void check_throwing_operation(const mac_params& p, const std::vector<kat>& kats)
     // Errors are thrown as std::system_error
     bool threw = false;
     try {
-        (void)operation::compute(k, v.data, small);
+        std::ignore = operation::compute(k, v.data, small);
     } catch (const std::system_error& e) {
         threw = true;
         TEST_ASSERT_TRUE(e.code() == crypto::errc::buffer_too_small);
@@ -878,7 +879,7 @@ void check_throwing_operation(const mac_params& p, const std::vector<kat>& kats)
     threw = false;
     op.update(v.data);
     try {
-        (void)op.finish(small);
+        std::ignore = op.finish(small);
     } catch (const std::system_error& e) {
         threw = true;
         TEST_ASSERT_TRUE(e.code() == crypto::errc::buffer_too_small);
@@ -890,7 +891,7 @@ void check_throwing_operation(const mac_params& p, const std::vector<kat>& kats)
     auto verify_only = key_for(crypto::key_usage::verify_message);
     threw = false;
     try {
-        (void)operation::compute(verify_only, v.data, buf);
+        std::ignore = operation::compute(verify_only, v.data, buf);
     } catch (const std::system_error& e) {
         threw = true;
         TEST_ASSERT_TRUE(e.code() == crypto::errc::not_permitted);
@@ -901,7 +902,7 @@ void check_throwing_operation(const mac_params& p, const std::vector<kat>& kats)
     operation vop{verify_only};
     try {
         vop.update(v.data);
-        (void)vop.finish(buf);
+        std::ignore = vop.finish(buf);
     } catch (const std::system_error& e) {
         threw = true;
         TEST_ASSERT_TRUE(e.code() == crypto::errc::not_permitted);

@@ -43,7 +43,7 @@ public:
     wait_mutex(const wait_mutex&) = delete;
     wait_mutex& operator=(const wait_mutex&) = delete;
 
-    void lock() { (void)xSemaphoreTake(_handle, portMAX_DELAY); }
+    void lock() { xSemaphoreTake(_handle, portMAX_DELAY); }
 
     [[nodiscard]] bool try_lock(TickType_t ticks) {
         return xSemaphoreTake(_handle, ticks) == pdTRUE;
@@ -54,7 +54,7 @@ public:
         return idfxx::retry_until(deadline, [this](TickType_t ticks) { return try_lock(ticks); });
     }
 
-    void unlock() { (void)xSemaphoreGive(_handle); }
+    void unlock() { xSemaphoreGive(_handle); }
 
 private:
     StaticSemaphore_t _storage;

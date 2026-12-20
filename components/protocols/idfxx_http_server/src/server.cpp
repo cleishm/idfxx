@@ -21,6 +21,7 @@
 #include <freertos/task.h>
 #include <http_parser.h>
 #include <optional>
+#include <tuple>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -379,9 +380,7 @@ void server::_session_close_trampoline(httpd_handle_t hd, int sockfd) {
     auto* ctx = static_cast<server_ctx*>(httpd_get_global_user_ctx(hd));
     if (ctx && ctx->on_session_close) {
         // An exception is logged and otherwise ignored
-        (void)idfxx::invoke_guarded(TAG, "Session close handler", [&] {
-            ctx->on_session_close(sockfd);
-        });
+        idfxx::invoke_guarded(TAG, "Session close handler", [&] { ctx->on_session_close(sockfd); });
     }
 #ifdef CONFIG_HTTPD_WS_SUPPORT
     if (ctx) {
@@ -718,7 +717,7 @@ result<void> server::try_on_error(error_status status, error_handler_type handle
             // Only codes that map from httpd_err_code_t are produced, so this always holds a value
             auto status = error_status::make(from_httpd_err_code(code));
             // On failure the request is marked to close the connection
-            (void)_handle_error(r, *status);
+            std::ignore = _handle_error(r, *status);
             return r._close_connection ? ESP_FAIL : ESP_OK;
         };
         esp_err_t err = httpd_register_err_handler(handle, idf_code, trampoline);

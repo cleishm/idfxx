@@ -29,7 +29,7 @@ struct encoder::state {
     state& operator=(const state&) = delete;
     ~state() {
         if (idf) {
-            (void)rmt_del_encoder(idf);
+            rmt_del_encoder(idf);
         }
     }
 
@@ -138,7 +138,7 @@ encoder::encode(encoder& inner, byte_view data) noexcept {
 
 RMT_ENCODER_FUNC_ATTR void encoder::reset(encoder& inner) noexcept {
     rmt_encoder_t* h = inner._state->handle();
-    (void)h->reset(h);
+    h->reset(h);
 }
 
 // ======================================================================

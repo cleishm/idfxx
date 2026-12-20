@@ -164,8 +164,16 @@ rtc_pulls read_rtc_pulls(gpio_num_t num) {
 }
 
 void write_rtc_pulls(gpio_num_t num, rtc_pulls pulls) {
-    (void)(pulls.pullup ? rtc_gpio_pullup_en(num) : rtc_gpio_pullup_dis(num));
-    (void)(pulls.pulldown ? rtc_gpio_pulldown_en(num) : rtc_gpio_pulldown_dis(num));
+    if (pulls.pullup) {
+        rtc_gpio_pullup_en(num);
+    } else {
+        rtc_gpio_pullup_dis(num);
+    }
+    if (pulls.pulldown) {
+        rtc_gpio_pulldown_en(num);
+    } else {
+        rtc_gpio_pulldown_dis(num);
+    }
 }
 
 bool rtc_pullup_enabled(gpio_num_t num) {
@@ -195,10 +203,10 @@ void restore_wake_pins() {
     wake_pins_in_use() = false;
 #if SOC_PM_SUPPORT_EXT1_WAKEUP
     // A failed test can leave the pins armed. Disarming unarmed pins does nothing.
-    (void)esp_sleep_disable_ext1_wakeup_io((uint64_t{1} << 2) | (uint64_t{1} << 4));
+    esp_sleep_disable_ext1_wakeup_io((uint64_t{1} << 2) | (uint64_t{1} << 4));
 #endif
-    (void)rtc_gpio_hold_dis(GPIO_NUM_2);
-    (void)rtc_gpio_hold_dis(GPIO_NUM_4);
+    rtc_gpio_hold_dis(GPIO_NUM_2);
+    rtc_gpio_hold_dis(GPIO_NUM_4);
     write_rtc_pulls(GPIO_NUM_2, initial_pulls()[0]);
     write_rtc_pulls(GPIO_NUM_4, initial_pulls()[1]);
 }
@@ -206,7 +214,7 @@ void restore_wake_pins() {
 // Saves the RTC pulls of GPIO2 and GPIO4, and restores them after the test, whether it passes or
 // fails
 void use_wake_pins() {
-    (void)initial_pulls();
+    initial_pulls();
     wake_pins_in_use() = true;
     idfxx::test::run_after_each_test(&restore_wake_pins);
 }

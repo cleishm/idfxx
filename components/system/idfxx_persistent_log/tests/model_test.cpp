@@ -60,6 +60,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -1595,7 +1596,7 @@ std::vector<std::string> stored_entries(run& r, pl::entry_reader& entries, size_
 pl::entry parsed(const std::string& stored) {
     std::string_view rest = stored;
     pl::entry e;
-    (void)pl::next_entry(rest, e);
+    std::ignore = pl::next_entry(rest, e);
     return e;
 }
 
@@ -2435,7 +2436,7 @@ void one_run(uint32_t seed) {
             flush_if_pending_op(r);
         } else if (pick < 750) {
             r.op_name = "read";
-            (void)read_op(r);
+            read_op(r);
         } else if (pick < 800) {
             r.op_name = "copy_newest";
             copy_newest_op(r);
@@ -2486,7 +2487,7 @@ void one_run(uint32_t seed) {
 // =============================================================================
 
 void stop_log() {
-    (void)pl::try_stop();
+    pl::try_stop();
 }
 
 internal::rtc_state s_saved_rtc;

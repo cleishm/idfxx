@@ -12,6 +12,7 @@
 #include <chrono>
 #include <esp_lcd_panel_io.h>
 #include <optional>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -299,8 +300,8 @@ uc8179::uc8179(uc8179&& other) noexcept
 uc8179& uc8179::operator=(uc8179&& other) noexcept {
     if (this != &other) {
         if (_io_handle != nullptr && !asleep()) {
-            (void)wait_busy();
-            (void)_enter_deep_sleep();
+            std::ignore = wait_busy();
+            std::ignore = _enter_deep_sleep();
         }
         panel::operator=(std::move(other));
         _io_handle = std::exchange(other._io_handle, nullptr);
@@ -317,8 +318,8 @@ uc8179::~uc8179() {
     // still running finishes first, because powering off during a waveform
     // also stresses the glass.
     if (_io_handle != nullptr && !asleep()) {
-        (void)wait_busy();
-        (void)_enter_deep_sleep();
+        std::ignore = wait_busy();
+        std::ignore = _enter_deep_sleep();
     }
 }
 

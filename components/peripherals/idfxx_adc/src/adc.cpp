@@ -55,13 +55,13 @@ adc_cali_handle_t create_calibration(
     cfg.chan = channel;
     cfg.atten = atten;
     cfg.bitwidth = bitwidth;
-    (void)adc_cali_create_scheme_curve_fitting(&cfg, &cali);
+    adc_cali_create_scheme_curve_fitting(&cfg, &cali);
 #elif ADC_CALI_SCHEME_LINE_FITTING_SUPPORTED
     adc_cali_line_fitting_config_t cfg{};
     cfg.unit_id = unit;
     cfg.atten = atten;
     cfg.bitwidth = bitwidth;
-    (void)adc_cali_create_scheme_line_fitting(&cfg, &cali);
+    adc_cali_create_scheme_line_fitting(&cfg, &cali);
 #endif
     return cali;
 }
@@ -72,9 +72,9 @@ void delete_calibration([[maybe_unused]] adc_cali_handle_t cali) {
         return;
     }
 #if ADC_CALI_SCHEME_CURVE_FITTING_SUPPORTED
-    (void)adc_cali_delete_scheme_curve_fitting(cali);
+    adc_cali_delete_scheme_curve_fitting(cali);
 #elif ADC_CALI_SCHEME_LINE_FITTING_SUPPORTED
-    (void)adc_cali_delete_scheme_line_fitting(cali);
+    adc_cali_delete_scheme_line_fitting(cali);
 #endif
 }
 
@@ -92,7 +92,7 @@ struct input::state {
     ~state() {
         delete_calibration(cali);
         if (handle) {
-            (void)adc_oneshot_del_unit(handle);
+            adc_oneshot_del_unit(handle);
         }
     }
 };
@@ -218,7 +218,7 @@ struct sampler::state {
 
     ~state() {
         if (handle && running) {
-            (void)adc_continuous_stop(handle);
+            adc_continuous_stop(handle);
         }
         // Delete each distinct handle once. This covers both the per-pin handles (curve
         // fitting) and the shared per-unit handle (line fitting).
@@ -228,7 +228,7 @@ struct sampler::state {
             }
         }
         if (handle) {
-            (void)adc_continuous_deinit(handle);
+            adc_continuous_deinit(handle);
         }
     }
 };

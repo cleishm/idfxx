@@ -21,6 +21,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -1606,7 +1607,7 @@ TEST_CASE("flash_log's throwing calls throw what the try_ calls return", "[persi
     };
 
     ram_sector_store one(1, small_sector);
-    TEST_ASSERT_TRUE(code_of([&] { (void)flash_log::open(one); }) == idfxx::errc::invalid_arg);
+    TEST_ASSERT_TRUE(code_of([&] { std::ignore = flash_log::open(one); }) == idfxx::errc::invalid_arg);
 
     ram_sector_store store(6, small_sector);
     auto flash = flash_log::open(store);
@@ -1645,11 +1646,11 @@ TEST_CASE("flash_log's throwing calls throw what the try_ calls return", "[persi
     store.cut_after(0);
     TEST_ASSERT_TRUE(code_of([&] { flash.append("lost\n"); }) == idfxx::errc::invalid_state);
     TEST_ASSERT_TRUE(code_of([&] { flash.clear(); }) == idfxx::errc::invalid_state);
-    TEST_ASSERT_TRUE(code_of([&] { (void)flash.read(); }) == idfxx::errc::invalid_state);
-    TEST_ASSERT_TRUE(code_of([&] { (void)flash.tail(tail); }) == idfxx::errc::invalid_state);
+    TEST_ASSERT_TRUE(code_of([&] { std::ignore = flash.read(); }) == idfxx::errc::invalid_state);
+    TEST_ASSERT_TRUE(code_of([&] { std::ignore = flash.tail(tail); }) == idfxx::errc::invalid_state);
     TEST_ASSERT_TRUE(code_of([&] { flash.end_line(); }) == idfxx::errc::invalid_state);
     TEST_ASSERT_TRUE(code_of([&] { flash.end_line(counts); }) == idfxx::errc::invalid_state);
-    TEST_ASSERT_TRUE(code_of([&] { (void)flash.count_text(at); }) == idfxx::errc::invalid_state);
+    TEST_ASSERT_TRUE(code_of([&] { std::ignore = flash.count_text(at); }) == idfxx::errc::invalid_state);
 }
 #endif
 

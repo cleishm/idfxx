@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <random>
+#include <tuple>
 #include <type_traits>
 
 using namespace idfxx;
@@ -32,7 +33,7 @@ static_assert(random_device::max() == UINT32_MAX);
 
 TEST_CASE("random() returns a value", "[idfxx][random]") {
     // Just verify it doesn't crash; any value is valid
-    [[maybe_unused]] auto val = idfxx::random();
+    std::ignore = idfxx::random();
 }
 
 TEST_CASE("fill_random fills non-zero data", "[idfxx][random]") {

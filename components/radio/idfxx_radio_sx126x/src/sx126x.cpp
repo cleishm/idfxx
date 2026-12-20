@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <tuple>
 #include <utility>
 
 using namespace std::chrono_literals;
@@ -423,7 +424,7 @@ result<void> setup_rf_switch_pins(sx126x::state& s) {
         );
         for (auto pin : {s.cfg.rxen, s.cfg.txen}) {
             if (pin.is_connected()) {
-                (void)pin.try_hold_disable();
+                pin.try_hold_disable();
             }
         }
         s.rf_hold = false;
@@ -508,12 +509,12 @@ idfxx::future<T> make_op_future(std::shared_ptr<internal::op_latch> latch, Extra
         if (timeout) {
             // clear_on_exit=false: every future copy sharing this latch must
             // observe the (one-shot) completion bit.
-            (void)latch->eg.try_wait(
+            std::ignore = latch->eg.try_wait(
                 internal::completion_bit::done, *timeout, /*clear_on_exit=*/false
             );
         } else {
             while (!latch->done.load(std::memory_order_acquire)) {
-                (void)latch->eg.try_wait(
+                latch->eg.try_wait(
                     internal::completion_bit::done, wait_mode::all, /*clear_on_exit=*/false
                 );
             }
@@ -547,9 +548,9 @@ void sx126x_set_rf_switch(sx126x::state& s, chip_mode mode) noexcept {
         // hold is released, and then goes straight to the new level.
         pin.set_level(on ? gpio::level::high : gpio::level::low);
         if (s.rf_hold) {
-            (void)pin.try_hold_disable();
+            pin.try_hold_disable();
             if (sw.hold) {
-                (void)pin.try_hold_enable();
+                pin.try_hold_enable();
             }
         }
     };
@@ -651,7 +652,7 @@ result<void> sx126x::state::wait_busy_waking() {
     // frame carries.
     ESP_LOGD(TAG, "BUSY held high — waking chip with an NSS edge");
     const std::array<uint8_t, 2> get_status{internal::op_get_status, 0x00};
-    (void)device.try_polling_transmit(get_status);
+    std::ignore = device.try_polling_transmit(get_status);
     return wait_busy();
 }
 
@@ -987,15 +988,15 @@ sx126x::state::~state() {
     }
     // SetSleep (§13.1.1) is valid only in standby. The chip can still transmit
     // or receive here, so stop it first.
-    (void)command1(internal::op_set_standby, internal::stdby_rc);
-    (void)command1(internal::op_set_sleep, internal::sleep_warm_start);
+    std::ignore = command1(internal::op_set_standby, internal::stdby_rc);
+    std::ignore = command1(internal::op_set_sleep, internal::sleep_warm_start);
     // Park the RF switch and release the pins. The driver no longer controls
     // them, so it must not leave them held.
     sx126x_set_rf_switch(*this, chip_mode::sleep);
     if (rf_hold) {
         for (auto pin : {cfg.rxen, cfg.txen}) {
             if (pin.is_connected()) {
-                (void)pin.try_hold_disable();
+                pin.try_hold_disable();
             }
         }
     }
@@ -1144,7 +1145,7 @@ result<void> stop_chip(sx126x::state& s, uint8_t clock) {
         // Clear all chip IRQs (ClearIrqStatus, §13.3.4) so that an operation
         // canceled while in flight can't leave a stale DIO1 edge for the next
         // operation to misread.
-        (void)s.clear_irq_status(0xFFFF);
+        std::ignore = s.clear_irq_status(0xFFFF);
     }
     return cmd;
 }

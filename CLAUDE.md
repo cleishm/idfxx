@@ -295,6 +295,13 @@ result-based code), but it is not how idfxx APIs are meant to be called.
   the result. Keep `[[nodiscard]]` on creation, initialization, and operations where failure
   indicates a real problem the caller should handle.
 
+**Discarded Results**: Do not cast a call to `void` to discard its result. If the function is not
+`[[nodiscard]]`, call it without a cast. If it is, handle the result. Where the result really does
+not matter (e.g. cleanup in a destructor, or a test that expects a throw), assign it to
+`std::ignore` (`<tuple>`). If callers of an idfxx function often discard its result, check whether
+its `[[nodiscard]]` is right. In a test, assert that a setup call succeeds. C sources have no
+`std::ignore`, so the rule does not apply to them.
+
 **Component README** structure:
 1. Title and one-line description
 2. Link to Doxygen API docs
