@@ -9,6 +9,7 @@ Type-safe event loop for asynchronous event handling.
 - **RAII listener handles** for automatic cleanup
 - **User event loops** with configurable task and queue settings
 - **System event loop** static interface for system events
+- **ISR posting** with `post_from_isr` for events posted from interrupt handlers
 
 ## Requirements
 
@@ -182,6 +183,11 @@ Instance methods:
 - `listener_remove(handle)` / `try_listener_remove(handle)` - Remove listener by handle
 - `post(event)` / `try_post(...)` - Post event without data
 - `post(event, data)` / `try_post(...)` - Post event with data
+- `post_from_isr(event)` / `post_from_isr(event, data)` - Post from ISR context, or from a task
+  inside a critical section, without waiting.
+  The data is at most 4 bytes. The event's base must be a compile-time constant, such as a base from
+  `IDFXX_EVENT_DEFINE_BASE`. Returns `{success, yield}`. Pass `yield` to `idfxx::yield_from_isr()`.
+  Needs `CONFIG_ESP_EVENT_POST_FROM_ISR`
 - `idf_handle()` - Get underlying esp_event_loop_handle_t
 
 ### user_event_loop
