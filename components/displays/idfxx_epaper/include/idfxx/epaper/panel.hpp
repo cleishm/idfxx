@@ -25,25 +25,30 @@
  * yet. @ref idfxx::epaper::panel::refresh then makes the data visible: it
  * drives the physical ink update and blocks until the controller's BUSY
  * line releases. @ref idfxx::epaper::panel::start_refresh starts the same
- * update and returns an `idfxx::future` to await instead. Panels support
+ * update and returns an `idfxx::future` to await instead. A driver that
+ * is given an event loop also posts @ref idfxx::epaper::refresh_done on it
+ * when a refresh finishes. Panels support
  * full refreshes, faster reduced-quality full refreshes, flicker-free partial
  * refreshes, 4-level grayscale, and six-color (E Ink Spectra 6) operation,
  * subject to each driver's capabilities.
  *
- * Depends on @ref idfxx_core for error handling and @ref idfxx_gpio for the
- * BUSY and reset lines.
+ * Depends on @ref idfxx_core for error handling, @ref idfxx_gpio for the
+ * BUSY and reset lines, and @ref idfxx_event for the refresh events.
  * @{
  */
 
 #include "sdkconfig.h"
 
+#include <idfxx/epaper/events>
 #include <idfxx/error>
+#include <idfxx/event>
 #include <idfxx/future>
 #include <idfxx/gpio>
 
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -141,7 +146,8 @@ enum class border : uint8_t {
  * 2. @ref refresh drives the physical ink update from the controller's RAM
  *    and blocks until the panel's BUSY line reports completion.
  *    @ref start_refresh instead returns an `idfxx::future` to await, poll,
- *    or drop while the glass updates.
+ *    or drop while the glass updates. A driver that is given an event loop
+ *    also posts @ref refresh_done on it when the update finishes.
  * 3. @ref sleep puts the controller into deep sleep between updates. This is
  *    essential for ePaper longevity and power. @ref wake restores it.
  *    After a wake or a reboot, @ref restore_baseline tells the controller
@@ -727,7 +733,9 @@ public:
      * visible, and blocks until the controller's BUSY line reports
      * completion. Depending on the panel, a full refresh takes seconds and a
      * partial refresh takes well under a second. Use
-     * @ref start_refresh to do other work while the glass updates.
+     * @ref start_refresh to do other work while the glass updates. A driver
+     * that is given an event loop also posts @ref refresh_done on it when the
+     * update finishes.
      *
      * A @ref refresh_mode::partial refresh needs a baseline image from a
      * previous refresh to diff against. The first refresh after construction,
@@ -763,6 +771,12 @@ public:
      * by the next operation. To check later whether the update is done, keep
      * the future. A future that outlives the panel only reads the BUSY line.
      *
+     * A driver that is given an event loop also posts @ref refresh_done on
+     * it when the update finishes. A task that must not block, such as the
+     * task of that loop, can then write the next frame from a listener
+     * instead of waiting on the future. Such a caller drops the future, so
+     * the result is not `[[nodiscard]]`.
+     *
      * Baseline handling matches @ref refresh. A @ref refresh_mode::partial
      * request without a baseline is silently promoted to
      * @ref refresh_mode::full. @ref restore_baseline re-establishes a
@@ -788,7 +802,7 @@ public:
      *         in the current color mode (checked before any promotion to
      *         full).
      */
-    [[nodiscard]] idfxx::future<void> start_refresh(refresh_mode mode = refresh_mode::full) {
+    idfxx::future<void> start_refresh(refresh_mode mode = refresh_mode::full) {
         return unwrap(try_start_refresh(mode));
     }
 #endif
@@ -800,7 +814,9 @@ public:
      * visible, and blocks until the controller's BUSY line reports
      * completion. Depending on the panel, a full refresh takes seconds and a
      * partial refresh takes well under a second. Use
-     * @ref try_start_refresh to do other work while the glass updates.
+     * @ref try_start_refresh to do other work while the glass updates. A
+     * driver that is given an event loop also posts @ref refresh_done on it
+     * when the update finishes.
      *
      * A @ref refresh_mode::partial refresh needs a baseline image from a
      * previous refresh to diff against. The first refresh after construction,
@@ -832,7 +848,9 @@ public:
      * Starts the physical ink update and returns immediately with an
      * `idfxx::future` that completes when the controller's BUSY line
      * releases (see @ref start_refresh). The next panel operation first
-     * completes the outstanding update. Dropping the future is safe.
+     * completes the outstanding update. Dropping the future is safe. A
+     * driver that is given an event loop also posts @ref refresh_done on it
+     * when the update finishes.
      * Baseline handling, including the promotion of a partial request
      * without a baseline, matches @ref try_refresh.
      *
@@ -1123,7 +1141,7 @@ protected:
      *        control lines.
      *
      * The base then owns the physical control lines: the default
-     * @ref do_wait polls @p busy_gpio, and @ref hardware_reset pulses
+     * @ref do_wait waits for @p busy_gpio, and @ref hardware_reset pulses
      * @p reset_gpio. Configure the pin directions first (see
      * @ref configure_control_lines).
      *
@@ -1311,7 +1329,7 @@ protected:
     /// Hook for the wait that the base performs before every controller hook,
     /// and for the completion of @ref try_refresh. A `std::nullopt` timeout
     /// selects the driver's configured default. The default implementation
-    /// polls the BUSY line configured at construction (see @ref wait_busy).
+    /// waits for the BUSY line configured at construction (see @ref wait_busy).
     /// A driver that defers post-update work from @ref do_refresh overrides
     /// this to wait for BUSY and then finish that work. If the wait times
     /// out, the override leaves that work outstanding, to be retried.
@@ -1334,6 +1352,53 @@ protected:
     /// false.
     [[nodiscard]] virtual bool do_has_shadow_frame() const noexcept { return false; }
 
+#ifdef CONFIG_ESP_EVENT_POST_FROM_ISR
+    /**
+     * @brief Makes the panel post @ref refresh_done and @ref refresh_timeout
+     * on an event loop.
+     *
+     * Shared helper for driver factories that accept an event loop. It
+     * installs a GPIO interrupt on the BUSY pin configured at construction.
+     * While a refresh runs, the interrupt fires when the line releases. Each
+     * refresh then posts @ref refresh_done on @p loop. While a refresh runs,
+     * @ref wait_busy also returns at the interrupt instead of reading the pin
+     * once per RTOS tick. Without a BUSY pin, the panel posts the event as
+     * soon as each refresh starts.
+     *
+     * If the line does not release within the busy timeout configured at
+     * construction, the panel posts @ref refresh_timeout instead. The time
+     * starts when the refresh starts. A refresh that has timed out posts
+     * nothing more.
+     *
+     * The GPIO ISR service must already be installed (see
+     * `idfxx::gpio::install_isr_service()`) without `intr_flag::iram`. The
+     * panel's interrupt handler is not in IRAM. The panel removes the
+     * interrupt when it is destroyed. If the loop's queue is full when the
+     * refresh ends, the event is lost. A @ref hardware_reset during a
+     * refresh ends the refresh without an event.
+     *
+     * An event can arrive while the panel is being destroyed or assigned to,
+     * because both can wait for a refresh that still runs. Remove each
+     * listener that uses the panel first.
+     *
+     * The interrupt cannot fire in light sleep. With
+     * CONFIG_PM_ENABLE, the panel therefore keeps the chip out of automatic
+     * light sleep until the refresh finishes or times out. If the
+     * application starts a light sleep itself and the line releases during
+     * it, the panel posts the event after the chip wakes.
+     *
+     * @param loop The loop to post on. It must outlive the panel.
+     * @return Success, or an error.
+     * @retval invalid_state Refresh events are already enabled, or the GPIO
+     *         ISR service is not installed.
+     * @retval not_supported The GPIO ISR service was installed with
+     *         `intr_flag::iram`.
+     *
+     * @note Only available when CONFIG_ESP_EVENT_POST_FROM_ISR is enabled in menuconfig.
+     */
+    [[nodiscard]] result<void> enable_refresh_events(event_loop& loop);
+#endif
+
     /**
      * @brief Configures the direction of the BUSY and reset pins.
      *
@@ -1350,12 +1415,14 @@ protected:
     [[nodiscard]] static result<void> configure_control_lines(gpio busy_gpio, gpio reset_gpio);
 
     /**
-     * @brief Polls the BUSY line until it releases.
+     * @brief Waits for the BUSY line to release.
      *
-     * Polls the BUSY pin configured at construction once per RTOS tick
-     * until it leaves the busy level. Reports `errc::timeout` if it does not
-     * release in time. Returns success immediately if no BUSY pin is
-     * configured.
+     * Waits until the BUSY pin configured at construction leaves the busy
+     * level. Reports `errc::timeout` if it does not release in time. Returns
+     * success immediately if no BUSY pin is configured. While a refresh runs
+     * on a panel with refresh events (see @ref enable_refresh_events), the
+     * wait ends at the interrupt for the release, and reads the pin at least
+     * every 50 ms. Otherwise, it reads the pin once per RTOS tick.
      *
      * @param timeout Maximum time to wait, or `std::nullopt` for the
      *                default configured at construction.
@@ -1408,9 +1475,43 @@ private:
     [[nodiscard]] result<void> _start_refresh(refresh_mode mode);
 
     // A future that completes when the BUSY line releases. It captures the
-    // line by value (never `this`), so it stays valid if the panel is moved
-    // or destroyed. It is done immediately when no BUSY line is configured.
+    // line and the busy signal by value (never `this`), so it stays valid if
+    // the panel is moved or destroyed. It is done immediately when no BUSY
+    // line is configured.
     [[nodiscard]] idfxx::future<void> _busy_future() const;
+
+    // The BUSY interrupt state of a panel with refresh events: the
+    // interrupt, the timer that limits a refresh, the event loop, and the
+    // semaphore that wakes waiters.
+    // Defined in panel.cpp. Futures share it, so it can outlive the panel.
+    struct busy_signal;
+
+    // Owns the panel's busy_signal. Destroying or move-assigning the owner
+    // removes the interrupt and the timer, and wakes the waiters, which then
+    // read the pin once per tick. The panel's moves can stay defaulted,
+    // because the owner does this itself.
+    class busy_signal_owner {
+    public:
+        busy_signal_owner() = default;
+        busy_signal_owner(busy_signal_owner&&) noexcept = default;
+        busy_signal_owner& operator=(busy_signal_owner&& other) noexcept;
+        ~busy_signal_owner();
+
+        busy_signal_owner(const busy_signal_owner&) = delete;
+        busy_signal_owner& operator=(const busy_signal_owner&) = delete;
+
+        std::shared_ptr<busy_signal> signal;
+    };
+
+    // Shared body of wait_busy and the start_refresh future. `signal` may be
+    // null.
+    [[nodiscard]] static result<void> _wait_busy(
+        gpio busy,
+        enum gpio::level busy_level,
+        busy_signal* signal,
+        std::optional<std::chrono::milliseconds> timeout,
+        std::chrono::milliseconds default_timeout
+    );
 
     size_t _width;
     size_t _height;
@@ -1418,6 +1519,7 @@ private:
     enum gpio::level _busy_level = gpio::level::high;
     std::chrono::milliseconds _busy_timeout{15'000};
     gpio _reset_gpio = gpio::nc();
+    busy_signal_owner _busy_signal;
     enum color_mode _color_mode = color_mode::mono;
     enum border _border = border::white;
     bool _asleep = false;

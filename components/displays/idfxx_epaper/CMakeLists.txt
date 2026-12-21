@@ -1,6 +1,7 @@
 idf_component_register(
     SRCS "src/panel.cpp" "src/ink_writer.cpp"
     INCLUDE_DIRS "include"
+    PRIV_REQUIRES esp_pm
 )
 
 target_compile_features(${COMPONENT_LIB} PUBLIC cxx_std_23)

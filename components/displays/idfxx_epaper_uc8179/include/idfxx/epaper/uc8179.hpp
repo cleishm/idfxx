@@ -102,6 +102,15 @@ public:
         /// of large panels take several seconds on some glasses and
         /// temperatures.
         std::chrono::milliseconds busy_timeout{30'000};
+#ifdef CONFIG_ESP_EVENT_POST_FROM_ISR
+        /// Event loop to post @ref idfxx::epaper::refresh_done and
+        /// @ref idfxx::epaper::refresh_timeout on, or nullptr to post no
+        /// events. The loop must outlive the panel. The
+        /// GPIO ISR service must already be installed (see
+        /// @ref idfxx::epaper::panel::enable_refresh_events). Only available
+        /// when CONFIG_ESP_EVENT_POST_FROM_ISR is enabled in menuconfig.
+        event_loop* loop = nullptr;
+#endif
         /// How the border (the strip around the active area) is driven on
         /// full and fast refreshes. With @ref idfxx::epaper::border::white,
         /// the border flashes with each refresh, like a black-to-white

@@ -262,6 +262,13 @@ result<uc8179> uc8179::make(idfxx::panel_io& panel_io, uc8179::config cfg) {
     }
 
     uc8179 display(raw_tag{}, panel_io, cfg);
+#ifdef CONFIG_ESP_EVENT_POST_FROM_ISR
+    if (cfg.loop != nullptr) {
+        if (auto r = display.enable_refresh_events(*cfg.loop); !r) {
+            return error(r.error());
+        }
+    }
+#endif
     display._gray_frame_rate_code = *gray_frame_rate_code;
     display._gray_source_code = *gray_source_code;
     // Store the configured border drive before any controller I/O.

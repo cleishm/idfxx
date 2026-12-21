@@ -192,6 +192,15 @@ public:
         /// Maximum time to wait for the BUSY line to release. A full
         /// six-color refresh takes 25-30 seconds, longer when cold.
         std::chrono::milliseconds busy_timeout{60'000};
+#ifdef CONFIG_ESP_EVENT_POST_FROM_ISR
+        /// Event loop to post @ref idfxx::epaper::refresh_done and
+        /// @ref idfxx::epaper::refresh_timeout on, or nullptr to post no
+        /// events. The loop must outlive the panel. The
+        /// GPIO ISR service must already be installed (see
+        /// @ref idfxx::epaper::panel::enable_refresh_events). Only available
+        /// when CONFIG_ESP_EVENT_POST_FROM_ISR is enabled in menuconfig.
+        event_loop* loop = nullptr;
+#endif
         /// Image quality that @ref refresh_mode::fast refreshes run at,
         /// unless a refresh is given its own (see
         /// @ref try_refresh(fast_quality)). Full refreshes always run at the
@@ -348,7 +357,7 @@ public:
      * @throws std::system_error on failure to start the update, including
      *         `errc::invalid_state` if the panel is asleep.
      */
-    [[nodiscard]] idfxx::future<void> start_refresh(fast_quality quality) {
+    idfxx::future<void> start_refresh(fast_quality quality) {
         return unwrap(try_start_refresh(quality));
     }
 #endif

@@ -170,11 +170,23 @@ result<ssd1680> ssd1680::make(idfxx::panel_io& panel_io, ssd1680::config cfg) {
     std::vector<uint8_t, dram_allocator<uint8_t>> shadow(stride * cfg.height, 0xFF);
 
     ssd1680 display(panel_io, cfg, std::move(shadow));
+    // An update that started before an ESP32 reboot can still be running. End
+    // it before any other step that can fail, because a failure puts the
+    // controller to sleep.
     if (cfg.reset_gpio.is_connected()) {
         if (auto r = display.hardware_reset(); !r) {
             return error(r.error());
         }
+    } else if (auto r = display.wait_busy(); !r) {
+        return error(r.error());
     }
+#ifdef CONFIG_ESP_EVENT_POST_FROM_ISR
+    if (cfg.loop != nullptr) {
+        if (auto r = display.enable_refresh_events(*cfg.loop); !r) {
+            return error(r.error());
+        }
+    }
+#endif
     if (auto r = display._init(); !r) {
         return error(r.error());
     }
@@ -325,6 +337,8 @@ result<void> ssd1680::do_refresh(refresh_mode mode) {
             return r;
         }
         _pending = pending::wait;
+        // Give the controller time to assert BUSY before anything reads it.
+        idfxx::delay(10ms);
         return {};
     }
 
@@ -387,10 +401,12 @@ result<void> ssd1680::do_refresh(refresh_mode mode) {
     if (auto r = _cmd(cmd_master_activate); !r) {
         return r;
     }
-    // Return while the glass is still updating. _settle (called through
+    // Give the controller time to assert BUSY before anything reads it.
+    // Then return while the glass is still updating. _settle (called through
     // do_wait) waits for BUSY and re-arms the old-image plane before the next
     // controller command.
     _pending = pending::wait_sync;
+    idfxx::delay(10ms);
     return {};
 }
 

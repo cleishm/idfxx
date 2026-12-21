@@ -38,6 +38,7 @@ such as Seeed Studio's T133A01 (in the reTerminal E1004).
 - `idfxx_epaper` (abstract interface and framebuffers)
 - `idfxx_spi` (SPI master bus and device)
 - `idfxx_gpio` (chip-select, D/C, BUSY and reset lines)
+- `idfxx_event` (refresh events)
 - `idfxx_core` (error handling, PSRAM and DMA allocators)
 
 ## Installation
@@ -172,6 +173,9 @@ Driver-specific surface:
     during construction and `wake`. Needs the bus's MISO line wired to the panel.
   - `pclk`: SPI clock, default and maximum 10 MHz.
   - `busy_timeout`: default 60 s.
+  - `loop`: an event loop to post `refresh_done` on when a refresh finishes, or `refresh_timeout`
+    when it does not finish within `busy_timeout`. Default `nullptr` (no events). Needs the GPIO ISR
+    service (see `idfxx_epaper`'s Refresh events).
   - `fast_refresh_quality`: the image quality that `refresh_mode::fast` refreshes run at. Default
     `fast_quality::high`.
 - `refresh(fast_quality)` / `start_refresh(fast_quality)` (and `try_*` forms) — a fast refresh at
@@ -205,13 +209,13 @@ Using a moved-from driver object is undefined behavior.
 
 ## Important Notes
 
-- **Refreshes are slow.** The Spectra 6 waveform takes 25-30 seconds (longer when cold) and
-  flashes through several color passes. There is no partial mode. A fast refresh runs the same
-  waveform on a faster frame clock. It still flashes and still redraws every pixel, and takes about
-  11-18 s, depending on `fast_refresh_quality`. `refresh` blocks on BUSY for that long (tick-sleep
-  polling, not a busy-spin). `start_refresh` returns a future, and the next refresh, color-mode
-  change, sleep or wake waits for any remaining part of the update. The default `busy_timeout` is
-  60 s for this reason.
+- **Refreshes are slow.** The Spectra 6 waveform takes 25-30 seconds (longer when cold) and flashes
+  through several color passes. There is no partial mode. A fast refresh runs the same waveform on a
+  faster frame clock. It still flashes and still redraws every pixel, and takes about 11-18 s,
+  depending on `fast_refresh_quality`. `refresh` blocks on BUSY for that long. The calling task
+  sleeps while it waits. With a `loop`, a GPIO interrupt wakes it. Without one, it reads BUSY once
+  per tick. `start_refresh` returns a future, and the next refresh, color-mode change, sleep or wake
+  waits for any remaining part of the update. The default `busy_timeout` is 60 s for this reason.
 - **Writes and clears do not wait for an update.** They change only the shadow frame, so the next
   frame can be written while the glass updates. When the update has finished, the next write or
   clear powers the controllers' drive rails off. Otherwise the next refresh, sleep or wake does.

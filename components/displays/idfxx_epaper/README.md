@@ -13,6 +13,8 @@ Abstract ePaper panel interface, framebuffers, and shared types.
   visible yet. `refresh` drives the physical ink update and blocks until the panel's BUSY line
   releases. `start_refresh` instead returns an `idfxx::future`, so that the calling task can do
   other work while the glass updates.
+- Refresh events: a driver that is given an event loop posts `refresh_done` on it when a refresh
+  finishes. A GPIO interrupt on the BUSY line reports the end of the update.
 - Three refresh styles: `full` (highest quality, clears ghosting), `fast` (shortened full-screen
   waveform), and `partial` (flicker-free differential update of changed pixels only).
 - 4-level grayscale via `set_color_mode(color_mode::gray4)` and six-color (E Ink Spectra 6)
@@ -40,6 +42,8 @@ Abstract ePaper panel interface, framebuffers, and shared types.
 - ESP-IDF 5.5 or later
 - C++23 compiler
 - `idfxx_core` (error handling)
+- `idfxx_event` (refresh events)
+- `idfxx_timer` (refresh events)
 - `idfxx_gpio` (BUSY and reset lines)
 
 ## Installation
@@ -142,6 +146,64 @@ Some drivers keep a shadow frame: a copy of the frame in host memory, which they
 controller only in a refresh. On those panels, `write` and `clear` do not wait for an outstanding
 update, so the next frame can be written while the glass updates. A driver that does this says so
 in its README.
+
+### Refresh events
+
+A task that must not block, such as the task of an event loop, can listen for `refresh_done`
+instead of waiting on the future. Pass the loop in the driver's config. The panel then posts
+`refresh_done` on it when each refresh finishes, for `refresh` as well as `start_refresh`. The
+panel watches the BUSY line with a GPIO interrupt, so the GPIO ISR service must be installed first.
+
+A panel must not be used from two tasks at once. After a blocking `refresh`, the event can arrive
+before `refresh` returns, while the driver still completes the update. In this example, the loop's
+task makes every panel call after construction. It draws the next frame each time the previous
+refresh finishes:
+
+```cpp
+#include <idfxx/epaper/events>
+
+enum class app_event_id { frame_due };
+IDFXX_EVENT_DEFINE_BASE(app_events, app_event_id);
+inline constexpr idfxx::event<app_event_id> frame_due{app_event_id::frame_due};
+
+idfxx::gpio::install_isr_service();
+idfxx::event_loop loop({.name = "display", .stack_size = 4096});
+idfxx::epaper::ssd1680 display(io, {.busy_gpio = PIN_BUSY, .loop = &loop});
+
+auto show_next_frame = [&] {
+    draw_next_frame(fb);
+    display.write(fb);
+    display.start_refresh();    // returns at once, and refresh_done follows
+};
+
+// Declared after the panel, so that the listeners are removed before the panel is destroyed.
+idfxx::event_loop::unique_listener_handle on_due{loop.listener_add(frame_due, show_next_frame)};
+idfxx::event_loop::unique_listener_handle on_done{
+    loop.listener_add(idfxx::epaper::refresh_done, show_next_frame)
+};
+loop.post(frame_due);           // the first frame
+```
+
+The loop's default stack of 2048 bytes is too small for a listener that calls the panel. Set a
+larger `stack_size`, and add the stack that your drawing code needs.
+
+Remove the listeners that use a panel before you destroy the panel or assign another panel to it.
+Both can wait for a refresh that still runs, and an event can arrive during that wait.
+
+If the BUSY line does not release within the driver's `busy_timeout`, the panel posts
+`refresh_timeout` instead of `refresh_done`. The time starts when the refresh starts. No task needs
+to wait for the refresh. The usual cause is a fault, such as a disconnected panel. A refresh that
+has timed out posts nothing more, even if the line releases later. If the line is still busy, the
+next panel operation waits for it, and can report `errc::timeout`.
+
+The events carry no data. Panels that post to one loop therefore cannot be told apart. Give each
+panel its own loop if a listener must know which panel finished. A refresh that cannot start posts
+nothing. If the loop's queue is full when a refresh ends, the event is lost. The loop must outlive
+the panel.
+
+With `CONFIG_PM_ENABLE`, the panel keeps the chip out of automatic light sleep until the refresh
+finishes or times out, because the interrupt cannot fire in light sleep. If the application starts a
+light sleep itself and the line releases during it, the panel posts the event after the chip wakes.
 
 ### Grayscale
 
@@ -294,6 +356,11 @@ against it instead of being promoted to full. Drivers without support report `er
 `start_refresh(mode = refresh_mode::full)` returns an `idfxx::future<void>` that completes when the
 update completes.
 
+**Refresh events:** `<idfxx/epaper/events>` declares the `epaper_events` event base and the
+`refresh_done` and `refresh_timeout` events. A driver posts one of them on the event loop in its
+config when a refresh ends. Driver authors enable this with the protected
+`enable_refresh_events(loop)`.
+
 **Color mode:** `set_color_mode(color_mode)` switches between `mono`, `gray4`, and `color6`
 operation. Every driver supports `mono`. `supports(color_mode)` reports whether a driver supports
 the others. `set_color_mode` rejects a mode that the driver doesn't support.
@@ -381,9 +448,14 @@ Using a moved-from driver object is undefined behavior.
 - **Write, then refresh.** `write` only stages pixels in the controller's RAM. Nothing changes on
   the glass until `refresh`. This is inherent to ePaper, not a quirk of the API.
 - **Refresh blocks. start_refresh doesn't.** A full refresh takes seconds, depending on the
-  waveform. `refresh` sleeps the calling task in a poll loop on the BUSY line. It polls once per
-  RTOS tick, and does not busy-spin. `start_refresh` returns immediately, and the next panel
-  operation waits for the rest of the update.
+  waveform. `refresh` sleeps the calling task until the BUSY line releases. With refresh events
+  enabled, a GPIO interrupt wakes it. Otherwise it reads the line once per RTOS tick, and does not
+  busy-spin. `start_refresh` returns immediately, and the next panel operation waits for the rest of
+  the update.
+- **Refresh events need the GPIO ISR service.** Install it without `intr_flag::iram`. The panel's
+  interrupt handler is not in IRAM, so the driver reports `errc::not_supported` under an IRAM
+  service. The events also need `CONFIG_ESP_EVENT_POST_FROM_ISR` (on by default). Without it, the
+  drivers' configs have no `loop` field.
 - **Partial refreshes scan the whole panel.** `write` places data anywhere in RAM, and
   `refresh(partial)` updates all changed pixels across the whole panel without flashing. There is no
   region-limited refresh in this version of the interface.

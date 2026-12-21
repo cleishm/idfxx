@@ -8,6 +8,7 @@
 #include "idfxx/epaper/panel"
 
 #include <algorithm>
+#include <chrono>
 #include <optional>
 #include <vector>
 
@@ -19,6 +20,26 @@ class recording_epaper_panel : public idfxx::epaper::panel {
 public:
     recording_epaper_panel(size_t width, size_t height)
         : idfxx::epaper::panel(width, height) {}
+
+    // A panel with a BUSY line that the controller drives to busy_level while busy.
+    recording_epaper_panel(
+        size_t width,
+        size_t height,
+        idfxx::gpio busy_gpio,
+        std::chrono::milliseconds busy_timeout,
+        enum idfxx::gpio::level busy_level = idfxx::gpio::level::high,
+        idfxx::gpio reset_gpio = idfxx::gpio::nc()
+    )
+        : idfxx::epaper::panel(width, height, busy_gpio, busy_level, busy_timeout, reset_gpio) {}
+
+    // Exposes the protected hardware_reset and wait_busy helpers.
+    using idfxx::epaper::panel::hardware_reset;
+    using idfxx::epaper::panel::wait_busy;
+
+#ifdef CONFIG_ESP_EVENT_POST_FROM_ISR
+    // Exposes the protected enable_refresh_events helper.
+    using idfxx::epaper::panel::enable_refresh_events;
+#endif
 
     struct write {
         size_t x;
@@ -57,6 +78,12 @@ public:
     // Reported by do_has_shadow_frame. When set, the base calls do_write and
     // do_clear without waiting first.
     bool has_shadow_frame = false;
+    // When connected, do_refresh drives this pin high, as a controller
+    // asserts BUSY when it starts an update.
+    idfxx::gpio busy_driver = idfxx::gpio::nc();
+    // When set, do_wait returns at once instead of waiting for the BUSY line,
+    // so that a refresh can start while the line reads busy.
+    bool skip_busy_wait = false;
 
     [[nodiscard]] size_t hooks() const noexcept {
         return mono_writes.size() + gray_writes.size() + color6_writes.size() + refreshes.size() + clears + restores +
@@ -103,6 +130,9 @@ private:
 
     [[nodiscard]] idfxx::result<void> do_refresh(idfxx::epaper::refresh_mode mode) override {
         refreshes.push_back(mode);
+        if (busy_driver.is_connected()) {
+            busy_driver.set_level(idfxx::gpio::level::high);
+        }
         return {};
     }
 
@@ -152,6 +182,9 @@ private:
     [[nodiscard]] idfxx::result<void> do_wait(std::optional<std::chrono::milliseconds> timeout) override {
         ++waits;
         hooks_before_last_wait = hooks();
+        if (skip_busy_wait) {
+            return {};
+        }
         return idfxx::epaper::panel::do_wait(timeout);
     }
 

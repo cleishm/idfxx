@@ -236,15 +236,25 @@ result<el133uf1> el133uf1::make(spi::master_bus& bus, el133uf1::config cfg) {
     // The shadow starts as blank paper, matching what a fresh
     // color6_framebuffer holds. PSRAM is a hard requirement.
     display._shadow.assign(shadow_bytes, pair_white);
+    // From here on, a failure destroys the display, and its destructor sends
+    // commands through _chunk. No step that can fail may come before the
+    // allocations. An update that started before an ESP32 reboot can still be
+    // running, so end it first: the destructor puts the controllers to sleep.
     if (cfg.reset_gpio.is_connected()) {
         // The vendor reset timing is longer than the base's default pulse.
         if (auto r = display.hardware_reset(20ms); !r) {
             return error(r.error());
         }
     } else if (auto r = display.wait_busy(); !r) {
-        // Without a reset, the controllers may still be finishing earlier work.
         return error(r.error());
     }
+#ifdef CONFIG_ESP_EVENT_POST_FROM_ISR
+    if (cfg.loop != nullptr) {
+        if (auto r = display.enable_refresh_events(*cfg.loop); !r) {
+            return error(r.error());
+        }
+    }
+#endif
     if (auto r = display._confirm_presence(); !r) {
         return error(r.error());
     }

@@ -90,6 +90,15 @@ public:
         /// Maximum time to wait for the BUSY line to release. Full refreshes
         /// take several seconds on some panels and temperatures.
         std::chrono::milliseconds busy_timeout{15'000};
+#ifdef CONFIG_ESP_EVENT_POST_FROM_ISR
+        /// Event loop to post @ref idfxx::epaper::refresh_done and
+        /// @ref idfxx::epaper::refresh_timeout on, or nullptr to post no
+        /// events. The loop must outlive the panel. The
+        /// GPIO ISR service must already be installed (see
+        /// @ref idfxx::epaper::panel::enable_refresh_events). Only available
+        /// when CONFIG_ESP_EVENT_POST_FROM_ISR is enabled in menuconfig.
+        event_loop* loop = nullptr;
+#endif
         /// Mirror the image horizontally (reverses the source scan via the
         /// controller's address decrement mode). Verify on hardware: some
         /// modules wire the source outputs such that mirroring shifts the
