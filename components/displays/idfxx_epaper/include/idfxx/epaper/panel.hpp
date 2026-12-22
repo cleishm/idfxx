@@ -253,8 +253,8 @@ public:
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error on failure, including `errc::invalid_arg`
      *         for an unaligned @p x or an out-of-bounds placement, and
-     *         `errc::invalid_state` if the panel is asleep or in
-     *         @ref color_mode::gray4.
+     *         `errc::invalid_state` if the panel is asleep or not in
+     *         @ref color_mode::mono.
      */
     void write(const mono_framebuffer& fb, size_t x = 0, size_t y = 0) {
         unwrap(try_write(fb, x, y));
@@ -278,8 +278,8 @@ public:
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error on failure, including `errc::invalid_arg`
      *         for an unaligned @p x or an out-of-bounds placement, and
-     *         `errc::invalid_state` if the panel is asleep or in
-     *         @ref color_mode::mono.
+     *         `errc::invalid_state` if the panel is asleep or not in
+     *         @ref color_mode::gray4.
      */
     void write(const gray4_framebuffer& fb, size_t x = 0, size_t y = 0) {
         unwrap(try_write(fb, x, y));
@@ -333,7 +333,7 @@ public:
      * @throws std::system_error on failure, including `errc::invalid_arg`
      *         for an invalid row range, an unaligned @p x, or an
      *         out-of-bounds placement, and `errc::invalid_state` if the
-     *         panel is asleep or in @ref color_mode::gray4.
+     *         panel is asleep or not in @ref color_mode::mono.
      */
     void write_rows(
         const mono_framebuffer& fb,
@@ -367,7 +367,7 @@ public:
      * @throws std::system_error on failure, including `errc::invalid_arg`
      *         for an invalid row range, an unaligned @p x, or an
      *         out-of-bounds placement, and `errc::invalid_state` if the
-     *         panel is asleep or in @ref color_mode::mono.
+     *         panel is asleep or not in @ref color_mode::gray4.
      */
     void write_rows(
         const gray4_framebuffer& fb,
@@ -451,8 +451,8 @@ public:
      * @return Success, or an error.
      * @retval invalid_arg @p x is not a multiple of 8, or the framebuffer
      *         does not fit within the panel at (@p x, @p y).
-     * @retval invalid_state The panel is asleep, or is operating in
-     *         @ref color_mode::gray4.
+     * @retval invalid_state The panel is asleep, or is not operating in
+     *         @ref color_mode::mono.
      */
     [[nodiscard]] result<void> try_write(const mono_framebuffer& fb, size_t x = 0, size_t y = 0);
 
@@ -474,8 +474,8 @@ public:
      * @return Success, or an error.
      * @retval invalid_arg @p x is not a multiple of 8, or the framebuffer
      *         does not fit within the panel at (@p x, @p y).
-     * @retval invalid_state The panel is asleep, or is operating in
-     *         @ref color_mode::mono.
+     * @retval invalid_state The panel is asleep, or is not operating in
+     *         @ref color_mode::gray4.
      */
     [[nodiscard]] result<void> try_write(const gray4_framebuffer& fb, size_t x = 0, size_t y = 0);
 
@@ -524,8 +524,8 @@ public:
      * @return Success, or an error.
      * @retval invalid_arg The row range is invalid, @p x is not a multiple
      *         of 8, or the band does not fit within the panel.
-     * @retval invalid_state The panel is asleep, or is operating in
-     *         @ref color_mode::gray4.
+     * @retval invalid_state The panel is asleep, or is not operating in
+     *         @ref color_mode::mono.
      */
     [[nodiscard]] result<void> try_write_rows(
         const mono_framebuffer& fb,
@@ -556,8 +556,8 @@ public:
      * @return Success, or an error.
      * @retval invalid_arg The row range is invalid, @p x is not a multiple
      *         of 8, or the band does not fit within the panel.
-     * @retval invalid_state The panel is asleep, or is operating in
-     *         @ref color_mode::mono.
+     * @retval invalid_state The panel is asleep, or is not operating in
+     *         @ref color_mode::gray4.
      */
     [[nodiscard]] result<void> try_write_rows(
         const gray4_framebuffer& fb,

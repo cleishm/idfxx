@@ -396,8 +396,8 @@ the panel's `write` / `write_rows`.
 `try_write_inks(destination, source, options = {})` read a frame of inks from any
 `idfxx::byte_source` and write it to a `panel`, `mono_framebuffer`, `gray4_framebuffer`, or
 `color6_framebuffer`. `ink_options` holds the rectangle to fill (`x`, `y`, and optional `width` and
-`height`) and `band_rows`, the number of rows read at a time. More rows mean fewer panel writes and
-more memory.
+`height`) and `band_rows`, the number of rows held in memory at a time. More rows mean fewer panel
+writes and more memory.
 
 See `examples/inks_ee05` for a four-gray frame shown on the XIAO EE05.
 
@@ -509,9 +509,8 @@ Using a moved-from driver object is undefined behavior.
   framebuffer first, and then write the framebuffer to the panel. This uses a frame's memory.
 - **A row's padding is always written as white,** whatever value the frame contains, so a frame
   can't change a framebuffer's padding. A `color6` padding nibble must still be a valid value.
-- Drivers keep an internal shadow copy of the last-written frame to maintain the controller's
-  old-image plane for partial refreshes. Allow roughly one frame of heap per panel (see each
-  driver's README for exact numbers).
+- **Some drivers keep a copy of the frame.** Allow about one frame of heap for each panel whose
+  driver does. Each driver's README says whether it keeps one, and how large it is.
 
 ## License
 

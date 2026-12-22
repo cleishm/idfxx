@@ -61,7 +61,7 @@ struct ink_options {
      */
     std::optional<size_t> height = std::nullopt;
     /**
-     * @brief The number of rows read at a time.
+     * @brief The number of rows held in memory at a time.
      *
      * Must be non-zero. More rows mean fewer writes to a panel and more memory.
      */
