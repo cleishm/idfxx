@@ -495,6 +495,10 @@ TEST_CASE("status_is_rx reads the chip mode from a status byte", "[idfxx][radio]
     TEST_ASSERT_FALSE(codec::status_is_rx(0xFF));
 }
 
+TEST_CASE("decode_irq_status reads the IRQ register, MSB first", "[idfxx][radio][sx126x]") {
+    TEST_ASSERT_EQUAL_HEX16(0x0243, codec::decode_irq_status({0x02, 0x43}));
+}
+
 TEST_CASE("edge_ends_packet takes an edge only for rx_done alone on DIO1", "[idfxx][radio][sx126x]") {
     constexpr uint16_t rx_done = codec::irq_bit_rx_done;
     constexpr uint16_t crc_err = codec::irq_bit_crc_err;
@@ -690,6 +694,18 @@ struct isr_service_guard {
     }
 };
 
+// Returns a warm-started radio on a bus with no chip attached. It stays held until the test ends.
+// For a test that needs other configuration, or the bus, construct the radio in the test.
+idfxx::result<sx126x>& make_warm_radio() {
+    isr_service_guard isr;
+    auto& bus = make_unpopulated_bus();
+    auto cfg = no_chip_config();
+    cfg.warm_start = true;
+    auto& radio = held_radio().emplace(sx126x::make(bus, cfg));
+    TEST_ASSERT_TRUE(radio.has_value());
+    return radio;
+}
+
 } // namespace
 
 TEST_CASE("sx126x::make with no chip attached reports not_found", "[idfxx][radio][sx126x][hw]") {
@@ -701,28 +717,18 @@ TEST_CASE("sx126x::make with no chip attached reports not_found", "[idfxx][radio
 }
 
 TEST_CASE("sx126x::try_probe with no chip attached reports not_found", "[idfxx][radio][sx126x][hw]") {
-    isr_service_guard isr;
-    auto& bus = make_unpopulated_bus();
     // A warm start issues no SPI traffic, so construction succeeds without a
     // chip. The explicit probe then reports that the chip is missing.
-    auto cfg = no_chip_config();
-    cfg.warm_start = true;
-    auto& radio = held_radio().emplace(sx126x::make(bus, cfg));
-    TEST_ASSERT_TRUE(radio.has_value());
+    auto& radio = make_warm_radio();
     auto probed = radio->try_probe();
     TEST_ASSERT_FALSE(probed.has_value());
     TEST_ASSERT_TRUE(probed.error() == idfxx::errc::not_found);
 }
 
 TEST_CASE("sx126x escape hatch rejects frames longer than one transfer", "[idfxx][radio][sx126x][hw]") {
-    isr_service_guard isr;
-    auto& bus = make_unpopulated_bus();
     // A warm start issues no SPI traffic, and oversized frames are rejected
     // before any transfer, so no chip is needed.
-    auto cfg = no_chip_config();
-    cfg.warm_start = true;
-    auto& radio = held_radio().emplace(sx126x::make(bus, cfg));
-    TEST_ASSERT_TRUE(radio.has_value());
+    auto& radio = make_warm_radio();
 
     std::array<std::byte, 300> big{};
     auto wc = radio->try_write_command(0x8F, big);
@@ -746,14 +752,9 @@ TEST_CASE("sx126x escape hatch rejects frames longer than one transfer", "[idfxx
 }
 
 TEST_CASE("sx126x reports no reception when it is not receiving", "[idfxx][radio][sx126x][hw]") {
-    isr_service_guard isr;
-    auto& bus = make_unpopulated_bus();
     // A warm-started driver does not know whether the chip is listening, so it reports none
     // without SPI traffic until it starts a receive. No chip is needed.
-    auto cfg = no_chip_config();
-    cfg.warm_start = true;
-    auto& radio = held_radio().emplace(sx126x::make(bus, cfg));
-    TEST_ASSERT_TRUE(radio.has_value());
+    auto& radio = make_warm_radio();
 
     auto r = radio->try_reception_state();
     TEST_ASSERT_TRUE(r.has_value());
@@ -763,14 +764,9 @@ TEST_CASE("sx126x reports no reception when it is not receiving", "[idfxx][radio
 TEST_CASE(
     "sx126x starts a listen only from standby or another listen", "[idfxx][radio][sx126x][hw]"
 ) {
-    isr_service_guard isr;
-    auto& bus = make_unpopulated_bus();
     // The commands clock their frames onto the unpopulated bus, and BUSY reads low, so no chip is
     // needed.
-    auto cfg = no_chip_config();
-    cfg.warm_start = true;
-    auto& radio = held_radio().emplace(sx126x::make(bus, cfg));
-    TEST_ASSERT_TRUE(radio.has_value());
+    auto& radio = make_warm_radio();
 
     // A single-shot receive owns the radio until it ends.
     std::array<std::byte, 16> buf{};
@@ -792,14 +788,9 @@ TEST_CASE(
 TEST_CASE(
     "sx126x completes a canceled operation with operation_canceled", "[idfxx][radio][sx126x][hw]"
 ) {
-    isr_service_guard isr;
-    auto& bus = make_unpopulated_bus();
     // The commands clock their frames onto the unpopulated bus, and BUSY reads low, so no chip is
     // needed. No packet arrives, so only a cancel completes a receive.
-    auto cfg = no_chip_config();
-    cfg.warm_start = true;
-    auto& radio = held_radio().emplace(sx126x::make(bus, cfg));
-    TEST_ASSERT_TRUE(radio.has_value());
+    auto& radio = make_warm_radio();
     std::array<std::byte, 16> buf{};
 
     // Standby cancels the receive.
@@ -849,15 +840,10 @@ TEST_CASE(
 }
 
 TEST_CASE("sx126x buffer access is limited to the 256-byte data buffer", "[idfxx][radio][sx126x][hw]") {
-    isr_service_guard isr;
-    auto& bus = make_unpopulated_bus();
     // A warm start issues no SPI traffic, and oversized accesses are rejected
     // before any transfer, so no chip is needed. The accepted full-buffer
     // accesses below clock their frames onto the unpopulated bus.
-    auto cfg = no_chip_config();
-    cfg.warm_start = true;
-    auto& radio = held_radio().emplace(sx126x::make(bus, cfg));
-    TEST_ASSERT_TRUE(radio.has_value());
+    auto& radio = make_warm_radio();
 
     // 257 bytes still fit one frame, but not the chip's data buffer.
     std::array<std::byte, 257> over{};
@@ -961,12 +947,7 @@ constexpr auto past_poll = std::chrono::milliseconds{1300};
 } // namespace
 
 TEST_CASE("sx126x leaves a packet pending in the chip on request", "[idfxx][radio][sx126x][hw]") {
-    isr_service_guard isr;
-    auto& bus = make_unpopulated_bus();
-    auto cfg = no_chip_config();
-    cfg.warm_start = true;
-    auto& radio = held_radio().emplace(sx126x::make(bus, cfg));
-    TEST_ASSERT_TRUE(radio.has_value());
+    auto& radio = make_warm_radio();
     lower_dio1();
 
     // Without the tag, the worker handles the packet and parks the driver in standby.
@@ -1043,12 +1024,7 @@ TEST_CASE("sx126x starts a listen while the event queue is full", "[idfxx][radio
 }
 
 TEST_CASE("sx126x adopts no packet while it services the chip", "[idfxx][radio][sx126x][hw]") {
-    isr_service_guard isr;
-    auto& bus = make_unpopulated_bus();
-    auto cfg = no_chip_config();
-    cfg.warm_start = true;
-    auto& radio = held_radio().emplace(sx126x::make(bus, cfg));
-    TEST_ASSERT_TRUE(radio.has_value());
+    auto& radio = make_warm_radio();
     lower_dio1();
     std::array<std::byte, 16> buf{};
     auto transmit = radio->try_start_transmit(buf);
@@ -1068,12 +1044,7 @@ TEST_CASE("sx126x adopts no packet while it services the chip", "[idfxx][radio][
 }
 
 TEST_CASE("sx126x does not wake a sleeping chip when destroyed", "[idfxx][radio][sx126x][hw]") {
-    isr_service_guard isr;
-    auto& bus = make_unpopulated_bus();
-    auto cfg = no_chip_config();
-    cfg.warm_start = true;
-    auto& radio = held_radio().emplace(sx126x::make(bus, cfg));
-    TEST_ASSERT_TRUE(radio.has_value());
+    auto& radio = make_warm_radio();
     TEST_ASSERT_TRUE(radio->try_sleep(sx126x::sleep_mode::cold).has_value());
 
     // BUSY is high in a chip that sleeps. A command would wait for the BUSY timeout of 100 ms.
@@ -1099,12 +1070,7 @@ TEST_CASE("sx126x keeps the pull that is set on DIO1", "[idfxx][radio][sx126x][h
 }
 
 TEST_CASE("sx126x with IRQs that never clear can be destroyed", "[idfxx][radio][sx126x][hw]") {
-    isr_service_guard isr;
-    auto& bus = make_unpopulated_bus();
-    auto cfg = no_chip_config();
-    cfg.warm_start = true;
-    auto& radio = held_radio().emplace(sx126x::make(bus, cfg));
-    TEST_ASSERT_TRUE(radio.has_value());
+    auto& radio = make_warm_radio();
 
     // A warm-started driver leaves the chip alone until the application uses it.
     TEST_ASSERT_TRUE(radio->try_standby().has_value());
@@ -1118,12 +1084,7 @@ TEST_CASE("sx126x with IRQs that never clear can be destroyed", "[idfxx][radio][
 }
 
 TEST_CASE("sx126x services the chip again after a leave_pending listen", "[idfxx][radio][sx126x][hw]") {
-    isr_service_guard isr;
-    auto& bus = make_unpopulated_bus();
-    auto cfg = no_chip_config();
-    cfg.warm_start = true;
-    auto& radio = held_radio().emplace(sx126x::make(bus, cfg));
-    TEST_ASSERT_TRUE(radio.has_value());
+    auto& radio = make_warm_radio();
 
     // After standby.
     lower_dio1();
@@ -1146,12 +1107,7 @@ TEST_CASE("sx126x services the chip again after a leave_pending listen", "[idfxx
 }
 
 TEST_CASE("sx126x rejects a duty-cycle window of no length", "[idfxx][radio][sx126x][hw]") {
-    isr_service_guard isr;
-    auto& bus = make_unpopulated_bus();
-    auto cfg = no_chip_config();
-    cfg.warm_start = true;
-    auto& radio = held_radio().emplace(sx126x::make(bus, cfg));
-    TEST_ASSERT_TRUE(radio.has_value());
+    auto& radio = make_warm_radio();
 
     // The chip counts windows in steps of 15.625 us, so 15 us would be a window of no length.
     constexpr std::chrono::microseconds too_short{15};
@@ -1164,12 +1120,7 @@ TEST_CASE("sx126x rejects a duty-cycle window of no length", "[idfxx][radio][sx1
 }
 
 TEST_CASE("sx126x rejects a leave_pending listen that cannot start", "[idfxx][radio][sx126x][hw]") {
-    isr_service_guard isr;
-    auto& bus = make_unpopulated_bus();
-    auto cfg = no_chip_config();
-    cfg.warm_start = true;
-    auto& radio = held_radio().emplace(sx126x::make(bus, cfg));
-    TEST_ASSERT_TRUE(radio.has_value());
+    auto& radio = make_warm_radio();
     lower_dio1();
 
     // The chip counts windows in steps of 15.625 us, so 15 us would be a window of no length.
@@ -1266,12 +1217,7 @@ TEST_CASE("sx126x leaves the chip alone after a warm start", "[idfxx][radio][sx1
 }
 
 TEST_CASE("sx126x services the chip when an operation follows a warm start", "[idfxx][radio][sx126x][hw]") {
-    isr_service_guard isr;
-    auto& bus = make_unpopulated_bus();
-    auto cfg = no_chip_config();
-    cfg.warm_start = true;
-    auto& radio = held_radio().emplace(sx126x::make(bus, cfg));
-    TEST_ASSERT_TRUE(radio.has_value());
+    auto& radio = make_warm_radio();
     lower_dio1();
 
     // The worker completes the receive. The packet fails its CRC check.

@@ -16,6 +16,7 @@
 #include <idfxx/spi/master>
 
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cinttypes>
 #include <cstdio>
@@ -23,6 +24,7 @@
 #include <esp_random.h>
 #include <span>
 #include <string_view>
+#include <system_error>
 
 using namespace quanta::electro_literals;
 using namespace quanta::frequency_literals;
@@ -68,15 +70,10 @@ static int32_t parse_counter(std::string_view sv) {
     if (sv.size() < 5) {
         return -1;
     }
-    uint32_t value = 0;
-    for (size_t i = 5; i < sv.size(); ++i) {
-        char c = sv[i];
-        if (c < '0' || c > '9') {
-            return -1;
-        }
-        value = value * 10 + static_cast<uint32_t>(c - '0');
-    }
-    return static_cast<int32_t>(value);
+    int32_t value = 0;
+    const char* const end = sv.data() + sv.size();
+    auto [ptr, ec] = std::from_chars(sv.data() + 5, end, value);
+    return ec == std::errc{} && ptr == end && value >= 0 ? value : -1;
 }
 
 // Listen window for one election: LISTEN_TIMEOUT plus a fresh random

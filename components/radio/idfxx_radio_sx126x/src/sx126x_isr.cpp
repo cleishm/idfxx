@@ -4,6 +4,7 @@
 #include "sx126x_internal.hpp"
 
 #include <idfxx/radio/sx126x>
+#include <idfxx/sched>
 
 #include <algorithm>
 #include <array>
@@ -11,8 +12,6 @@
 #include <cstddef>
 #include <esp_log.h>
 #include <esp_timer.h>
-#include <freertos/FreeRTOS.h>
-#include <freertos/task.h>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -189,9 +188,7 @@ sx126x_drain_received(sx126x::state& s, bool crc_failed, int64_t edge_us, bool m
     }
 
     // Otherwise the packet belongs to the FIFO: read the full payload into the
-    // tail slot. Only the worker writes the ring, and pops leave the tail index
-    // unchanged, so the worker owns the slot. The slot is committed only after
-    // a successful read.
+    // tail slot. The slot is committed only after a successful read.
     if (s.rx_ring_count == sx126x::state::rx_ring_slots) {
         // Full: the consumer is more than a ring's worth of packets behind.
         // Drop the oldest, because the newest packet is the one still worth
@@ -291,7 +288,7 @@ void post_irq_events(sx126x::state& s, const internal::handled_irqs& handled) {
     }
 }
 
-// Posts the events that sx126x_defer_irq_events() left to the worker.
+// Posts the events that defer_irq_events() left to the worker.
 void post_deferred_events(sx126x::state& s) {
     std::vector<internal::handled_irqs> deferred;
     {
@@ -303,9 +300,10 @@ void post_deferred_events(sx126x::state& s) {
     }
 }
 
-} // namespace
-
-void sx126x_defer_irq_events(sx126x::state& s, const internal::handled_irqs& handled) {
+// Lets the worker post the events for IRQs that the caller's task has handled.
+// A post waits while the event queue is full, and the caller can be the task
+// that empties the queue. Requires `mu` not held.
+void defer_irq_events(sx126x::state& s, const internal::handled_irqs& handled) {
     if (handled.mask == 0 || !s.cfg.loop) {
         return;
     }
@@ -319,12 +317,12 @@ void sx126x_defer_irq_events(sx126x::state& s, const internal::handled_irqs& han
         }
         s.deferred.push_back(handled);
     }
-    if (s.worker) {
-        s.worker->try_notify();
-    }
+    s.worker->try_notify();
 }
 
-result<void> sx126x_stop_servicing(sx126x::state& s, internal::handled_irqs& handled) {
+} // namespace
+
+result<void> sx126x_stop_servicing(sx126x::state& s) {
     {
         // Wait until the worker has handled the IRQs that it has read.
         std::lock_guard service(s.service_mu);
@@ -335,8 +333,7 @@ result<void> sx126x_stop_servicing(sx126x::state& s, internal::handled_irqs& han
     s.cfg.dio1->intr_disable();
     // The worker now leaves the chip alone. Handle the IRQs that it did not
     // read, so that a packet from an earlier listen is not lost.
-    uint16_t mask = 0;
-    int64_t rx_edge_us = internal::no_edge;
+    sx126x::state::irq_observation seen;
     {
         std::lock_guard g(s.mu);
         auto read = s.observe_irqs(0xFFFF, s.awake_busy_limit());
@@ -346,13 +343,11 @@ result<void> sx126x_stop_servicing(sx126x::state& s, internal::handled_irqs& han
         if (!*read) {
             return error(errc::timeout);
         }
-        mask = (*read)->fresh;
-        if (internal::edge_ends_packet((*read)->edge_us, (*read)->bits, s.dio1_mask())) {
-            rx_edge_us = (*read)->edge_us;
-        }
+        seen = **read;
     }
-    if (mask != 0) {
-        handled = handle_irqs(s, mask, rx_edge_us, /*mode_held=*/true);
+    if (seen.fresh != 0) {
+        const auto handled = handle_irqs(s, seen.fresh, seen.rx_edge_us, /*mode_held=*/true);
+        defer_irq_events(s, handled);
         if (handled.drain_error) {
             return error(handled.drain_error);
         }
@@ -361,26 +356,16 @@ result<void> sx126x_stop_servicing(sx126x::state& s, internal::handled_irqs& han
 }
 
 void sx126x_dio1_isr_thunk(void* arg) {
-    auto* state = static_cast<sx126x::state*>(arg);
-    if (state && state->worker) {
-        // An ISR that runs after the worker has cleared the IRQ that raised
-        // the edge finds DIO1 low. Its time is not the time of that IRQ.
-        if (state->cfg.dio1->get_level() == gpio::level::high) {
-            state->dio1_edge_us.store(esp_timer_get_time());
-        }
-        bool need_yield = state->worker->notify_from_isr();
-        if (need_yield) {
-            portYIELD_FROM_ISR();
-        }
+    auto& s = *static_cast<sx126x::state*>(arg);
+    // An ISR that runs after the worker has cleared the IRQ that raised the
+    // edge finds DIO1 low. Its time is not the time of that IRQ.
+    if (s.cfg.dio1->get_level() == gpio::level::high) {
+        s.dio1_edge_us.store(esp_timer_get_time());
     }
+    idfxx::yield_from_isr(s.worker->notify_from_isr());
 }
 
-void sx126x_worker_fn(task::self& self, sx126x::state* sp) {
-    if (!sp) {
-        return;
-    }
-    sx126x::state& s = *sp;
-
+void sx126x_worker_fn(task::self& self, sx126x::state& s) {
     const auto limit = s.awake_busy_limit();
     constexpr std::chrono::microseconds poll_period = std::chrono::seconds{1};
     // Wait before the worker tries again to read or clear IRQs that it could
@@ -416,7 +401,12 @@ void sx126x_worker_fn(task::self& self, sx126x::state* sp) {
         // driver tracked is over.
         if (s.leave_pending) {
             clear_pending = false;
-            if (!s.wait_awake(limit)) {
+            bool tracking = false;
+            {
+                std::lock_guard g(s.mu);
+                tracking = s.rx_progress.stage != reception::none || s.rx_progress.preamble_seen;
+            }
+            if (tracking && !s.wait_awake(limit)) {
                 std::lock_guard g(s.mu);
                 s.rx_progress = {};
             }
@@ -432,8 +422,7 @@ void sx126x_worker_fn(task::self& self, sx126x::state* sp) {
             // there), BUSY idles high. With DIO1 low, no IRQ is pending, and
             // with no reception tracked, nothing needs the chip's state.
             // Skip the tick without a wait.
-            if (!clear_pending && s.cfg.busy->is_connected() &&
-                s.cfg.busy->get_level() == gpio::level::high &&
+            if (!clear_pending && s.cfg.busy->get_level() == gpio::level::high &&
                 s.cfg.dio1->get_level() == gpio::level::low) {
                 std::lock_guard g(s.mu);
                 if (s.rx_progress.stage == reception::none) {
@@ -487,9 +476,7 @@ void sx126x_worker_fn(task::self& self, sx126x::state* sp) {
             // reception_state() does. Otherwise its read could record a
             // preamble after this pass has handled the end of that packet.
             // The handling below takes `mu` itself.
-            uint16_t mask = 0;
-            // The time of the DIO1 edge that rx_done raised, or no_edge.
-            int64_t rx_edge_us = internal::no_edge;
+            sx126x::state::irq_observation seen;
             {
                 std::lock_guard g(s.mu);
                 auto read = s.observe_irqs(0xFFFF, internal::observe_busy_limit);
@@ -506,20 +493,17 @@ void sx126x_worker_fn(task::self& self, sx126x::state* sp) {
                     next_wait = retry_period;
                     break;
                 }
-                mask = (*read)->fresh;
-                clear_pending = (*read)->clear_pending;
-                if (internal::edge_ends_packet((*read)->edge_us, (*read)->bits, s.dio1_mask())) {
-                    rx_edge_us = (*read)->edge_us;
-                }
+                seen = **read;
+                clear_pending = seen.clear_pending;
             }
-            if (mask == 0) {
+            if (seen.fresh == 0) {
                 if (clear_pending) {
                     next_wait = retry_period;
                 }
                 break;
             }
 
-            const auto handled = handle_irqs(s, mask, rx_edge_us, /*mode_held=*/false);
+            const auto handled = handle_irqs(s, seen.fresh, seen.rx_edge_us, /*mode_held=*/false);
             service.unlock();
             post_irq_events(s, handled);
         }
