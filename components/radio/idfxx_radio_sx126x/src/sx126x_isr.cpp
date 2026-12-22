@@ -26,11 +26,11 @@ namespace {
 
 constexpr const char* TAG = "idfxx::radio::sx126x::isr";
 
-// Parks the chip-mode bookkeeping (and RF switch) in standby. If the driver is
-// still in `expected` activity, it then returns the driver to idle and
-// completes the in-flight latch. `fill` writes the operation's result fields
-// first. The driver may no longer be in `expected` activity, because a
-// cancellation may have detached the latch already. Used by the tx_done and
+// Ends the operation of an `expected` activity: parks the chip-mode bookkeeping
+// (and RF switch) in standby, returns the driver to idle and completes the
+// in-flight latch. `fill` writes the operation's result fields first. No-op if
+// the driver is no longer in `expected` activity. A cancellation has then parked
+// the driver already, and another operation can have started. Used by the tx_done and
 // cad_done paths. rx_done is handled by sx126x_drain_received instead. That
 // function parks only when a single-shot or duty-cycled receive was in flight
 // (a continuous receive stays in rx), and it copies the payload out under the
@@ -38,11 +38,11 @@ constexpr const char* TAG = "idfxx::radio::sx126x::isr";
 template<typename Fill>
 void park_and_complete(sx126x::state& s, internal::driver_activity expected, Fill&& fill) {
     std::lock_guard g(s.mu);
-    s.mode = chip_mode::stdby;
-    sx126x_set_rf_switch(s, chip_mode::stdby);
     if (s.driver_state != expected) {
         return;
     }
+    s.mode = chip_mode::stdby;
+    sx126x_set_rf_switch(s, chip_mode::stdby);
     s.driver_state = internal::driver_activity::idle;
     if (auto latch = std::move(s.active_op)) {
         fill(*latch);
