@@ -12,7 +12,6 @@
 #include <chrono>
 #include <esp_lcd_panel_io.h>
 #include <optional>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -262,17 +261,28 @@ result<uc8179> uc8179::make(idfxx::panel_io& panel_io, uc8179::config cfg) {
     }
 
     uc8179 display(raw_tag{}, panel_io, cfg);
-    display._gray_frame_rate_code = *gray_frame_rate_code;
-    display._gray_source_code = *gray_source_code;
-    // Store the configured border drive before any controller I/O.
-    // do_refresh applies it.
-    if (auto r = display.try_set_border(cfg.border); !r) {
-        return error(r.error());
-    }
+    // An update that started before an ESP32 reboot can still be running. End
+    // it before any other step that can fail, because a failure powers the
+    // controller off.
     if (cfg.reset_gpio.is_connected()) {
         if (auto r = display.hardware_reset(); !r) {
             return error(r.error());
         }
+    } else if (auto r = display.wait_busy(); !r) {
+        return error(r.error());
+    }
+#ifdef CONFIG_ESP_EVENT_POST_FROM_ISR
+    if (cfg.loop != nullptr) {
+        if (auto r = display.enable_refresh_events(*cfg.loop); !r) {
+            return error(r.error());
+        }
+    }
+#endif
+    display._gray_frame_rate_code = *gray_frame_rate_code;
+    display._gray_source_code = *gray_source_code;
+    // do_refresh applies the border drive.
+    if (auto r = display.try_set_border(cfg.border); !r) {
+        return error(r.error());
     }
     if (auto r = display._init_full(); !r) {
         return error(r.error());
@@ -299,9 +309,8 @@ uc8179::uc8179(uc8179&& other) noexcept
 
 uc8179& uc8179::operator=(uc8179&& other) noexcept {
     if (this != &other) {
-        if (_io_handle != nullptr && !asleep()) {
-            std::ignore = wait_busy();
-            std::ignore = _enter_deep_sleep();
+        if (_io_handle != nullptr) {
+            shut_down();
         }
         panel::operator=(std::move(other));
         _io_handle = std::exchange(other._io_handle, nullptr);
@@ -313,13 +322,8 @@ uc8179& uc8179::operator=(uc8179&& other) noexcept {
 }
 
 uc8179::~uc8179() {
-    // Leaving the controller powered degrades the glass, so power it off and
-    // put it in deep sleep, unless the caller already did. A refresh that is
-    // still running finishes first, because powering off during a waveform
-    // also stresses the glass.
-    if (_io_handle != nullptr && !asleep()) {
-        std::ignore = wait_busy();
-        std::ignore = _enter_deep_sleep();
+    if (_io_handle != nullptr) {
+        shut_down();
     }
 }
 
@@ -486,7 +490,22 @@ result<void> uc8179::do_sleep() {
     if (_io_handle == nullptr) {
         return error(errc::invalid_state);
     }
-    return _enter_deep_sleep();
+    if (auto r = _cmd(cmd_vcom_interval, border_float); !r) {
+        return r;
+    }
+    if (auto r = _cmd(cmd_power_off); !r) {
+        return r;
+    }
+    if (auto r = wait_busy(); !r) {
+        return r;
+    }
+    if (auto r = _cmd(cmd_deep_sleep, {0xA5}); !r) {
+        return r;
+    }
+    // BUSY is not meaningful while entering deep sleep. Give the controller
+    // time to power down.
+    idfxx::delay(100ms);
+    return {};
 }
 
 result<void> uc8179::do_wake() {
@@ -711,6 +730,7 @@ result<void> uc8179::_ensure_waveform(waveform target) {
     if (_waveform == target) {
         return {};
     }
+    _waveform.reset();
     // Each waveform configuration leaves different sticky registers behind
     // (PLL, VCOM DC, temperature overrides). With a reset line, every mode
     // starts from reset defaults. The image RAM is kept across the reset.
@@ -828,25 +848,6 @@ result<void> uc8179::_update() {
     // VCOM/data-interval register makes the controller copy the new-image
     // plane to the old-image plane when the refresh completes.
     idfxx::delay(10ms);
-    return {};
-}
-
-result<void> uc8179::_enter_deep_sleep() {
-    if (auto r = _cmd(cmd_vcom_interval, border_float); !r) {
-        return r;
-    }
-    if (auto r = _cmd(cmd_power_off); !r) {
-        return r;
-    }
-    if (auto r = wait_busy(); !r) {
-        return r;
-    }
-    if (auto r = _cmd(cmd_deep_sleep, {0xA5}); !r) {
-        return r;
-    }
-    // BUSY is not meaningful while entering deep sleep. Give the controller
-    // time to power down.
-    idfxx::delay(100ms);
     return {};
 }
 

@@ -3,10 +3,10 @@ dependencies:
     version: "^1.2.1"
     override_path: ../../..
   cleishm/idfxx_epaper_uc8179:
-    version: "^3.0.2"
+    version: "^3.1.0"
     override_path: ../../../../../displays/idfxx_epaper_uc8179
   cleishm/idfxx_epaper:
-    version: "^2.1.1"
+    version: "^2.2.0"
     override_path: ../../../../../displays/idfxx_epaper
   cleishm/idfxx_jpeg:
     version: "^1.0.3"

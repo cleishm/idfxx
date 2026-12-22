@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <optional>
 #include <quanta/electro>
 #include <quanta/frequency>
 #include <span>
@@ -100,8 +101,19 @@ public:
         required<gpio> busy_gpio;
         /// Maximum time to wait for the BUSY line to release. Full refreshes
         /// of large panels take several seconds on some glasses and
-        /// temperatures.
+        /// temperatures. Set it longer than the
+        /// slowest refresh, because wake() resets the controller after this
+        /// time even if an update is still running.
         std::chrono::milliseconds busy_timeout{30'000};
+#ifdef CONFIG_ESP_EVENT_POST_FROM_ISR
+        /// Event loop to post @ref idfxx::epaper::refresh_done and
+        /// @ref idfxx::epaper::refresh_timeout on, or nullptr to post no
+        /// events. The loop must outlive the panel. The
+        /// GPIO ISR service must already be installed (see
+        /// @ref idfxx::epaper::panel::enable_refresh_events). Only available
+        /// when CONFIG_ESP_EVENT_POST_FROM_ISR is enabled in menuconfig.
+        event_loop* loop = nullptr;
+#endif
         /// How the border (the strip around the active area) is driven on
         /// full and fast refreshes. With @ref idfxx::epaper::border::white,
         /// the border flashes with each refresh, like a black-to-white
@@ -307,11 +319,12 @@ private:
     [[nodiscard]] result<void> _in_window(region r, Write&& write);
     [[nodiscard]] result<void> _clear_ram(bool include_old_plane);
     [[nodiscard]] result<void> _update();
-    [[nodiscard]] result<void> _enter_deep_sleep();
 
     // nullptr after move.
     esp_lcd_panel_io_handle_t _io_handle = nullptr;
-    waveform _waveform = waveform::full;
+    // The waveform that the controller is configured for. Empty after a failed
+    // configuration.
+    std::optional<waveform> _waveform;
     // PLL code for config::gray4_frame_rate (set by make()).
     uint8_t _gray_frame_rate_code = 0;
     // VDH/VDL code for config::gray4_source_voltage (set by make()).

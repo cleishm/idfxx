@@ -401,6 +401,90 @@ TEST_CASE("moved-from event_loop returns invalid_state", "[idfxx][event]") {
     TEST_ASSERT_FALSE(result);
 }
 
+#ifdef CONFIG_ESP_EVENT_POST_FROM_ISR
+// An event base that wraps an ESP-IDF event base variable, like the Wi-Fi and IP event bases.
+ESP_EVENT_DECLARE_BASE(RUNTIME_TEST_EVENT);
+enum class runtime_event_id { event_a };
+
+inline event_base<runtime_event_id> idfxx_get_event_base(runtime_event_id*) {
+    return event_base<runtime_event_id>{RUNTIME_TEST_EVENT};
+}
+
+static_assert(constant_event_base<test_event_id>);
+static_assert(!constant_event_base<runtime_event_id>);
+
+// post_from_isr accepts data of at most 4 bytes, the most that the loop copies from an ISR.
+template<typename DataType>
+concept isr_postable = requires(event_loop& loop, event<test_event_id, DataType> evt, DataType data) {
+    loop.post_from_isr(evt, data);
+};
+static_assert(isr_postable<test_event_data>);
+static_assert(!isr_postable<plain_data>);
+
+// post_from_isr accepts only events whose base is a compile-time constant.
+template<typename IdEnum>
+concept isr_postable_id =
+    requires(event_loop& loop, event<IdEnum> evt, event<IdEnum, test_event_data> data_evt, test_event_data data) {
+        loop.post_from_isr(evt);
+        loop.post_from_isr(data_evt, data);
+    };
+template<typename IdEnum>
+concept isr_postable_id_any = requires(event_loop& loop, event<IdEnum> evt) { loop.post_from_isr(evt); } ||
+    requires(event_loop& loop, event<IdEnum, test_event_data> evt, test_event_data data) { loop.post_from_isr(evt, data); };
+static_assert(isr_postable_id<test_event_id>);
+static_assert(!isr_postable_id_any<runtime_event_id>);
+
+// The ISR methods run here in task context, as the queue's ISR methods do in their tests.
+TEST_CASE("user_event_loop post_from_isr delivers events with and without data", "[idfxx][event]") {
+    auto loop = event_loop::make({.name = "test_loop"}).value();
+    std::atomic<int> counter{0};
+    std::atomic<int> received_value{0};
+
+    auto void_handle = loop.try_listener_add(test_void_event_b, [&counter]() { counter++; });
+    TEST_ASSERT_TRUE(void_handle);
+    auto data_handle = loop.try_listener_add(test_data_event, [&received_value](const test_event_data& data) {
+        received_value = data.value;
+    });
+    TEST_ASSERT_TRUE(data_handle);
+
+    TEST_ASSERT_TRUE(loop.post_from_isr(test_void_event_b).success);
+    TEST_ASSERT_TRUE(loop.post_from_isr(test_data_event, test_event_data{42}).success);
+    idfxx::delay(50ms);
+
+    TEST_ASSERT_EQUAL(1, counter.load());
+    TEST_ASSERT_EQUAL(42, received_value.load());
+}
+
+TEST_CASE("event_loop::system post_from_isr delivers events", "[idfxx][event]") {
+    TEST_ASSERT_TRUE(event_loop::try_create_system());
+    std::atomic<int> counter{0};
+
+    event_loop& sys = event_loop::system();
+    auto handle_result = sys.try_listener_add(test_void_event_b, [&counter]() { counter++; });
+    TEST_ASSERT_TRUE(handle_result);
+
+    TEST_ASSERT_TRUE(sys.post_from_isr(test_void_event_b).success);
+    idfxx::delay(50ms);
+
+    TEST_ASSERT_EQUAL(1, counter.load());
+
+    std::ignore = sys.try_listener_remove(handle_result.value());
+    std::ignore = event_loop::try_destroy_system();
+}
+
+TEST_CASE("user_event_loop post_from_isr on a full queue fails", "[idfxx][event]") {
+    auto loop = user_event_loop::make(1).value();
+    TEST_ASSERT_TRUE(loop.post_from_isr(test_void_event_b).success);
+    TEST_ASSERT_FALSE(loop.post_from_isr(test_void_event_c).success);
+}
+
+TEST_CASE("moved-from event_loop post_from_isr fails", "[idfxx][event]") {
+    auto loop = event_loop::make({.name = "test"}).value();
+    auto moved = std::move(loop);
+    TEST_ASSERT_FALSE(loop.post_from_isr(test_void_event_b).success);
+}
+#endif
+
 TEST_CASE("from_opaque_data prefers from_opaque over static_cast", "[idfxx][event]") {
     // trivially_copyable_with_from_opaque::from_opaque adds 1 to the value,
     // so if from_opaque is called the result differs from a plain static_cast

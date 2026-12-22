@@ -88,8 +88,19 @@ public:
         /// high while an operation is in progress.
         required<gpio> busy_gpio;
         /// Maximum time to wait for the BUSY line to release. Full refreshes
-        /// take several seconds on some panels and temperatures.
+        /// take several seconds on some panels and temperatures. Set it longer than the
+        /// slowest refresh, because wake() resets the controller after this
+        /// time even if an update is still running.
         std::chrono::milliseconds busy_timeout{15'000};
+#ifdef CONFIG_ESP_EVENT_POST_FROM_ISR
+        /// Event loop to post @ref idfxx::epaper::refresh_done and
+        /// @ref idfxx::epaper::refresh_timeout on, or nullptr to post no
+        /// events. The loop must outlive the panel. The
+        /// GPIO ISR service must already be installed (see
+        /// @ref idfxx::epaper::panel::enable_refresh_events). Only available
+        /// when CONFIG_ESP_EVENT_POST_FROM_ISR is enabled in menuconfig.
+        event_loop* loop = nullptr;
+#endif
         /// Mirror the image horizontally (reverses the source scan via the
         /// controller's address decrement mode). Verify on hardware: some
         /// modules wire the source outputs such that mirroring shifts the
@@ -221,12 +232,12 @@ private:
     [[nodiscard]] result<void> do_clear() override;
     [[nodiscard]] result<void> do_restore_baseline(const mono_framebuffer& fb) override;
     [[nodiscard]] result<void> do_refresh(refresh_mode mode) override;
+    [[nodiscard]] result<void> do_finish_refresh() override;
     [[nodiscard]] bool do_supports(enum color_mode mode) const noexcept override;
     [[nodiscard]] bool do_supports(refresh_mode mode) const noexcept override;
     [[nodiscard]] result<void> do_set_color_mode(enum color_mode mode) override;
     [[nodiscard]] result<void> do_sleep() override;
     [[nodiscard]] result<void> do_wake() override;
-    [[nodiscard]] result<void> do_wait(std::optional<std::chrono::milliseconds> timeout) override;
 
     // Command sequencing helpers (see src/ssd1680.cpp).
     [[nodiscard]] result<void> _cmd(uint8_t cmd);
@@ -243,24 +254,12 @@ private:
         std::span<const uint8_t> new_plane,
         std::span<const uint8_t> old_plane
     );
-    [[nodiscard]] result<void> _sync_old_plane();
-    [[nodiscard]] result<void>
-    _settle(std::optional<std::chrono::milliseconds> timeout = std::nullopt);
     [[nodiscard]] size_t _stride() const noexcept { return (width() + 7) / 8; }
 
     esp_lcd_panel_io_handle_t _io_handle = nullptr; // nullptr after move
     bool _mirror_x = false;
     bool _mirror_y = false;
 
-    /// Work that do_refresh leaves running, so that it can return while the
-    /// glass updates. _settle (called through do_wait) completes it before
-    /// the next controller command.
-    enum class pending : uint8_t {
-        none,      ///< Controller idle. Nothing deferred.
-        wait,      ///< An update is (or may be) running. Wait for BUSY.
-        wait_sync, ///< As `wait`, then re-arm the old-image plane for partial diffs.
-    };
-    pending _pending = pending::none;
     // Shadow of the last-written new-plane RAM bytes. It is re-sent to the
     // controller's old-image plane after each refresh, so that partial
     // updates diff against the frame that is actually on the glass.

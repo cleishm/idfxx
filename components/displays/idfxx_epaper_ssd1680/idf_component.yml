@@ -1,4 +1,4 @@
-version: "3.0.2"
+version: "3.1.0"
 description: "SSD1680 ePaper panel driver (up to 176x296, e.g. 2.13\" 122x250)"
 url: "https://github.com/cleishm/idfxx/tree/main/components/displays/idfxx_epaper_ssd1680"
 repository: "https://github.com/cleishm/idfxx.git"
@@ -10,7 +10,7 @@ dependencies:
     public: true
     override_path: ../../core/idfxx_core
   cleishm/idfxx_epaper:
-    version: "^2.1.1"
+    version: "^2.2.0"
     public: true
     override_path: ../../displays/idfxx_epaper
   cleishm/idfxx_gpio:

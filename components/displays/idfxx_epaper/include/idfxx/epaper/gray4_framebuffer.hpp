@@ -90,16 +90,19 @@ public:
      * @param height Height in pixels. Must be non-zero.
      *
      * @return The new gray4_framebuffer, or an error.
-     * @retval idfxx::errc::invalid_arg if @p width or @p height is zero.
+     * @retval idfxx::errc::invalid_arg if @p width or @p height is zero, or the size in bytes
+     *         does not fit in a `size_t`.
      */
     [[nodiscard]] static result<gray4_framebuffer> make(size_t width, size_t height) {
         if (width == 0 || height == 0) {
             return error(errc::invalid_arg);
         }
+        const size_t stride = width / 8 + (width % 8 != 0 ? 1 : 0);
+        if (height > SIZE_MAX / 2 / stride) {
+            return error(errc::invalid_arg);
+        }
         // Both planes live in one allocation: plane 0 first, then plane 1.
-        return gray4_framebuffer{
-            width, height, std::vector<uint8_t>(2 * ((width + 7) / 8) * height)
-        };
+        return gray4_framebuffer{width, height, std::vector<uint8_t>(2 * stride * height)};
     }
 
     /** @brief Returns the width in pixels. */

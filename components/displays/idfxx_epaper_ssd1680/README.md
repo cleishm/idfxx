@@ -28,6 +28,7 @@ SSD1680 ePaper panel driver (up to 176x296, e.g. 2.13" 122x250).
 - `idfxx_epaper` (abstract interface and framebuffers)
 - `idfxx_panel_io` (panel I/O transport)
 - `idfxx_gpio` (BUSY and reset lines)
+- `idfxx_event` (refresh events)
 - `idfxx_core` (error handling)
 
 ## Installation
@@ -126,7 +127,9 @@ Driver-specific API:
 - `ssd1680(panel_io&, config)` / `ssd1680::make(panel_io&, config)` — construction. Resets and
   initializes the controller.
 - `config` — `width`/`height` (default 122x250), `reset_gpio` (required for `wake`), `busy_gpio`
-  (required), `busy_timeout` (default 15 s), `mirror_x`/`mirror_y`.
+  (required), `busy_timeout` (default 15 s), `loop` (default `nullptr`: an event loop to post
+  `refresh_done` and `refresh_timeout` on, see `idfxx_epaper`'s Refresh events),
+  `mirror_x`/`mirror_y`.
 - `spi_io_config(cs, dc, pclk = 10 MHz)` — pre-filled `panel_io::spi_config` (mode 0, 8-bit
   command/parameter framing).
 
@@ -146,9 +149,10 @@ Using a moved-from driver object is undefined behavior.
 ## Important Notes
 
 - **BUSY is required.** The SSD1680 holds BUSY high for hundreds of milliseconds to seconds during
-  refreshes. `refresh` blocks until BUSY releases (with a tick-sleep poll, not a busy-spin).
-  `start_refresh` returns while the glass is still updating. The driver then waits for BUSY and
-  re-arms the old-image plane before the next controller command.
+  refreshes. `refresh` blocks until BUSY releases. The calling task sleeps while it waits. With a
+  `loop`, a GPIO interrupt wakes it. Without one, it reads BUSY once per tick. `start_refresh`
+  returns while the glass is still updating. The driver then waits for BUSY and re-arms the
+  old-image plane before the next controller command.
 - **Shadow frame memory**: the driver keeps a copy of the last-written frame in
   `(width + 7) / 8 * height` bytes of DRAM (~4 KB at 122x250). It uses this copy to refresh the
   controller's old-image plane after each update.

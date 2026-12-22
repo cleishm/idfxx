@@ -1,9 +1,9 @@
 dependencies:
   cleishm/idfxx_epaper_ssd1680:
-    version: "^3.0.2"
+    version: "^3.1.0"
     override_path: ../../..
   cleishm/idfxx_epaper:
-    version: "^2.1.1"
+    version: "^2.2.0"
     override_path: ../../../../../displays/idfxx_epaper
   cleishm/idfxx_spi:
     version: "^4.0.0"

@@ -93,14 +93,19 @@ public:
      * @param height Height in pixels. Must be non-zero.
      *
      * @return The new color6_framebuffer, or an error.
-     * @retval idfxx::errc::invalid_arg if @p width or @p height is zero.
+     * @retval idfxx::errc::invalid_arg if @p width or @p height is zero, or the size in bytes
+     *         does not fit in a `size_t`.
      */
     [[nodiscard]] static result<color6_framebuffer> make(size_t width, size_t height) {
         if (width == 0 || height == 0) {
             return error(errc::invalid_arg);
         }
+        const size_t stride = width / 2 + width % 2;
+        if (height > SIZE_MAX / stride) {
+            return error(errc::invalid_arg);
+        }
         return color6_framebuffer{
-            width, height, std::vector<uint8_t>(((width + 1) / 2) * height, _pair(color6::white))
+            width, height, std::vector<uint8_t>(stride * height, _pair(color6::white))
         };
     }
 

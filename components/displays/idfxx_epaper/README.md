@@ -13,6 +13,8 @@ Abstract ePaper panel interface, framebuffers, and shared types.
   visible yet. `refresh` drives the physical ink update and blocks until the panel's BUSY line
   releases. `start_refresh` instead returns an `idfxx::future`, so that the calling task can do
   other work while the glass updates.
+- Refresh events: a driver that is given an event loop posts `refresh_done` on it when a refresh
+  finishes. A GPIO interrupt on the BUSY line reports the end of the update.
 - Three refresh styles: `full` (highest quality, clears ghosting), `fast` (shortened full-screen
   waveform), and `partial` (flicker-free differential update of changed pixels only).
 - 4-level grayscale via `set_color_mode(color_mode::gray4)` and six-color (E Ink Spectra 6)
@@ -40,6 +42,8 @@ Abstract ePaper panel interface, framebuffers, and shared types.
 - ESP-IDF 5.5 or later
 - C++23 compiler
 - `idfxx_core` (error handling)
+- `idfxx_event` (refresh events)
+- `idfxx_timer` (refresh events)
 - `idfxx_gpio` (BUSY and reset lines)
 
 ## Installation
@@ -142,6 +146,64 @@ Some drivers keep a shadow frame: a copy of the frame in host memory, which they
 controller only in a refresh. On those panels, `write` and `clear` do not wait for an outstanding
 update, so the next frame can be written while the glass updates. A driver that does this says so
 in its README.
+
+### Refresh events
+
+A task that must not block, such as the task of an event loop, can listen for `refresh_done`
+instead of waiting on the future. Pass the loop in the driver's config. The panel then posts
+`refresh_done` on it when each refresh finishes, for `refresh` as well as `start_refresh`. The
+panel watches the BUSY line with a GPIO interrupt, so the GPIO ISR service must be installed first.
+
+A panel must not be used from two tasks at once. After a blocking `refresh`, the event can arrive
+before `refresh` returns, while the driver still completes the update. In this example, the loop's
+task makes every panel call after construction. It draws the next frame each time the previous
+refresh finishes:
+
+```cpp
+#include <idfxx/epaper/events>
+
+enum class app_event_id { frame_due };
+IDFXX_EVENT_DEFINE_BASE(app_events, app_event_id);
+inline constexpr idfxx::event<app_event_id> frame_due{app_event_id::frame_due};
+
+idfxx::gpio::install_isr_service();
+idfxx::event_loop loop({.name = "display", .stack_size = 4096});
+idfxx::epaper::ssd1680 display(io, {.busy_gpio = PIN_BUSY, .loop = &loop});
+
+auto show_next_frame = [&] {
+    draw_next_frame(fb);
+    display.write(fb);
+    display.start_refresh();    // returns at once, and refresh_done follows
+};
+
+// Declared after the panel, so that the listeners are removed before the panel is destroyed.
+idfxx::event_loop::unique_listener_handle on_due{loop.listener_add(frame_due, show_next_frame)};
+idfxx::event_loop::unique_listener_handle on_done{
+    loop.listener_add(idfxx::epaper::refresh_done, show_next_frame)
+};
+loop.post(frame_due);           // the first frame
+```
+
+The loop's default stack of 2048 bytes is too small for a listener that calls the panel. Set a
+larger `stack_size`, and add the stack that your drawing code needs.
+
+Remove the listeners that use a panel before you destroy the panel or assign another panel to it.
+Both can wait for a refresh that still runs, and an event can arrive during that wait.
+
+If the BUSY line does not release within the driver's `busy_timeout`, the panel posts
+`refresh_timeout` instead of `refresh_done`. The time starts when the refresh starts. No task needs
+to wait for the refresh. The usual cause is a fault, such as a disconnected panel. A refresh that
+has timed out posts nothing more, even if the line releases later. If the line is still busy, the
+next panel operation waits for it, and can report `errc::timeout`.
+
+The events carry no data. Panels that post to one loop therefore cannot be told apart. Give each
+panel its own loop if a listener must know which panel finished. A refresh that cannot start posts
+nothing. If the loop's queue is full when a refresh ends, the event is lost. The loop must outlive
+the panel.
+
+With `CONFIG_PM_ENABLE`, the panel keeps the chip out of automatic light sleep until the refresh
+finishes or times out, because the interrupt cannot fire in light sleep. If the application starts a
+light sleep itself and the line releases during it, the panel posts the event after the chip wakes.
 
 ### Grayscale
 
@@ -273,7 +335,7 @@ if (checked.crc() == read_expected_crc(connection)) {
 
 ### `idfxx::epaper::panel` (abstract)
 
-**Accessors:** `width`, `height`, `color_mode`, `asleep`.
+**Accessors:** `width`, `height`, `color_mode`, `asleep`, `usable`.
 
 **RAM upload:** `write(fb, x = 0, y = 0)` (overloaded for `mono_framebuffer`, `gray4_framebuffer`,
 and `color6_framebuffer`) uploads at a pixel offset.
@@ -294,6 +356,11 @@ against it instead of being promoted to full. Drivers without support report `er
 `start_refresh(mode = refresh_mode::full)` returns an `idfxx::future<void>` that completes when the
 update completes.
 
+**Refresh events:** `<idfxx/epaper/events>` declares the `epaper_events` event base and the
+`refresh_done` and `refresh_timeout` events. A driver posts one of them on the event loop in its
+config when a refresh ends. Driver authors enable this with the protected
+`enable_refresh_events(loop)`.
+
 **Color mode:** `set_color_mode(color_mode)` switches between `mono`, `gray4`, and `color6`
 operation. Every driver supports `mono`. `supports(color_mode)` reports whether a driver supports
 the others. `set_color_mode` rejects a mode that the driver doesn't support.
@@ -303,7 +370,9 @@ and fast refreshes (`border()` reports the current setting). `supports(border)` 
 the driver accepts.
 
 **Power:** `sleep` enters deep sleep (a no-op when already asleep). `wake` hardware-resets and
-re-initializes the controller.
+re-initializes the controller. If an update is still running after the driver's `busy_timeout`,
+`wake` resets the controller anyway, which recovers one that hangs. Set `busy_timeout` longer than
+the slowest refresh. If `wake` fails after the reset, the panel counts as asleep.
 
 Every method has a result-returning `try_*` form. The exception-throwing forms above are inline
 wrappers guarded by `CONFIG_COMPILER_CXX_EXCEPTIONS`.
@@ -329,8 +398,8 @@ the panel's `write` / `write_rows`.
 `try_write_inks(destination, source, options = {})` read a frame of inks from any
 `idfxx::byte_source` and write it to a `panel`, `mono_framebuffer`, `gray4_framebuffer`, or
 `color6_framebuffer`. `ink_options` holds the rectangle to fill (`x`, `y`, and optional `width` and
-`height`) and `band_rows`, the number of rows read at a time. More rows mean fewer panel writes and
-more memory.
+`height`) and `band_rows`, the number of rows held in memory at a time. More rows mean fewer panel
+writes and more memory.
 
 See `examples/inks_ee05` for a four-gray frame shown on the XIAO EE05.
 
@@ -353,14 +422,15 @@ The interface uses `idfxx::result<T>` and `idfxx::errc` from `idfxx_core`:
   invalid framebuffer dimensions, or a `restore_baseline` framebuffer that isn't panel-sized.
 - `errc::invalid_state` — writing or refreshing while asleep, writing a framebuffer that doesn't
   match the panel's color mode, restoring a baseline while asleep or outside `color_mode::mono`, or
-  waking a driver with no reset line configured.
+  waking a driver with no reset line configured. Also writing or refreshing after a color-mode
+  change that failed, until a color-mode change or `wake` succeeds.
 - `errc::not_supported` — `fast`/`partial` refresh in gray4 mode, `partial` in color6, a color mode
   the concrete driver doesn't support (`supports` returns false), or another capability it lacks.
 - `errc::timeout` — the panel's BUSY line did not release in time.
 
 `write_inks` checks everything it can before reading any byte from the source:
 
-- `errc::invalid_state` — the panel is asleep.
+- `errc::invalid_state` — the panel is not `usable()`, for example because it is asleep.
 - `errc::invalid_arg` — `band_rows` is zero, the rectangle's size is zero, or the rectangle goes
   past the destination's edge. A frame has a fixed number of bytes, so it is never clipped. The same
   error is returned for a left edge that isn't a multiple of the mode's `x_alignment`, or for a
@@ -381,9 +451,14 @@ Using a moved-from driver object is undefined behavior.
 - **Write, then refresh.** `write` only stages pixels in the controller's RAM. Nothing changes on
   the glass until `refresh`. This is inherent to ePaper, not a quirk of the API.
 - **Refresh blocks. start_refresh doesn't.** A full refresh takes seconds, depending on the
-  waveform. `refresh` sleeps the calling task in a poll loop on the BUSY line. It polls once per
-  RTOS tick, and does not busy-spin. `start_refresh` returns immediately, and the next panel
-  operation waits for the rest of the update.
+  waveform. `refresh` sleeps the calling task until the BUSY line releases. With refresh events
+  enabled, a GPIO interrupt wakes it. Otherwise it reads the line once per RTOS tick, and does not
+  busy-spin. `start_refresh` returns immediately, and the next panel operation waits for the rest of
+  the update.
+- **Refresh events need the GPIO ISR service.** Install it without `intr_flag::iram`. The panel's
+  interrupt handler is not in IRAM, so the driver reports `errc::not_supported` under an IRAM
+  service. The events also need `CONFIG_ESP_EVENT_POST_FROM_ISR` (on by default). Without it, the
+  drivers' configs have no `loop` field.
 - **Partial refreshes scan the whole panel.** `write` places data anywhere in RAM, and
   `refresh(partial)` updates all changed pixels across the whole panel without flashing. There is no
   region-limited refresh in this version of the interface.
@@ -437,9 +512,8 @@ Using a moved-from driver object is undefined behavior.
   framebuffer first, and then write the framebuffer to the panel. This uses a frame's memory.
 - **A row's padding is always written as white,** whatever value the frame contains, so a frame
   can't change a framebuffer's padding. A `color6` padding nibble must still be a valid value.
-- Drivers keep an internal shadow copy of the last-written frame to maintain the controller's
-  old-image plane for partial refreshes. Allow roughly one frame of heap per panel (see each
-  driver's README for exact numbers).
+- **Some drivers keep a copy of the frame.** Allow about one frame of heap for each panel whose
+  driver does. Each driver's README says whether it keeps one, and how large it is.
 
 ## License
 

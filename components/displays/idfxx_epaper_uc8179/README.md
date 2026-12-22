@@ -28,6 +28,7 @@ UC8179 ePaper panel driver (up to 800x600, e.g. 7.5" 800x480).
 - `idfxx_epaper` (abstract interface and framebuffers)
 - `idfxx_panel_io` (panel I/O transport)
 - `idfxx_gpio` (BUSY and reset lines)
+- `idfxx_event` (refresh events)
 - `idfxx_core` (error handling)
 
 ## Installation
@@ -145,6 +146,9 @@ Driver-specific surface:
   - `reset_gpio`: required for `wake`, strongly recommended in general.
   - `busy_gpio`: required.
   - `busy_timeout`: default 30 s.
+  - `loop`: an event loop to post `refresh_done` on when a refresh finishes, or `refresh_timeout`
+    when it does not finish within `busy_timeout`. Default `nullptr` (no events). Needs the GPIO ISR
+    service (see `idfxx_epaper`'s Refresh events).
   - `border`: default `border::white`. All three values are supported. Can be changed later with
     `set_border`.
   - `gray4_frame_rate` / `gray4_source_voltage`: the grayscale operating point, default 20 Hz at
@@ -169,9 +173,10 @@ Using a moved-from driver object is undefined behavior.
 ## Important Notes
 
 - **BUSY is required.** The UC8179 holds BUSY low (active low, unlike the SSD1680) for several
-  seconds during full refreshes of the 7.5" glass. `refresh` blocks on it (with a tick-sleep poll,
-  not a busy-spin). `start_refresh` returns while the glass is still updating. The driver then waits
-  for BUSY before the next controller command.
+  seconds during full refreshes of the 7.5" glass. `refresh` blocks on it. The calling task sleeps
+  while it waits. With a `loop`, a GPIO interrupt wakes it. Without one, it reads BUSY once per
+  tick. `start_refresh` returns while the glass is still updating. The driver then waits for BUSY
+  before the next controller command.
 - **Memory**: a full-frame `mono_framebuffer` at 800x480 is 48 KB and a `gray4_framebuffer` is 96
   KB, all DRAM. Grayscale writes additionally stage each plane through a transient buffer of up to
   48 KB (the controller's gray bit sense is inverted from the canonical encoding).

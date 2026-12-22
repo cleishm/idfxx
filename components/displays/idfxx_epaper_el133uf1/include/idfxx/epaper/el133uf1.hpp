@@ -23,7 +23,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
-#include <optional>
 #include <quanta/frequency>
 #include <span>
 #include <utility>
@@ -190,8 +189,19 @@ public:
         /// writes.
         quanta::frequency::hertz pclk{10'000'000};
         /// Maximum time to wait for the BUSY line to release. A full
-        /// six-color refresh takes 25-30 seconds, longer when cold.
+        /// six-color refresh takes 25-30 seconds, longer when cold. Set it longer than the
+        /// slowest refresh, because wake() resets the controller after this
+        /// time even if an update is still running.
         std::chrono::milliseconds busy_timeout{60'000};
+#ifdef CONFIG_ESP_EVENT_POST_FROM_ISR
+        /// Event loop to post @ref idfxx::epaper::refresh_done and
+        /// @ref idfxx::epaper::refresh_timeout on, or nullptr to post no
+        /// events. The loop must outlive the panel. The
+        /// GPIO ISR service must already be installed (see
+        /// @ref idfxx::epaper::panel::enable_refresh_events). Only available
+        /// when CONFIG_ESP_EVENT_POST_FROM_ISR is enabled in menuconfig.
+        event_loop* loop = nullptr;
+#endif
         /// Image quality that @ref refresh_mode::fast refreshes run at,
         /// unless a refresh is given its own (see
         /// @ref try_refresh(fast_quality)). Full refreshes always run at the
@@ -348,7 +358,7 @@ public:
      * @throws std::system_error on failure to start the update, including
      *         `errc::invalid_state` if the panel is asleep.
      */
-    [[nodiscard]] idfxx::future<void> start_refresh(fast_quality quality) {
+    idfxx::future<void> start_refresh(fast_quality quality) {
         return unwrap(try_start_refresh(quality));
     }
 #endif
@@ -426,12 +436,12 @@ private:
     ) override;
     [[nodiscard]] result<void> do_clear() override;
     [[nodiscard]] result<void> do_refresh(refresh_mode mode) override;
+    [[nodiscard]] result<void> do_finish_refresh() override;
     [[nodiscard]] bool do_supports(enum color_mode mode) const noexcept override;
     [[nodiscard]] bool do_supports(refresh_mode mode) const noexcept override;
     [[nodiscard]] result<void> do_set_color_mode(enum color_mode mode) override;
     [[nodiscard]] result<void> do_sleep() override;
     [[nodiscard]] result<void> do_wake() override;
-    [[nodiscard]] result<void> do_wait(std::optional<std::chrono::milliseconds> timeout) override;
     [[nodiscard]] bool do_has_shadow_frame() const noexcept override;
 
     // Command sequencing helpers (see src/el133uf1.cpp).
@@ -442,10 +452,6 @@ private:
     [[nodiscard]] result<void> _confirm_presence();
     [[nodiscard]] result<void> _init();
     [[nodiscard]] result<void> _upload();
-    [[nodiscard]] result<void>
-    _settle(std::optional<std::chrono::milliseconds> timeout = std::nullopt);
-    [[nodiscard]] result<void> _settle_if_finished();
-    [[nodiscard]] result<void> _enter_deep_sleep();
 
     // Shadow-frame addressing: each controller's plane is native_height
     // rows of native_width / 4 bytes (600 pixels at two per byte).
@@ -472,19 +478,6 @@ private:
     // capped at the bus's maximum transaction length). Shadow-plane chunks
     // are copied here out of PSRAM before each transmit.
     std::vector<uint8_t, dma_allocator<uint8_t>> _chunk;
-
-    /// Work that do_refresh leaves running, so that it can return while the
-    /// glass updates. _settle (called through do_wait) completes it before
-    /// the next controller command. Writes and clears do not wait, but
-    /// complete it through _settle_if_finished once the update is done.
-    enum class pending : uint8_t {
-        /// Controllers idle. Nothing deferred.
-        none,
-        /// The drive rails are up, and an update may be running. Wait for BUSY, then power the
-        /// rails off.
-        power_off,
-    };
-    pending _pending = pending::none;
 
     // Host-side copy of the frame in the controllers' upload format: two
     // contiguous per-controller planes (plane 0 = master, plane 1 = slave),

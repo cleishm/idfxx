@@ -170,11 +170,23 @@ result<ssd1680> ssd1680::make(idfxx::panel_io& panel_io, ssd1680::config cfg) {
     std::vector<uint8_t, dram_allocator<uint8_t>> shadow(stride * cfg.height, 0xFF);
 
     ssd1680 display(panel_io, cfg, std::move(shadow));
+    // An update that started before an ESP32 reboot can still be running. End
+    // it before any other step that can fail, because a failure puts the
+    // controller to sleep.
     if (cfg.reset_gpio.is_connected()) {
         if (auto r = display.hardware_reset(); !r) {
             return error(r.error());
         }
+    } else if (auto r = display.wait_busy(); !r) {
+        return error(r.error());
     }
+#ifdef CONFIG_ESP_EVENT_POST_FROM_ISR
+    if (cfg.loop != nullptr) {
+        if (auto r = display.enable_refresh_events(*cfg.loop); !r) {
+            return error(r.error());
+        }
+    }
+#endif
     if (auto r = display._init(); !r) {
         return error(r.error());
     }
@@ -191,33 +203,25 @@ ssd1680::ssd1680(ssd1680&& other) noexcept
     , _io_handle(std::exchange(other._io_handle, nullptr))
     , _mirror_x(other._mirror_x)
     , _mirror_y(other._mirror_y)
-    , _pending(std::exchange(other._pending, pending::none))
     , _shadow(std::move(other._shadow)) {}
 
 ssd1680& ssd1680::operator=(ssd1680&& other) noexcept {
     if (this != &other) {
-        if (_io_handle != nullptr && !asleep()) {
-            std::ignore = _settle();
-            std::ignore = _cmd(cmd_deep_sleep, {0x01});
+        if (_io_handle != nullptr) {
+            shut_down();
         }
         panel::operator=(std::move(other));
         _io_handle = std::exchange(other._io_handle, nullptr);
         _mirror_x = other._mirror_x;
         _mirror_y = other._mirror_y;
-        _pending = std::exchange(other._pending, pending::none);
         _shadow = std::move(other._shadow);
     }
     return *this;
 }
 
 ssd1680::~ssd1680() {
-    // Leaving the controller active degrades the glass. Put it into deep
-    // sleep unless the caller already did. A refresh that is still running
-    // finishes first, because deep sleep during a waveform also stresses the
-    // glass.
-    if (_io_handle != nullptr && !asleep()) {
-        std::ignore = _settle();
-        std::ignore = _cmd(cmd_deep_sleep, {0x01});
+    if (_io_handle != nullptr) {
+        shut_down();
     }
 }
 
@@ -302,8 +306,8 @@ result<void> ssd1680::do_restore_baseline(const mono_framebuffer& fb) {
     // The frame on the glass becomes the shadow frame. It is then written to
     // both RAM planes. A partial refresh diffs the new-image plane against
     // the old-image plane. Identical planes also avoid the plane swap
-    // described in do_refresh. Afterward, _settle keeps the old-image plane
-    // current from the shadow frame. The shadow frame is updated first and
+    // described in do_refresh. Afterward, do_finish_refresh keeps the old-image
+    // plane current from the shadow frame. The shadow frame is updated first and
     // is also the (DRAM) transfer source. A later full refresh therefore
     // re-sends the intended frame even if this upload fails. The framebuffer
     // is panel-sized, so its stride matches _stride().
@@ -324,7 +328,8 @@ result<void> ssd1680::do_refresh(refresh_mode mode) {
         if (auto r = _cmd(cmd_master_activate); !r) {
             return r;
         }
-        _pending = pending::wait;
+        // Give the controller time to assert BUSY before anything reads it.
+        idfxx::delay(10ms);
         return {};
     }
 
@@ -387,11 +392,29 @@ result<void> ssd1680::do_refresh(refresh_mode mode) {
     if (auto r = _cmd(cmd_master_activate); !r) {
         return r;
     }
-    // Return while the glass is still updating. _settle (called through
-    // do_wait) waits for BUSY and re-arms the old-image plane before the next
-    // controller command.
-    _pending = pending::wait_sync;
+    // Give the controller time to assert BUSY before anything reads it.
+    // Then return while the glass is still updating. do_finish_refresh re-arms
+    // the old-image plane before the next controller command.
+    idfxx::delay(10ms);
     return {};
+}
+
+result<void> ssd1680::do_finish_refresh() {
+    if (_io_handle == nullptr) {
+        return error(errc::invalid_state);
+    }
+    if (color_mode() == color_mode::gray4) {
+        return {};
+    }
+    // Re-send the frame just displayed to the old-image plane, so that the
+    // next partial refresh diffs against what is actually on the glass.
+    if (auto r = _set_ram_window({0, 0, width(), height()}); !r) {
+        return r;
+    }
+    if (auto r = _stream(cmd_write_ram_old, _shadow); !r) {
+        return r;
+    }
+    return _drain();
 }
 
 bool ssd1680::do_supports(enum color_mode mode) const noexcept {
@@ -446,26 +469,12 @@ result<void> ssd1680::do_wake() {
         return error(errc::invalid_state);
     }
     if (auto r = hardware_reset(); !r) {
-        // A failed reset leaves the controller as it was, so any pending
-        // work still applies.
         return r;
     }
-    // The reset discarded any update that do_refresh left running.
-    _pending = pending::none;
     if (color_mode() == color_mode::gray4) {
         return _init_gray();
     }
     return _init();
-}
-
-result<void> ssd1680::do_wait(std::optional<std::chrono::milliseconds> timeout) {
-    if (_io_handle == nullptr) {
-        return error(errc::invalid_state);
-    }
-    if (_pending == pending::none) {
-        return wait_busy(timeout);
-    }
-    return _settle(timeout);
 }
 
 // =============================================================================
@@ -646,43 +655,6 @@ result<void> ssd1680::_write_planes(
         return r;
     }
     return _drain();
-}
-
-result<void> ssd1680::_sync_old_plane() {
-    // Re-send the frame just displayed to the old-image plane, so that the
-    // next partial refresh diffs against what is actually on the glass.
-    if (auto r = _set_ram_window({0, 0, width(), height()}); !r) {
-        return r;
-    }
-    if (auto r = _stream(cmd_write_ram_old, _shadow); !r) {
-        return r;
-    }
-    return _drain();
-}
-
-result<void> ssd1680::_settle(std::optional<std::chrono::milliseconds> timeout) {
-    // Completes the update that do_refresh left running. It waits for BUSY to
-    // release. After a monochrome refresh (any mode, not gray4), it then
-    // re-arms the old-image plane.
-    // The base class calls this (through do_wait) before every controller
-    // hook. A running refresh therefore delays the *next* operation instead
-    // of blocking the caller of refresh. The destructor and move-assignment
-    // call it directly. On failure, the work stays pending for the next
-    // attempt. After a timeout, the wait repeats. After a failed re-arm, the
-    // controller is idle, so only the re-arm does any work on the next attempt.
-    if (_pending == pending::none) {
-        return {};
-    }
-    if (auto r = wait_busy(timeout); !r) {
-        return r;
-    }
-    if (_pending == pending::wait_sync) {
-        if (auto r = _sync_old_plane(); !r) {
-            return r;
-        }
-    }
-    _pending = pending::none;
-    return {};
 }
 
 } // namespace idfxx::epaper

@@ -88,7 +88,7 @@ class event_base;
  * IDFXX_EVENT_DEFINE_BASE(my_events, my_event_id);
  *
  * // Use with ESP-IDF event categories
- * inline constexpr event_base<wifi_event_t> wifi{WIFI_EVENT};
+ * inline const event_base<wifi_event_t> wifi{WIFI_EVENT};
  * @endcode
  */
 template<typename IdEnum>
@@ -111,8 +111,8 @@ public:
      *
      * @code
      * // Wrap ESP-IDF system events - use constructor directly
-     * inline constexpr event_base<wifi_event_t> wifi{WIFI_EVENT};
-     * inline constexpr event_base<ip_event_t> ip{IP_EVENT};
+     * inline const event_base<wifi_event_t> wifi{WIFI_EVENT};
+     * inline const event_base<ip_event_t> ip{IP_EVENT};
      *
      * // Define custom event bases - use the macro instead
      * enum class my_event_id { started, stopped };
@@ -218,6 +218,25 @@ constexpr event_base<IdEnum> event_base_lookup() {
     return idfxx_get_event_base(static_cast<IdEnum*>(nullptr));
 }
 
+/// @endcond
+
+/**
+ * @headerfile <idfxx/event>
+ * @brief Concept for event ID enums whose event base is a compile-time constant.
+ *
+ * Only events with such a base can be posted from an ISR (see
+ * event_loop::post_from_isr()). A base from IDFXX_EVENT_DEFINE_BASE is a
+ * compile-time constant. A base that wraps an ESP-IDF event base variable, such
+ * as `WIFI_EVENT` or `IP_EVENT`, is not.
+ *
+ * @tparam IdEnum The event ID enum type.
+ */
+template<typename IdEnum>
+concept constant_event_base =
+    requires { typename std::bool_constant<(event_base_lookup<IdEnum>().idf_base() != nullptr)>; };
+
+/// @cond INTERNAL
+
 /**
  * @brief Reconstructs a value of type T from a type-erased pointer.
  *
@@ -287,7 +306,9 @@ class user_event_loop;
  * @headerfile <idfxx/event>
  * @brief Base class for event loops.
  *
- * Provides listener registration and event posting operations. This type
+ * Provides listener registration and event posting operations. The
+ * compiler inlines each `*_from_isr` method into its caller. In an
+ * `IRAM_ATTR` ISR, the method's code is in IRAM. This type
  * is non-copyable and move-only. A moved-from object must not be used: any
  * operation other than destruction or assignment is undefined behavior.
  *
@@ -714,6 +735,105 @@ public:
         );
     }
 
+#ifdef CONFIG_ESP_EVENT_POST_FROM_ISR
+    // =========================================================================
+    // ISR operations
+    // =========================================================================
+
+    /**
+     * @headerfile <idfxx/event>
+     * @brief Result of posting an event from ISR context.
+     */
+    struct isr_post_result {
+        bool success; ///< true if the event was added to the loop's queue.
+        bool yield;   ///< true if a context switch should be requested.
+    };
+
+    /**
+     * @brief Posts an event without data from ISR context.
+     *
+     * A task can also call this inside a critical section, where
+     * @ref try_post is not allowed. The task then calls idfxx::yield() after
+     * the critical section if the yield field is true.
+     *
+     * The post does not wait. It fails if the loop's queue is full.
+     *
+     * The event's base must be a compile-time constant, such as a base from
+     * IDFXX_EVENT_DEFINE_BASE. Events of the ESP-IDF bases, such as Wi-Fi and
+     * IP events, cannot be posted from an ISR.
+     *
+     * @tparam IdEnum The event ID enum type (must satisfy constant_event_base).
+     * @param evt The event to post.
+     * @return Result containing success status and whether a context switch
+     *         should be requested.
+     *
+     * @note Only available when CONFIG_ESP_EVENT_POST_FROM_ISR is enabled in menuconfig.
+     * @note Pass the yield field to idfxx::yield_from_isr() to perform the
+     *       context switch if needed.
+     * @note An ISR installed with `intr_flag::iram` can call this only when
+     *       CONFIG_ESP_EVENT_POST_FROM_IRAM_ISR is enabled.
+     *
+     * @code
+     * void IRAM_ATTR my_isr() {
+     *     auto [success, yield] = loop->post_from_isr(started);
+     *     idfxx::yield_from_isr(yield);
+     * }
+     * @endcode
+     */
+    template<typename IdEnum>
+        requires constant_event_base<IdEnum>
+    [[nodiscard, gnu::always_inline]] isr_post_result post_from_isr(event<IdEnum> evt) noexcept {
+        // As a constant, the base needs no call into flash, even in a build
+        // that does not inline the lookup.
+        constexpr esp_event_base_t base = event_base_lookup<IdEnum>().idf_base();
+        return _post_from_isr(base, static_cast<int32_t>(evt.id), nullptr, 0);
+    }
+
+    /**
+     * @brief Posts an event with data from ISR context.
+     *
+     * A task can also call this inside a critical section, where
+     * @ref try_post is not allowed. The task then calls idfxx::yield() after
+     * the critical section if the yield field is true.
+     *
+     * The post does not wait. It fails if the loop's queue is full. The loop
+     * copies at most 4 bytes of data from an ISR, so the data type must not
+     * be larger.
+     *
+     * The event's base must be a compile-time constant, such as a base from
+     * IDFXX_EVENT_DEFINE_BASE. Events of the ESP-IDF bases, such as Wi-Fi and
+     * IP events, cannot be posted from an ISR.
+     *
+     * @tparam IdEnum The event ID enum type (must satisfy constant_event_base).
+     * @tparam DataType The event data type (must satisfy event_data, at most
+     *                  4 bytes).
+     * @param evt The event to post.
+     * @param data The event data.
+     * @return Result containing success status and whether a context switch
+     *         should be requested.
+     *
+     * @note Only available when CONFIG_ESP_EVENT_POST_FROM_ISR is enabled in menuconfig.
+     * @note Pass the yield field to idfxx::yield_from_isr() to perform the
+     *       context switch if needed.
+     * @note An ISR installed with `intr_flag::iram` can call this only when
+     *       CONFIG_ESP_EVENT_POST_FROM_IRAM_ISR is enabled.
+     *
+     * @code
+     * void IRAM_ATTR my_isr() {
+     *     auto [success, yield] = loop->post_from_isr(level_changed, uint8_t{1});
+     *     idfxx::yield_from_isr(yield);
+     * }
+     * @endcode
+     */
+    template<typename IdEnum, typename DataType>
+        requires constant_event_base<IdEnum> && event_data<DataType> && (sizeof(DataType) <= 4)
+    [[nodiscard, gnu::always_inline]] isr_post_result
+    post_from_isr(event<IdEnum, DataType> evt, const DataType& data) noexcept {
+        constexpr esp_event_base_t base = event_base_lookup<IdEnum>().idf_base();
+        return _post_from_isr(base, static_cast<int32_t>(evt.id), &data, sizeof(data));
+    }
+#endif
+
     /**
      * @brief Returns the underlying ESP-IDF event loop handle.
      * @return The esp_event_loop_handle_t, or nullptr for the system loop.
@@ -769,6 +889,20 @@ private:
     void _delete() noexcept;
     result<void>
     _post(esp_event_base_t base, int32_t id, const void* data, size_t size, TickType_t ticks);
+
+#ifdef CONFIG_ESP_EVENT_POST_FROM_ISR
+    [[gnu::always_inline]] isr_post_result
+    _post_from_isr(esp_event_base_t base, int32_t id, const void* data, size_t size) noexcept {
+        BaseType_t woken = pdFALSE;
+        esp_err_t err = ESP_ERR_INVALID_STATE;
+        if (_system) {
+            err = esp_event_isr_post(base, id, data, size, &woken);
+        } else if (_handle != nullptr) {
+            err = esp_event_isr_post_to(_handle, base, id, data, size, &woken);
+        }
+        return {err == ESP_OK, woken == pdTRUE};
+    }
+#endif
 
     // Repeats _post() until it succeeds, fails with an error other than a timeout, or the timeout
     // has passed. Returns the result of the last attempt. A post that fails with a timeout posts

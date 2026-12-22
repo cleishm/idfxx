@@ -155,3 +155,32 @@ TEST_CASE("el133uf1 accepts full and fast refreshes, not partial", "[idfxx][epap
     TEST_ASSERT_FALSE(partial.has_value());
     TEST_ASSERT_EQUAL(std::to_underlying(idfxx::errc::not_supported), partial.error().value());
 }
+
+#ifdef CONFIG_ESP_EVENT_POST_FROM_ISR
+// The failure destroys a display that has not been initialized. This allocates the PSRAM shadow
+// frame, so it runs on hardware only.
+TEST_CASE("el133uf1 with a loop reports a missing GPIO ISR service", "[idfxx][epaper][el133uf1][hw]") {
+    idfxx::spi::bus_config bus_cfg{};
+    bus_cfg.mosi = idfxx::gpio_11;
+    bus_cfg.sclk = idfxx::gpio_12;
+    auto& bus = hold_bus(idfxx::spi::master_bus::make(
+        idfxx::spi::host_device::spi2, idfxx::spi::dma_chan::ch_auto, bus_cfg
+    ));
+    TEST_ASSERT_TRUE(bus.has_value());
+
+    idfxx::gpio busy = idfxx::gpio_7;
+    TEST_ASSERT_TRUE(busy.try_set_pull_mode(idfxx::gpio::pull_mode::pullup).has_value());
+
+    auto loop = idfxx::event_loop::make({.name = "epaper_events"});
+    TEST_ASSERT_TRUE(loop.has_value());
+    auto& display = held_display().emplace(el133uf1::make(*bus, {
+        .master_cs_gpio = idfxx::gpio_10,
+        .slave_cs_gpio = idfxx::gpio_9,
+        .dc_gpio = idfxx::gpio_8,
+        .busy_gpio = busy,
+        .loop = &*loop,
+    }));
+    TEST_ASSERT_FALSE(display.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(idfxx::errc::invalid_state), display.error().value());
+}
+#endif
