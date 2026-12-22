@@ -228,6 +228,11 @@ Available events: `sta_got_ip4`, `sta_lost_ip4`, `ap_sta_ip4_assigned`, `got_ip6
   `get_default()` or `find_by_key()`, does not manage the handle's lifetime. The underlying
   interface must outlive it. Only an owning interface can set a DHCP server captive-portal URI.
   `interface` is non-copyable and move-only.
+- **Close sockets before you destroy an owning interface.** Also close connections, and stop the
+  services that use the interface, such as mDNS and HTTP servers. A socket can hold unread packets
+  that were received on the interface. If a packet is freed after the interface is destroyed, for
+  example when the socket is closed, the device can crash. C++ destroys local objects in the reverse
+  order of their declaration, so declare the interface before the sockets that use it.
 - **Prerequisites**: Create the system event loop before using netif functions. Call `init()` before
   creating any network interfaces.
 - **IP Address Byte Order**: `ipv4_addr` stores addresses in network byte order.

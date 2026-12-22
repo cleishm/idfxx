@@ -486,6 +486,21 @@ public:
      */
     static interface wrap(esp_netif_t* handle);
 
+    // From v6.2, ESP-IDF frees a received packet without the esp_netif_t (espressif/esp-idf#18968).
+    // The rule below must stay also with that minimum version while the Wi-Fi driver, as reported
+    // in the same issue, cannot free a packet after the driver is stopped.
+
+    /**
+     * @brief Destroys the interface.
+     *
+     * An owning interface stops any running DHCP client or server and destroys its handle. A
+     * non-owning interface leaves the handle as it is.
+     *
+     * Before you destroy an owning interface, close every socket and connection that can hold a
+     * packet that was received on it. Unread data in a socket is such a packet. Also stop the
+     * services that use the interface, such as mDNS and HTTP servers. If a packet is freed after
+     * the interface is destroyed, for example when a socket is closed, the device can crash.
+     */
     ~interface();
 
     interface(const interface&) = delete;
@@ -507,6 +522,9 @@ public:
 
     /**
      * @brief Move assigns an interface, transferring ownership state.
+     *
+     * Destroys the interface that this object owned before. The same rules apply as for the
+     * destructor.
      *
      * @param other The interface to move from. Left in a moved-from state.
      * @return Reference to this.
