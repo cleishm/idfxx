@@ -208,20 +208,23 @@ API):
   `ext1_mode::any_low`. Only the matching enumerator compiles for a given target. Portable code
   selects it under `#if CONFIG_IDF_TARGET_ESP32`, so that it does not silently get all-low where
   any-low was intended.
-- **EXT0 and EXT1 wake-ups set the internal pulls of their pins.** By default, arming pulls each pin
-  toward its idle level: up when a low level triggers the wake, and down when a high level triggers
-  it. Pass `idfxx::gpio::pull_mode::floating` to leave the pins without a pull, for example when an
-  external circuit drives them both high and low. The pulls that arming sets replace the
-  reset-default pulls of the chip. On the ESP32-S3, these are a pull-down on GPIO0, 2, 4 and 5, and
-  a pull-up on GPIO1, 3 and 6. On the original ESP32 and the ESP32-H2, arming sets the same pulls
-  that `idfxx::gpio` sets. As a result, arming replaces a pull that was set through `idfxx::gpio`.
+- **EXT0 and EXT1 wake-ups set the internal pulls of their pins while sleeping.** By default, each
+  pin is pulled toward its idle level: up when a low level triggers the wake, and down when a high
+  level triggers it. Pass `idfxx::gpio::pull_mode::floating` to leave the pins without a pull, for
+  example when an external circuit drives them both high and low. The pull needs time to change the
+  level of a pin that has a capacitor. For such a pin, also set the pull through `idfxx::gpio`, so
+  that the pin is at its idle level before sleep starts.
 - **Some pins have no internal pulls.** On the original ESP32, GPIO34 to GPIO39 have none. By
-  default, arming leaves these pins without a pull. Arming with an explicit pull other than
+  default, these pins have no pull while sleeping. Arming with an explicit pull other than
   `floating` on such a pin fails with `errc::invalid_arg`.
-- **EXT0 and EXT1 pins are released from their hold.** While sleeping, the chip can hold the state
-  of EXT1 pins. Arming an `ext0_wake` or an `ext1_wake` releases the hold of its pins before it sets
-  the pulls. When a light-sleep call
-  disarms an `ext1_wake` on return, it also releases the hold. The pulls stay set.
+- **EXT0 and EXT1 pins are digital GPIOs again after a light-sleep call.** While sleeping, the chip
+  uses these pins through its RTC IO and can hold their state. When a light-sleep call returns, the
+  pins are not held, they have the pulls from before the call, and their digital interrupts work
+  again. This also applies to sources that `enable_wakeup` armed. An edge interrupt of a pin can run
+  at that time.
+- **Automatic light sleep (`CONFIG_PM_ENABLE`) does not set the pulls of EXT0 and EXT1 pins.** After
+  it, the digital interrupts of the pins do not work until the next light-sleep call returns or the
+  source is disarmed.
 - **A short light-sleep timer can fail in two ways.** When the duration, minus the estimated time
   to enter and leave sleep, is shorter than the chip's minimum sleep time, the call fails with
   `errc::invalid_arg`. When the estimate is too low, the timer expires before sleep is entered, and

@@ -121,22 +121,25 @@ struct gpio_wake {
  * Works in both light and deep sleep. The RTC peripherals are kept powered
  * while sleeping. Reported as @ref wakeup_source::ext0.
  *
- * @note Arming the source sets the internal pulls of the pin. By default, the
+ * @note The internal pulls of the pin are set for each sleep. By default, the
  *       pin is pulled toward its idle level: pulled up when a low level
  *       triggers the wake, and pulled down when a high level triggers it. Set
- *       `pull` to `idfxx::gpio::pull_mode::floating` to leave the pin without
- *       a pull, for example when an external circuit drives it both high and
- *       low.
- * @note The pulls that arming sets replace the reset-default pulls of the
- *       chip. On the ESP32-S3, these are a pull-down on GPIO0, 2, 4 and 5, and
- *       a pull-up on GPIO1, 3 and 6. On the original ESP32, arming sets the
- *       same pulls that `idfxx::gpio` sets. As a result, arming replaces a pull
- *       that was set through `idfxx::gpio`.
+ *       `pull` to `idfxx::gpio::pull_mode::floating` to leave the pin without a
+ *       pull, for example when an external circuit drives it both high and low.
+ * @note The pull needs time to change the level of a pin that has a capacitor.
+ *       For such a pin, also set the pull through `idfxx::gpio`, so that the pin
+ *       is at its idle level before sleep starts.
+ * @note When a light-sleep call returns, the pin is a digital GPIO again,
+ *       with the pulls from before the call. This also applies to a source that
+ *       `enable_wakeup()` armed. An edge interrupt of the pin can run at that
+ *       time.
+ * @note An automatic light sleep (`CONFIG_PM_ENABLE`) does not set these pulls.
+ *       After it, the digital interrupts of the pin do not work until the next
+ *       light-sleep call returns or the source is disarmed.
  * @note Some pins have no internal pulls (GPIO34 to GPIO39 on the original
- *       ESP32). By default, arming leaves these pins without a pull. Arming
+ *       ESP32). By default, these pins have no pull while sleeping. Arming
  *       with an explicit pull other than `floating` on such a pin fails.
- * @note Arming the source releases the hold of the pin before it sets the
- *       pulls.
+ * @note Arming the source releases the hold of the pin.
  * @note Only available on chips with EXT0 wake-up support (`SOC_PM_SUPPORT_EXT0_WAKEUP`).
  */
 struct ext0_wake {
@@ -200,23 +203,26 @@ enum class ext1_mode : int {
  * Works in both light and deep sleep. Reported as @ref wakeup_source::ext1.
  * The triggering pins are available from @ref ext1_wakeup_status.
  *
- * @note Arming the source sets the internal pulls of the pins. By default, the
+ * @note The internal pulls of the pins are set for each sleep. By default, the
  *       pins are pulled toward their idle level: pulled up when a low level
  *       triggers the wake, and pulled down when a high level triggers it. Pass
  *       `idfxx::gpio::pull_mode::floating` to leave the pins without a pull,
  *       for example when an external circuit drives them both high and low.
- * @note The pulls that arming sets replace the reset-default pulls of the
- *       chip. On the ESP32-S3, these are a pull-down on GPIO0, 2, 4 and 5, and
- *       a pull-up on GPIO1, 3 and 6. On the original ESP32 and the ESP32-H2,
- *       arming sets the same pulls that `idfxx::gpio` sets. As a result,
- *       arming replaces a pull that was set through `idfxx::gpio`.
+ * @note The pull needs time to change the level of a pin that has a capacitor.
+ *       For such a pin, also set the pull through `idfxx::gpio`, so that the pin
+ *       is at its idle level before sleep starts.
+ * @note When a light-sleep call returns, the pins are digital GPIOs again,
+ *       with the pulls from before the call. This also applies to a source that
+ *       `enable_wakeup()` armed. An edge interrupt of a pin can run at that
+ *       time.
+ * @note An automatic light sleep (`CONFIG_PM_ENABLE`) does not set these pulls.
+ *       After it, the digital interrupts of the pins do not work until the next
+ *       light-sleep call returns or the source is disarmed.
  * @note Some pins have no internal pulls (GPIO34 to GPIO39 on the original
- *       ESP32). By default, arming leaves these pins without a pull. Arming
+ *       ESP32). By default, these pins have no pull while sleeping. Arming
  *       with an explicit pull other than `floating` on such a pin fails.
  * @note While sleeping, the chip can hold the state of the pins. Arming the
- *       source releases that hold before it sets the pulls. When a light-sleep
- *       call disarms the source on return, it also releases the hold. The
- *       pulls stay set.
+ *       source releases the hold, and so does the return of a light-sleep call.
  * @note Only available on chips with EXT1 wake-up support (`SOC_PM_SUPPORT_EXT1_WAKEUP`).
  */
 class ext1_wake {
@@ -420,6 +426,18 @@ private:
 /// @cond INTERNAL
 namespace detail {
 
+/// Serializes the calls of this component. A sleep call holds it from arming its
+/// first source to disarming its last one, so that a call in another task
+/// cannot change the armed sources in between. The functions of this namespace
+/// do not take it.
+class sleep_lock {
+public:
+    sleep_lock() noexcept;
+    ~sleep_lock();
+    sleep_lock(const sleep_lock&) = delete;
+    sleep_lock& operator=(const sleep_lock&) = delete;
+};
+
 [[nodiscard]] result<void> arm(const timer_wake& source);
 void disarm(const timer_wake& source) noexcept;
 [[nodiscard]] result<void> arm(const gpio_wake& source);
@@ -437,16 +455,30 @@ void disarm(const ext1_wake& source) noexcept;
 void disarm(const deep_sleep_gpio_wake& source) noexcept;
 #endif
 
+/// Sets the pulls of the armed EXT0 and EXT1 pins for sleeping.
+void before_sleep() noexcept;
+/// Undoes before_sleep(), and makes the pins digital GPIOs again.
+void after_sleep() noexcept;
 [[nodiscard]] result<wakeup_source> do_light_sleep();
 [[nodiscard]] result<void> check_deep_sleep_allowed();
 [[noreturn]] void do_deep_sleep() noexcept;
 
-/// Arms each source in order, stopping at the first failure.
-template<typename... Sources>
-[[nodiscard]] result<void> arm_all(const Sources&... sources) {
-    result<void> r{};
-    ((r = arm(sources)) && ...);
-    return r;
+[[nodiscard]] inline result<void> arm_all() {
+    return {};
+}
+
+/// Arms each source in order. On a failure, disarms the sources that it has
+/// armed.
+template<typename First, typename... Rest>
+[[nodiscard]] result<void> arm_all(const First& first, const Rest&... rest) {
+    if (auto armed = arm(first); !armed) {
+        return armed;
+    }
+    auto armed = arm_all(rest...);
+    if (!armed) {
+        disarm(first);
+    }
+    return armed;
 }
 
 /// Disarms every source, best effort.
@@ -572,8 +604,8 @@ template<wake_spec... Sources>
  */
 template<wake_spec... Sources>
 [[nodiscard]] result<wakeup_source> try_light_sleep(const Sources&... sources) {
+    detail::sleep_lock lock;
     if (auto armed = detail::arm_all(sources...); !armed) {
-        detail::disarm_all(sources...);
         return error(armed.error());
     }
     auto cause = detail::do_light_sleep();
@@ -704,8 +736,8 @@ template<wake_spec First, wake_spec... Rest>
     if (auto allowed = detail::check_deep_sleep_allowed(); !allowed) {
         return error(allowed.error());
     }
+    detail::sleep_lock lock;
     if (auto armed = detail::arm_all(first, rest...); !armed) {
-        detail::disarm_all(first, rest...);
         return error(armed.error());
     }
     detail::do_deep_sleep();
@@ -807,6 +839,9 @@ template<wake_spec First, wake_spec... Rest>
 // Persistent wake-up source configuration
 // =============================================================================
 
+template<wake_spec Source>
+[[nodiscard]] result<void> try_enable_wakeup(const Source& source);
+
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
 /**
  * @brief Arms a wake-up source persistently.
@@ -823,7 +858,7 @@ template<wake_spec First, wake_spec... Rest>
  */
 template<wake_spec Source>
 void enable_wakeup(const Source& source) {
-    unwrap(detail::arm(source));
+    unwrap(try_enable_wakeup(source));
 }
 #endif
 
@@ -844,6 +879,7 @@ void enable_wakeup(const Source& source) {
  */
 template<wake_spec Source>
 [[nodiscard]] result<void> try_enable_wakeup(const Source& source) {
+    detail::sleep_lock lock;
     return detail::arm(source);
 }
 
