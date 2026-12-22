@@ -162,6 +162,33 @@ TEST_CASE("master_bus::make with config and zero frequency returns error", "[idf
     TEST_ASSERT_EQUAL(std::to_underlying(idfxx::errc::invalid_arg), ec.value());
 }
 
+TEST_CASE("master_bus::make rejects a frequency that is negative or too large", "[idfxx][i2c][master_bus]") {
+    for (auto frequency : {quanta::frequency::hertz{-1}, quanta::frequency::hertz{int64_t{1} << 32}}) {
+        auto ec = error_of(master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, frequency));
+        TEST_ASSERT_TRUE_MESSAGE(ec == idfxx::errc::invalid_arg, ec.message().c_str());
+    }
+}
+
+TEST_CASE("master_bus::make checks the range of glitch_ignore_cnt", "[idfxx][i2c][master_bus]") {
+#if CONFIG_IDF_TARGET_ESP32
+    constexpr uint8_t max = 7;
+#else
+    constexpr uint8_t max = 15;
+#endif
+    auto make_with = [](uint8_t count) {
+        return error_of(master_bus::make(port::i2c0, {
+            .sda = TEST_SDA,
+            .scl = TEST_SCL,
+            .frequency = 100_kHz,
+            .glitch_ignore_cnt = count,
+        }));
+    };
+    auto accepted = make_with(max);
+    TEST_ASSERT_FALSE_MESSAGE(static_cast<bool>(accepted), accepted.message().c_str());
+    auto rejected = make_with(max + 1);
+    TEST_ASSERT_TRUE_MESSAGE(rejected == idfxx::errc::invalid_arg, rejected.message().c_str());
+}
+
 TEST_CASE("master_bus::make with config succeeds", "[idfxx][i2c][master_bus]") {
     bool created = false;
     quanta::frequency::hertz frequency{0};
@@ -198,6 +225,33 @@ TEST_CASE("master_bus::make with config custom settings succeeds", "[idfxx][i2c]
     }
     TEST_ASSERT_TRUE_MESSAGE(created, "Failed to create I2C bus with custom config");
     TEST_ASSERT_EQUAL(100000, frequency.count());
+}
+
+TEST_CASE("master_bus::make rejects a high interrupt level and leaves the port free", "[idfxx][i2c][master_bus]") {
+    for (auto level : {idfxx::intr_level::level_4, idfxx::intr_level::nmi}) {
+        auto ec = error_of(master_bus::make(port::i2c0, {
+            .sda = TEST_SDA,
+            .scl = TEST_SCL,
+            .frequency = 100_kHz,
+            .intr_level = level,
+        }));
+        TEST_ASSERT_TRUE_MESSAGE(ec == idfxx::errc::invalid_arg, ec.message().c_str());
+    }
+
+    auto& bus = hold_bus(master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, 100_kHz));
+    TEST_ASSERT_TRUE_MESSAGE(bus.has_value(), "The rejected configuration kept the port");
+}
+
+TEST_CASE("master_bus::make accepts the low and medium interrupt levels", "[idfxx][i2c][master_bus]") {
+    for (auto level : {idfxx::intr_level::level_1, idfxx::intr_level::level_2, idfxx::intr_level::level_3}) {
+        auto ec = error_of(master_bus::make(port::i2c0, {
+            .sda = TEST_SDA,
+            .scl = TEST_SCL,
+            .frequency = 100_kHz,
+            .intr_level = level,
+        }));
+        TEST_ASSERT_FALSE_MESSAGE(static_cast<bool>(ec), ec.message().c_str());
+    }
 }
 
 TEST_CASE("master_bus::make on a port already in use fails with invalid_state", "[idfxx][i2c][master_bus]") {

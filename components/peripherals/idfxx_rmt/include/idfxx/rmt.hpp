@@ -1378,11 +1378,12 @@ public:
         ///       (`SOC_RMT_SUPPORT_SLEEP_RETENTION`).
         bool allow_power_down = false;
 #endif
-        /// The interrupt priority: `intr_level::level_1`, `level_2` or `level_3`. Without a value,
-        /// the driver chooses a low priority. All channels share one interrupt, so give the
-        /// channels that exist at the same time the same priority. A channel with a different
-        /// priority can fail to be created with idfxx::errc::not_found.
-        std::optional<idfxx::intr_level> intr_priority = std::nullopt;
+        /// The interrupt priority level: `intr_level::level_1`, `level_2` or `level_3`. Without a
+        /// value, the driver chooses the level. The channels share one interrupt.
+        /// Give the channels that exist at the same time the same level. Otherwise, creating a
+        /// channel can fail with idfxx::errc::not_found, or with idfxx::errc::invalid_arg on
+        /// ESP-IDF 6.0 and earlier.
+        std::optional<idfxx::intr_level> intr_level = std::nullopt;
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 2)
         /// The level of the pin before the first transmission.
         /// @note Only available with ESP-IDF 5.5.2 or later. Earlier versions start low.
@@ -1600,9 +1601,12 @@ public:
      *         - The resolution is not positive, or the clock source can't make it.
      *         - `mem_block_symbols` is odd or too small.
      *         - `queue_depth` is 0.
-     *         - `intr_priority` is higher than `intr_level::level_3`.
+     *         - `intr_level` is higher than `intr_level::level_3`.
+     *         - On ESP-IDF 6.0 and earlier, `intr_level` differs from the level of the
+     *           channels that exist.
      * @retval idfxx::errc::invalid_state Another channel uses a different clock source.
-     * @retval idfxx::errc::not_found No TX channel is free, or no DMA channel is free.
+     * @retval idfxx::errc::not_found No TX channel is free, no DMA channel is free, or no
+     *         interrupt is free at `intr_level`.
      */
     [[nodiscard]] static result<tx_channel> make(config cfg);
 
@@ -2158,11 +2162,14 @@ public:
         ///       (`SOC_RMT_SUPPORT_SLEEP_RETENTION`).
         bool allow_power_down = false;
 #endif
-        /// The interrupt priority: `intr_level::level_1`, `level_2` or `level_3`. Without a value,
-        /// the driver chooses a low priority. All channels share one interrupt, so give the
-        /// channels that exist at the same time the same priority. A channel with a different
-        /// priority can fail to be created with idfxx::errc::not_found.
-        std::optional<idfxx::intr_level> intr_priority = std::nullopt;
+        /// The interrupt priority level: `intr_level::level_1`, `level_2` or `level_3`. Without a
+        /// value, the driver chooses the level. The channels without DMA share one interrupt.
+        /// Give the channels that exist at the same time the same level. Otherwise, creating a
+        /// channel can fail with idfxx::errc::not_found, or with idfxx::errc::invalid_arg on
+        /// ESP-IDF 6.0 and earlier.
+        /// @note This has no effect on a channel that uses DMA. The DMA driver chooses the level of
+        ///       the DMA interrupt.
+        std::optional<idfxx::intr_level> intr_level = std::nullopt;
 
         /**
          * @brief Compares two configurations for equality.
@@ -2355,9 +2362,12 @@ public:
      *         - The pin is not connected.
      *         - The resolution is not positive, or the clock source can't make it.
      *         - `mem_block_symbols` is odd or too small.
-     *         - `intr_priority` is higher than `intr_level::level_3`.
+     *         - `intr_level` is higher than `intr_level::level_3`.
+     *         - On ESP-IDF 6.0 and earlier, `intr_level` differs from the level of the
+     *           channels that exist.
      * @retval idfxx::errc::invalid_state Another channel uses a different clock source.
-     * @retval idfxx::errc::not_found No RX channel is free, or no DMA channel is free.
+     * @retval idfxx::errc::not_found No RX channel is free, no DMA channel is free, or no
+     *         interrupt is free at `intr_level`.
      */
     [[nodiscard]] static result<rx_channel> make(config cfg);
 

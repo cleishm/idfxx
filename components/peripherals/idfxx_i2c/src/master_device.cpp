@@ -69,7 +69,9 @@ static uint32_t resolve_scl_wait_us(const master_device::config& cfg) {
 
 static result<i2c_master_dev_handle_t>
 make_device(master_bus& bus, uint16_t address, const master_device::config& cfg) {
-    if ((cfg.scl_speed && cfg.scl_speed->count() <= 0) ||
+    if ((cfg.scl_speed &&
+         (cfg.scl_speed->count() <= 0 ||
+          cfg.scl_speed->count() > std::numeric_limits<uint32_t>::max())) ||
         (cfg.scl_wait && cfg.scl_wait->count() <= 0)) {
         return error(errc::invalid_arg);
     }

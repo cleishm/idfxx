@@ -135,7 +135,7 @@ idfxx::i2c::master_bus bus(idfxx::i2c::port::i2c0, {
     .sda = idfxx::gpio_21,
     .scl = idfxx::gpio_22,
     .frequency = 400_kHz,
-    .glitch_ignore_cnt = 10,
+    .glitch_ignore_cnt = 5,
     .enable_internal_pullup = false,
 });
 
@@ -368,8 +368,10 @@ the exception-based methods).
   was acquired, or the probe timed out on the bus (for example, SCL held low)
 
 **Construction** (`master_bus`, `master_device`):
-- `idfxx::errc::invalid_arg` - An unconnected SDA/SCL pin, a zero bus frequency, a non-positive
-  `scl_speed` or `scl_wait`, or a configuration the driver rejects (pins, interrupt level)
+- `idfxx::errc::invalid_arg` - An unconnected SDA/SCL pin, a `frequency` or `scl_speed` that is not
+  positive or does not fit in 32 bits, a `glitch_ignore_cnt` above the target's maximum (7 on the
+  ESP32, 15 on other targets), an `intr_level` above `level_3`, a non-positive `scl_wait`, or pins
+  that the driver rejects
 - `idfxx::errc::invalid_state` - The port is already in use
 - `idfxx::errc::not_supported` - A setting the target or port doesn't support, such as `allow_pd` or
   an LP I2C clock source

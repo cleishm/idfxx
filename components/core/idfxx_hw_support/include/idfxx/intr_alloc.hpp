@@ -17,9 +17,11 @@
  * @{
  */
 
+#include <idfxx/error>
 #include <idfxx/flags>
 
 #include <esp_idf_version.h>
+#include <optional>
 
 namespace idfxx {
 
@@ -101,5 +103,30 @@ enum class intr_flag : int {
 
 template<>
 inline constexpr bool idfxx::enable_flags_operators<idfxx::intr_flag> = true;
+
+/** @cond INTERNAL */
+namespace idfxx::detail {
+
+// Converts an interrupt level to the `intr_priority` number that ESP-IDF's drivers take. Without a
+// level, returns 0, which lets the driver choose. The drivers install C handlers. As a result, a
+// level above level_3 fails with errc::invalid_arg.
+[[nodiscard]] inline result<int> to_idf_intr_priority(std::optional<intr_level> level) {
+    if (!level) {
+        return 0;
+    }
+    switch (*level) {
+    case intr_level::level_1:
+        return 1;
+    case intr_level::level_2:
+        return 2;
+    case intr_level::level_3:
+        return 3;
+    default:
+        return error(errc::invalid_arg);
+    }
+}
+
+} // namespace idfxx::detail
+/** @endcond */
 
 /** @} */

@@ -6,7 +6,6 @@
 #include <idfxx/i2c/master>
 
 #include <algorithm>
-#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <driver/i2c_master.h>
@@ -20,6 +19,14 @@ namespace {
 const char* TAG = "idfxx::i2c::master_bus";
 
 using namespace idfxx::i2c;
+
+// The largest value that fits the filter's register field. The driver does not check the value, and
+// the register drops the bits that do not fit.
+#if CONFIG_IDF_TARGET_ESP32
+constexpr uint8_t max_glitch_ignore_cnt = 7;
+#else
+constexpr uint8_t max_glitch_ignore_cnt = 15;
+#endif
 
 i2c_clock_source_t to_idf(clk_source src) {
     switch (src) {
@@ -70,9 +77,21 @@ static result<i2c_master_bus_handle_t> make_bus(enum port port, const master_bus
         ESP_LOGD(TAG, "Field 'scl' has an invalid value");
         return error(errc::invalid_arg);
     }
-    if (cfg.frequency->count() == 0) {
+    if (cfg.frequency->count() <= 0 ||
+        cfg.frequency->count() > std::numeric_limits<uint32_t>::max()) {
         ESP_LOGD(TAG, "Field 'frequency' has an invalid value");
         return error(errc::invalid_arg);
+    }
+    if (cfg.glitch_ignore_cnt > max_glitch_ignore_cnt) {
+        ESP_LOGD(TAG, "Field 'glitch_ignore_cnt' has an invalid value");
+        return error(errc::invalid_arg);
+    }
+    // Check the level before the call to the driver. In ESP-IDF 6.0 and earlier, the driver does
+    // not release the port when it rejects the priority.
+    auto intr_priority = idfxx::detail::to_idf_intr_priority(cfg.intr_level);
+    if (!intr_priority) {
+        ESP_LOGD(TAG, "Field 'intr_level' has an invalid value");
+        return error(intr_priority.error());
     }
 
     i2c_master_bus_config_t bus_config{
@@ -81,9 +100,7 @@ static result<i2c_master_bus_handle_t> make_bus(enum port port, const master_bus
         .scl_io_num = cfg.scl->idf_num(),
         .clk_source = to_idf(cfg.clk_source),
         .glitch_ignore_cnt = cfg.glitch_ignore_cnt,
-        .intr_priority = cfg.intr_level
-            ? std::countr_zero(static_cast<unsigned>(std::to_underlying(*cfg.intr_level)))
-            : 0,
+        .intr_priority = *intr_priority,
         .trans_queue_depth = 0, // Transfers finish before the driver call returns
         .flags = {
             .enable_internal_pullup = cfg.enable_internal_pullup ? 1u : 0u,
