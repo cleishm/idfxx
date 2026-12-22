@@ -237,6 +237,10 @@ void sx126x_worker_fn(task::self& self, sx126x::state* sp) {
     // How many times a pass waits again for an awake chip when BUSY is high
     // once it holds `mu`. Another task's command can keep BUSY high there.
     constexpr int busy_retries = 3;
+    // How many reads that find IRQs a pass makes. A chip that lost its power,
+    // or a MISO line that is stuck high, reports IRQs on every read. The worker
+    // then waits before it reads again, so that other tasks can run.
+    constexpr int max_reads = 8;
     std::chrono::microseconds next_wait = poll_period;
     // Whether IRQs that the worker handled are still set, because their clear
     // did not happen. The worker then reads again soon, to clear them.
@@ -275,7 +279,12 @@ void sx126x_worker_fn(task::self& self, sx126x::state* sp) {
 
         // Drain pending IRQs in a loop in case multiple events stacked up.
         int busy_left = busy_retries;
-        for (;;) {
+        int reads_left = max_reads;
+        while (!self.stop_requested()) {
+            if (reads_left-- == 0) {
+                next_wait = retry_period;
+                break;
+            }
             // BUSY that stays high longer than an awake chip holds it means
             // that the chip is in a sleep window of a duty-cycled receive. An
             // SPI frame would get no valid reply. Wait without `mu`, so that

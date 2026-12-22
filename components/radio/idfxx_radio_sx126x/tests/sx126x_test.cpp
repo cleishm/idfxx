@@ -11,6 +11,7 @@
 #include "unity.h"
 
 #include <idfxx/gpio>
+#include <idfxx/sched>
 #include <idfxx/spi/master>
 
 #include <array>
@@ -905,4 +906,44 @@ TEST_CASE("sx126x holds the RF-switch pins and releases them when destroyed", "[
         pin.set_level(idfxx::gpio::level::high);
         TEST_ASSERT_TRUE(pin.get_level() == idfxx::gpio::level::high);
     }
+}
+
+namespace {
+
+// With no chip attached, a pull-up on MISO makes every read return ones: each IRQ is set, and a
+// received packet fails its CRC check. With the pull-down, no IRQ is set.
+void set_miso_pull(idfxx::gpio::pull_mode mode) {
+    idfxx::gpio miso = idfxx::gpio_13;
+    TEST_ASSERT_TRUE(miso.try_set_pull_mode(mode).has_value());
+}
+
+// Raises DIO1 with every IRQ set, as if a packet had arrived.
+void raise_dio1() {
+    set_miso_pull(idfxx::gpio::pull_mode::pullup);
+    idfxx::gpio dio1 = idfxx::gpio_5;
+    TEST_ASSERT_TRUE(dio1.try_set_pull_mode(idfxx::gpio::pull_mode::pullup).has_value());
+}
+
+void lower_dio1() {
+    set_miso_pull(idfxx::gpio::pull_mode::pulldown);
+    idfxx::gpio dio1 = idfxx::gpio_5;
+    TEST_ASSERT_TRUE(dio1.try_set_pull_mode(idfxx::gpio::pull_mode::pulldown).has_value());
+}
+
+} // namespace
+
+TEST_CASE("sx126x with IRQs that never clear can be destroyed", "[idfxx][radio][sx126x][hw]") {
+    isr_service_guard isr;
+    auto& bus = make_unpopulated_bus();
+    auto cfg = no_chip_config();
+    cfg.warm_start = true;
+    auto& radio = held_radio().emplace(sx126x::make(bus, cfg));
+    TEST_ASSERT_TRUE(radio.has_value());
+
+    // Every read reports each IRQ, as when the chip has lost its power. The worker must leave time
+    // for this task, and must stop when the driver is destroyed.
+    raise_dio1();
+    idfxx::delay(std::chrono::milliseconds{100});
+    held_radio().reset();
+    lower_dio1();
 }
