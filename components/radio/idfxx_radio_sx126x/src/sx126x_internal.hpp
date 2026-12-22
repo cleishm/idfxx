@@ -99,6 +99,7 @@ inline constexpr uint16_t reg_lora_sync_word_msb = 0x0740;
 
 // Errata / tuning registers (addresses from table 12-1; the errata bit
 // definitions are in §15).
+inline constexpr uint16_t reg_retention_list = 0x029F;  // registers kept in warm sleep (§9.6)
 inline constexpr uint16_t reg_iq_polarity = 0x0736;     // §15.4 inverted-IQ optimization
 inline constexpr uint16_t reg_tx_modulation = 0x0889;   // §15.1 BW500 modulation quality
 inline constexpr uint16_t reg_rx_gain = 0x08AC;         // Rx gain (§9.6, table 9-3)

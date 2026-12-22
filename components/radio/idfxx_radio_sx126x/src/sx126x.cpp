@@ -78,9 +78,10 @@ void reset_idle(sx126x::state& s, chip_mode parked = chip_mode::stdby) {
 }
 
 // Writes the boosted-RX gain register (reg_rx_gain, table 9-3) before a
-// receive, if requested. DS §9.6 notes the Rx-gain register is not part of the
-// warm-start retention memory, so refreshing it before every SetRx avoids
-// the warm-start gain (sensitivity) loss.
+// receive, if requested. The chip keeps it in warm sleep and in the sleep
+// windows of a duty-cycled listen only while the register is in the retention
+// list, which a cold start writes. A chip that an older driver configured does
+// not have it there, so refresh the gain before every SetRx.
 result<void> apply_rx_boost(sx126x::state& s) {
     if (!s.cfg.rx_boost) {
         return {};
@@ -139,8 +140,6 @@ result<void> reset_reception(sx126x::state& s) {
 // Arms a stream receive (continuous or duty-cycled) with the given SetRx /
 // SetRxDutyCycle command. It refreshes the boosted-RX gain, points the RF
 // switch at the receiver, issues the command, and records the rx bookkeeping.
-// The chip loses the boosted-RX gain across duty-cycle sleep windows, so
-// refreshing it before every arm avoids the warm-start sensitivity loss.
 // Duty-cycled receive also uses rx_continuous. For rx_continuous, the worker
 // posts rx_done and never completes a blocking waiter, which is exactly the
 // duty-cycle behavior.
@@ -311,6 +310,24 @@ result<void> apply_default_config(sx126x::state& s) {
     // Buffer base addresses TX=0, RX=0 (SetBufferBaseAddress, §13.4.8).
     std::array<uint8_t, 2> bases{0x00, 0x00};
     if (auto e = s.write_command(internal::op_set_buffer_base_addr, bases); !e) {
+        return e;
+    }
+
+    // Registers that the chip keeps in warm sleep and in the sleep windows of a
+    // duty-cycled listen, in addition to its configuration (§9.6): a count,
+    // then the addresses. They are the registers that Semtech's driver retains.
+    constexpr auto msb = [](uint16_t addr) { return static_cast<uint8_t>(addr >> 8); };
+    constexpr auto lsb = [](uint16_t addr) { return static_cast<uint8_t>(addr); };
+    const std::array<uint8_t, 7> retained{
+        3,
+        msb(internal::reg_rx_gain),
+        lsb(internal::reg_rx_gain),
+        msb(internal::reg_tx_modulation),
+        lsb(internal::reg_tx_modulation),
+        msb(internal::reg_iq_polarity),
+        lsb(internal::reg_iq_polarity),
+    };
+    if (auto e = s.write_register(internal::reg_retention_list, retained); !e) {
         return e;
     }
 
