@@ -86,8 +86,26 @@ enum class channel : int {
  * @headerfile <idfxx/pwm>
  * @brief PWM timer clock source.
  *
- * Selects the clock source for the timer. With the default, `auto_select`,
- * the driver chooses the best source for the requested frequency.
+ * All low-speed timers share one clock. A timer can only be configured with a source that is
+ * compatible with the other configured timers:
+ * - On the ESP32 and ESP32-S2, `apb` and `ref_tick` can be used together. No other sources can.
+ * - On other targets, every timer must use the same source.
+ *
+ * The high-speed timers of the ESP32 do not share a clock.
+ *
+ * With `auto_select`, the timer uses the first source that can make the requested frequency and
+ * resolution, and that is compatible with the other configured timers. The sources are tried in
+ * this order:
+ * - ESP32: `ref_tick`, `apb`, `rc_fast` (not for high-speed timers).
+ * - ESP32-S2: `ref_tick`, `apb`, `xtal`, `rc_fast`.
+ * - ESP32-S3 and ESP32-C3: `apb`, `xtal`, `rc_fast`.
+ * - ESP32-C6, ESP32-H2 and ESP32-P4: `xtal`, `pll_div`, `rc_fast`.
+ *
+ * A source can make a frequency if the source's frequency divided by
+ * `frequency * (1 << resolution_bits)` is from 1 to just under 1024.
+ *
+ * Only `rc_fast` and `xtal` can continue to run in light sleep. Use one of them with
+ * `sleep_mode::keep_alive`. The ESP32 only has `rc_fast`.
  */
 enum class clk_source : int {
     auto_select = 0, ///< Automatic clock source selection
@@ -98,11 +116,13 @@ enum class clk_source : int {
     ref_tick, ///< REF_TICK clock (1 MHz, ESP32 only)
 #endif
 #if SOC_LEDC_SUPPORT_PLL_DIV_CLOCK
-    pll_div, ///< PLL divided clock
+    pll_div, ///< PLL divided clock (80 MHz, or 96 MHz on the ESP32-H2)
 #endif
 #if SOC_LEDC_SUPPORT_XTAL_CLOCK
-    xtal, ///< XTAL clock
+    xtal, ///< XTAL clock (40 MHz, or 32 MHz on the ESP32-H2)
 #endif
+    rc_fast, ///< Internal RC oscillator (8 to 20 MHz, depending on the target). Low-speed mode
+             ///< only.
 };
 
 /**
@@ -121,7 +141,7 @@ enum class fade_mode : int {
 enum class sleep_mode : int {
     no_alive_no_pd = 0, ///< No output, keep power domain on (default)
     no_alive_allow_pd,  ///< No output, allow power domain off (saves power)
-    keep_alive,         ///< Maintain PWM output during light sleep
+    keep_alive,         ///< Maintain PWM output during light sleep (needs `rc_fast` or `xtal`)
 };
 
 /**
@@ -186,7 +206,7 @@ public:
         idfxx::required<quanta::frequency::hertz> frequency;
         /// Duty resolution in bits (1 to SOC_LEDC_TIMER_BIT_WIDTH).
         uint8_t resolution_bits = 13;
-        /// Clock source selection.
+        /// Clock source selection. The low-speed timers share one clock, as `clk_source` describes.
         enum clk_source clk_source = clk_source::auto_select;
     };
 
@@ -209,6 +229,11 @@ public:
      *
      * Sets up the timer's frequency, resolution, and clock source.
      * Must be called before creating any output bound to this timer.
+     *
+     * All low-speed timers share one clock. The timers that are already configured limit the clock
+     * sources that this timer can use. If timers need different frequencies, configure the timer
+     * with the highest `frequency * (1 << resolution_bits)` first, or give every timer the same
+     * `clk_source`.
      *
      * @param cfg Timer configuration.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
@@ -242,10 +267,18 @@ public:
      * Sets up the timer's frequency, resolution, and clock source.
      * Must be called before creating any output bound to this timer.
      *
+     * All low-speed timers share one clock. The timers that are already configured limit the clock
+     * sources that this timer can use. If timers need different frequencies, configure the timer
+     * with the highest `frequency * (1 << resolution_bits)` first, or give every timer the same
+     * `clk_source`.
+     *
      * @param cfg Timer configuration.
      * @return Success, or an error.
      *
-     * @retval invalid_arg Invalid frequency (zero) or resolution.
+     * @retval invalid_arg Invalid frequency (zero) or resolution, or `clk_source::rc_fast` for a
+     *         high-speed timer.
+     * @retval invalid_state The timer needs a different clock source than the other configured
+     *         timers.
      * @retval fail Requested frequency cannot be achieved.
      */
     [[nodiscard]] result<void> try_configure(const config& cfg);
@@ -258,11 +291,49 @@ public:
      * @param frequency PWM frequency.
      * @param resolution_bits Duty resolution in bits (default: 13).
      * @return Success, or an error.
+     *
+     * @retval invalid_arg Invalid frequency (zero) or resolution.
+     * @retval invalid_state The timer needs a different clock source than the other configured
+     *         timers.
+     * @retval fail Requested frequency cannot be achieved.
      */
     [[nodiscard]] result<void>
     try_configure(quanta::frequency::hertz frequency, uint8_t resolution_bits = 13) {
         return try_configure({.frequency = frequency, .resolution_bits = resolution_bits});
     }
+
+#ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
+    /**
+     * @brief Removes the timer's configuration.
+     *
+     * The timer stops, and other timers no longer have to use a clock source that is compatible
+     * with it. Automatic allocation can then select the timer again. This has no effect on a timer
+     * that is not configured.
+     *
+     * This fails if an active output uses the timer. A channel that was released with
+     * output::release() stays active until the free function stop() stops it.
+     *
+     * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
+     * @throws std::system_error on failure.
+     */
+    void deconfigure() { unwrap(try_deconfigure()); }
+#endif
+
+    /**
+     * @brief Removes the timer's configuration.
+     *
+     * The timer stops, and other timers no longer have to use a clock source that is compatible
+     * with it. Automatic allocation can then select the timer again. This has no effect on a timer
+     * that is not configured.
+     *
+     * This fails if an active output uses the timer. A channel that was released with
+     * output::release() stays active until the free function stop() stops it.
+     *
+     * @return Success, or an error.
+     *
+     * @retval invalid_state An active output uses the timer.
+     */
+    result<void> try_deconfigure();
 
     /**
      * @brief Returns true if the timer has been configured.
@@ -270,7 +341,7 @@ public:
      * This reflects global state. Every copy of the same timer identifier
      * sees the same configured status.
      *
-     * @return True if configure() has been called for this timer.
+     * @return True if the timer is configured.
      */
     [[nodiscard]] bool is_configured() const noexcept;
 
@@ -282,6 +353,16 @@ public:
      * @return Duty resolution bits, or 0 if not configured.
      */
     [[nodiscard]] uint8_t resolution_bits() const noexcept;
+
+    /**
+     * @brief Returns the clock source that the timer runs from.
+     *
+     * If the timer was configured with `clk_source::auto_select`, this is the source that was
+     * selected.
+     *
+     * @return The clock source, or std::nullopt if the timer is not configured.
+     */
+    [[nodiscard]] std::optional<enum clk_source> clk_source() const noexcept;
 
     /**
      * @brief Returns the maximum duty ticks for the configured resolution.
@@ -325,7 +406,7 @@ public:
     /**
      * @brief Changes the timer frequency.
      *
-     * The timer must have been configured first via configure().
+     * The timer must have been configured first via configure(). The timer keeps its clock source.
      *
      * @param frequency New PWM frequency.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
@@ -337,13 +418,14 @@ public:
     /**
      * @brief Changes the timer frequency.
      *
-     * The timer must have been configured first via configure().
+     * The timer must have been configured first via configure(). The timer keeps its clock source.
      *
      * @param frequency New PWM frequency.
      * @return Success, or an error.
      *
-     * @retval invalid_arg Invalid frequency or timer not configured.
-     * @retval fail Requested frequency cannot be achieved.
+     * @retval invalid_arg Invalid frequency (zero).
+     * @retval invalid_state Timer not configured.
+     * @retval fail The timer's clock source cannot make the requested frequency.
      */
     [[nodiscard]] result<void> try_set_frequency(quanta::frequency::hertz frequency);
 
@@ -381,7 +463,8 @@ public:
      * @return Success, or an error.
      *
      * @retval invalid_arg Invalid period (zero or negative).
-     * @retval fail Requested period cannot be achieved.
+     * @retval invalid_state Timer not configured.
+     * @retval fail The timer's clock source cannot make the requested period.
      */
     template<typename Rep, typename Period>
     [[nodiscard]] result<void> try_set_period(const std::chrono::duration<Rep, Period>& period) {
@@ -544,7 +627,9 @@ start(idfxx::gpio gpio, const timer& tmr, enum channel ch, const output_config& 
  *
  * Finds a timer already configured with matching parameters, or allocates
  * and configures a new one. Then finds a free channel and starts PWM output.
+ * If this fails, a timer that it configured is deconfigured again.
  * Only low-speed mode timers and channels are considered.
+ * `clk_source::auto_select` matches a timer with any clock source.
  *
  * @param gpio GPIO pin for the output.
  * @param cfg Timer configuration (frequency, resolution, clock source).
@@ -625,7 +710,9 @@ try_start(idfxx::gpio gpio, const timer& tmr, enum channel ch, const output_conf
  *
  * Finds a timer already configured with matching parameters, or allocates
  * and configures a new one. Then finds a free channel and starts PWM output.
+ * If this fails, a timer that it configured is deconfigured again.
  * Only low-speed mode timers and channels are considered.
+ * `clk_source::auto_select` matches a timer with any clock source.
  *
  * @param gpio GPIO pin for the output.
  * @param cfg Timer configuration (frequency, resolution, clock source).
@@ -633,6 +720,8 @@ try_start(idfxx::gpio gpio, const timer& tmr, enum channel ch, const output_conf
  *
  * @retval not_found No free timer or channel available.
  * @retval invalid_arg GPIO not connected or invalid configuration.
+ * @retval invalid_state A new timer needs a different clock source than the configured timers.
+ * @retval fail Requested frequency cannot be achieved.
  *
  * @code
  * using namespace quanta::frequency_literals;
@@ -656,6 +745,8 @@ try_start(idfxx::gpio gpio, const timer& tmr, enum channel ch, const output_conf
  *
  * @retval not_found No free timer or channel available.
  * @retval invalid_arg GPIO not connected, invalid configuration, or `out_cfg.duty` is NaN.
+ * @retval invalid_state A new timer needs a different clock source than the configured timers.
+ * @retval fail Requested frequency cannot be achieved.
  */
 [[nodiscard]] result<output>
 try_start(idfxx::gpio gpio, const timer::config& cfg, const output_config& out_cfg);

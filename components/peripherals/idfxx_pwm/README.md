@@ -84,11 +84,13 @@ led->try_set_duty(0.5f);
 | Method | Description |
 |--------|-------------|
 | `configure(config)` | Set frequency, duty resolution, and clock source |
+| `deconfigure()` | Remove the configuration, so that the timer no longer limits the clock source |
 | `set_frequency(freq)` | Change the PWM frequency |
 | `frequency()` | Read the current frequency from hardware |
 | `set_period(duration)` | Set the PWM period (converts to frequency) |
 | `period()` | Get the PWM period as a `std::chrono::nanoseconds` |
 | `tick_period()` | Get the duration of a single tick |
+| `clk_source()` | Get the clock source that the timer runs from |
 | `resolution_bits()` | Get the configured resolution (0 if not configured) |
 | `max_ticks()` | Get the maximum duty value (1 << resolution) |
 | `pause()` / `resume()` / `reset()` | Timer counter control |
@@ -127,7 +129,8 @@ led->try_set_duty(0.5f);
 Timer and output operations return `idfxx::result<T>` or throw `std::system_error`:
 
 - `invalid_arg` — Invalid frequency, duty resolution, GPIO, or duty value
-- `invalid_state` — Timer not configured
+- `invalid_state` — Timer not configured, or a timer needs a different clock source than the timers
+  that are already configured
 - `fail` — Requested frequency cannot be achieved, or a fade operation was called before the fade
   service was installed
 
@@ -136,7 +139,17 @@ Timer and output operations return `idfxx::result<T>` or throw `std::system_erro
 - **Configure before use**: Call `timer::configure()` before creating any `output` bound to that
   timer
 - **Timer persistence**: Timers are fixed hardware. Their configuration persists even after the
-  timer object goes out of scope
+  timer object goes out of scope. Call `deconfigure()` to remove it
+- **Low-speed timers share one clock**: On most targets, every timer must use the same clock source.
+  On the ESP32 and ESP32-S2, `apb` and `ref_tick` can also be used together. The default,
+  `clk_source::auto_select`, selects a source that works with the timers that are already
+  configured. If no such source can make the new frequency and resolution, `configure()` fails with
+  `invalid_state`. To prevent this, configure the timer with the highest
+  `frequency * (1 << resolution_bits)` first, or give every timer the same `clk_source`. For
+  example, on the ESP32-C6 a 50 Hz servo timer selects the 40 MHz crystal, and a 5 kHz timer at 13
+  bits then fails because it needs `pll_div`.
+- **Light sleep**: `sleep_mode::keep_alive` needs a timer that uses `clk_source::rc_fast` or
+  `clk_source::xtal`. The other clock sources stop in light sleep. The ESP32 only has `rc_fast`.
 - **Output cleanup**: `output` destructor stops PWM and sets the GPIO low
 - **Fade service**: Call `output::install_fade_service()` once before using any fade operations
 - **Exceptions in callbacks**: Fade-end callbacks run in ISR context and must not throw, as throwing

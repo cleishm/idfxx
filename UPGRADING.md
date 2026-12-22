@@ -155,6 +155,8 @@ not yet released are under Unreleased.
 - A high point of `max_ticks()` or more fails with `idfxx::errc::invalid_arg`, both when an output
   starts and in `set_duty_ticks()`. In 3.x, starting an output dropped such a high point without an
   error.
+- A timer that needs a different clock source than the other configured timers fails with
+  `idfxx::errc::invalid_state`. In 3.x, it failed with `idfxx::errc::fail`.
 
 ### idfxx_spi 3.0.1 → 4.0.0
 

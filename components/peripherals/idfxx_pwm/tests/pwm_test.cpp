@@ -8,6 +8,8 @@
 #include "unity.h"
 
 #include <chrono>
+#include <esp_private/esp_sleep_internal.h>
+#include <esp_sleep.h>
 #include <limits>
 #include <type_traits>
 #include <utility>
@@ -499,6 +501,260 @@ TEST_CASE("auto try_start cleanup releases channel for reuse", "[idfxx][pwm][aut
     }
     // Channel should be freed after output goes out of scope
     TEST_ASSERT_FALSE(is_active(ch));
+}
+
+// =============================================================================
+// Shared clock tests
+// =============================================================================
+
+// The source that auto_select uses for 5 kHz at 13 bits, when no other timer is configured.
+#if SOC_LEDC_SUPPORT_APB_CLOCK
+static constexpr auto fast_source = clk_source::apb;
+#else
+static constexpr auto fast_source = clk_source::pll_div;
+#endif
+
+// A source that conflicts with fast_source, and that can make 1 kHz at 10 bits.
+#if SOC_LEDC_SUPPORT_XTAL_CLOCK
+static constexpr auto other_source = clk_source::xtal;
+#else
+static constexpr auto other_source = clk_source::rc_fast;
+#endif
+
+static void deconfigure_all_timers() {
+    for (auto tmr : {timer{timer_0}, timer{timer_1}, timer{timer_2}, timer{timer_3}}) {
+        TEST_ASSERT_TRUE(tmr.try_deconfigure().has_value());
+        TEST_ASSERT_FALSE(tmr.is_configured());
+    }
+}
+
+static void assert_error(idfxx::errc expected, const idfxx::result<void>& result) {
+    TEST_ASSERT_FALSE(result.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(expected), result.error().value());
+}
+
+TEST_CASE("timer clk_source reports the selected source", "[idfxx][pwm][clock]") {
+    deconfigure_all_timers();
+    auto tmr = timer_0;
+    TEST_ASSERT_FALSE(tmr.clk_source().has_value());
+
+    TEST_ASSERT_TRUE(tmr.try_configure(5000_Hz, 13).has_value());
+    TEST_ASSERT_TRUE(tmr.clk_source() == fast_source);
+
+    // A timer does not conflict with its own previous configuration.
+    TEST_ASSERT_TRUE(
+        tmr.try_configure({.frequency = 1000_Hz, .resolution_bits = 10, .clk_source = other_source}).has_value()
+    );
+    TEST_ASSERT_TRUE(tmr.clk_source() == other_source);
+    deconfigure_all_timers();
+}
+
+TEST_CASE("timer try_configure with a conflicting clock source returns error", "[idfxx][pwm][clock]") {
+    deconfigure_all_timers();
+    auto first = timer_0;
+    auto second = timer_1;
+    const timer::config conflicting{.frequency = 1000_Hz, .resolution_bits = 10, .clk_source = other_source};
+    TEST_ASSERT_TRUE(first.try_configure(5000_Hz, 13).has_value());
+
+    assert_error(idfxx::errc::invalid_state, second.try_configure(conflicting));
+    TEST_ASSERT_FALSE(second.is_configured());
+
+    auto out = try_start(idfxx::gpio_18, conflicting);
+    TEST_ASSERT_FALSE(out.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(idfxx::errc::invalid_state), out.error().value());
+
+    // The source is available once no other timer needs a different one.
+    TEST_ASSERT_TRUE(first.try_deconfigure().has_value());
+    TEST_ASSERT_TRUE(second.try_configure(conflicting).has_value());
+    deconfigure_all_timers();
+}
+
+TEST_CASE("timer auto_select uses the clock source that is in use", "[idfxx][pwm][clock]") {
+    deconfigure_all_timers();
+    auto first = timer_0;
+    auto second = timer_1;
+
+    // On its own, the second configuration selects apb on some targets and xtal on others. Try it
+    // with each source in use.
+    for (auto source : {fast_source, other_source}) {
+        TEST_ASSERT_TRUE(
+            first.try_configure({.frequency = 2000_Hz, .resolution_bits = 10, .clk_source = source}).has_value()
+        );
+        TEST_ASSERT_TRUE(second.try_configure(1000_Hz, 10).has_value());
+        TEST_ASSERT_TRUE(second.clk_source() == source);
+        TEST_ASSERT_TRUE(second.try_deconfigure().has_value());
+    }
+    deconfigure_all_timers();
+}
+
+TEST_CASE("timer auto_select returns error if only a conflicting source fits", "[idfxx][pwm][clock]") {
+    deconfigure_all_timers();
+    auto first = timer_0;
+    auto second = timer_1;
+    TEST_ASSERT_TRUE(
+        first.try_configure({.frequency = 1000_Hz, .resolution_bits = 10, .clk_source = other_source}).has_value()
+    );
+
+    // 5 kHz at 13 bits needs a source of at least 40.96 MHz.
+    assert_error(idfxx::errc::invalid_state, second.try_configure(5000_Hz, 13));
+    deconfigure_all_timers();
+}
+
+#if SOC_LEDC_SUPPORT_REF_TICK
+TEST_CASE("timers can use apb and ref_tick together", "[idfxx][pwm][clock]") {
+    deconfigure_all_timers();
+    auto first = timer_0;
+    auto second = timer_1;
+    TEST_ASSERT_TRUE(
+        first.try_configure({.frequency = 5000_Hz, .resolution_bits = 13, .clk_source = clk_source::apb}).has_value()
+    );
+    TEST_ASSERT_TRUE(
+        second.try_configure({.frequency = 50_Hz, .resolution_bits = 10, .clk_source = clk_source::ref_tick})
+            .has_value()
+    );
+    deconfigure_all_timers();
+}
+#endif
+
+TEST_CASE("timer with a frequency that no source can make returns error", "[idfxx][pwm][clock]") {
+    deconfigure_all_timers();
+    auto tmr = timer_0;
+    assert_error(idfxx::errc::fail, tmr.try_configure(1000000_Hz, 13));
+    // The product of the frequency and the tick count does not fit in 32 bits.
+    assert_error(idfxx::errc::fail, tmr.try_configure(4200000_Hz, 10));
+    assert_error(idfxx::errc::fail, tmr.try_configure(quanta::frequency::hertz{int64_t{1} << 40}, 1));
+    TEST_ASSERT_FALSE(tmr.is_configured());
+
+    assert_error(idfxx::errc::invalid_state, tmr.try_set_frequency(1000_Hz));
+    TEST_ASSERT_TRUE(tmr.try_configure(1000_Hz, 10).has_value());
+    assert_error(idfxx::errc::fail, tmr.try_set_frequency(4200000_Hz));
+    deconfigure_all_timers();
+}
+
+TEST_CASE("timer try_deconfigure with an active output returns error", "[idfxx][pwm][clock]") {
+    deconfigure_all_timers();
+    auto tmr = timer_0;
+    TEST_ASSERT_TRUE(tmr.try_configure(5000_Hz, 13).has_value());
+    {
+        auto out = try_start(idfxx::gpio_18, tmr, channel::ch_0);
+        TEST_ASSERT_TRUE(out.has_value());
+        assert_error(idfxx::errc::invalid_state, tmr.try_deconfigure());
+        TEST_ASSERT_TRUE(tmr.is_configured());
+    }
+    deconfigure_all_timers();
+}
+
+TEST_CASE("auto try_start reuses a timer whose frequency is rounded", "[idfxx][pwm][auto][clock]") {
+    deconfigure_all_timers();
+    // The divider cannot make exactly 3 kHz at 13 bits.
+    const timer::config cfg{.frequency = 3000_Hz, .resolution_bits = 13};
+    {
+        auto out1 = try_start(idfxx::gpio_18, cfg);
+        auto out2 = try_start(idfxx::gpio_4, cfg);
+        TEST_ASSERT_TRUE(out1.has_value());
+        TEST_ASSERT_TRUE(out2.has_value());
+        TEST_ASSERT_TRUE(get_timer(out1->channel()) == get_timer(out2->channel()));
+    }
+    deconfigure_all_timers();
+}
+
+TEST_CASE("auto try_start does not reuse a timer whose frequency changed", "[idfxx][pwm][auto][clock][hw]") {
+    deconfigure_all_timers();
+    const timer::config cfg{.frequency = 3000_Hz, .resolution_bits = 13};
+    {
+        auto out1 = try_start(idfxx::gpio_18, cfg);
+        TEST_ASSERT_TRUE(out1.has_value());
+        auto tmr = get_timer(out1->channel());
+        TEST_ASSERT_TRUE(tmr.has_value());
+        TEST_ASSERT_TRUE(tmr->try_set_frequency(1000_Hz).has_value());
+
+        auto out2 = try_start(idfxx::gpio_4, cfg);
+        TEST_ASSERT_TRUE(out2.has_value());
+        TEST_ASSERT_FALSE(get_timer(out2->channel()) == tmr);
+    }
+    deconfigure_all_timers();
+}
+
+TEST_CASE("timer try_deconfigure with a released output returns error", "[idfxx][pwm][clock]") {
+    deconfigure_all_timers();
+    auto tmr = timer_0;
+    TEST_ASSERT_TRUE(tmr.try_configure(5000_Hz, 13).has_value());
+    {
+        auto out = try_start(idfxx::gpio_18, tmr, channel::ch_0);
+        TEST_ASSERT_TRUE(out.has_value());
+        out->release();
+    }
+    assert_error(idfxx::errc::invalid_state, tmr.try_deconfigure());
+    TEST_ASSERT_TRUE(idfxx::pwm::try_stop(channel::ch_0).has_value());
+    deconfigure_all_timers();
+}
+
+#if SOC_LEDC_SUPPORT_XTAL_CLOCK
+TEST_CASE("keep_alive output keeps a new clock source on in light sleep", "[idfxx][pwm][timer]") {
+    deconfigure_all_timers();
+    // The number of users that need each clock in light sleep.
+    const int32_t* users = esp_sleep_sub_mode_dump_config(nullptr);
+    const auto xtal = users[ESP_SLEEP_DIG_USE_XTAL_MODE];
+    const auto rc_fast = users[ESP_SLEEP_DIG_USE_RC_FAST_MODE];
+    // Under QEMU, every channel reads as connected to timer 0. The driver then skips a change to it.
+    auto tmr = timer_1;
+    {
+        TEST_ASSERT_TRUE(tmr.try_configure({1000_Hz, 10, clk_source::xtal}).has_value());
+        auto out = try_start(idfxx::gpio_18, tmr, channel::ch_0, {.sleep_mode = sleep_mode::keep_alive});
+        TEST_ASSERT_TRUE(out.has_value());
+        TEST_ASSERT_EQUAL(xtal + 1, users[ESP_SLEEP_DIG_USE_XTAL_MODE]);
+
+        TEST_ASSERT_TRUE(tmr.try_configure({1000_Hz, 10, clk_source::rc_fast}).has_value());
+        TEST_ASSERT_EQUAL(xtal, users[ESP_SLEEP_DIG_USE_XTAL_MODE]);
+        TEST_ASSERT_EQUAL(rc_fast + 1, users[ESP_SLEEP_DIG_USE_RC_FAST_MODE]);
+
+        // A source that stops in light sleep does not need a user.
+        TEST_ASSERT_TRUE(tmr.try_configure({1000_Hz, 10, fast_source}).has_value());
+        TEST_ASSERT_EQUAL(rc_fast, users[ESP_SLEEP_DIG_USE_RC_FAST_MODE]);
+        TEST_ASSERT_TRUE(tmr.try_configure({1000_Hz, 10, clk_source::xtal}).has_value());
+        TEST_ASSERT_EQUAL(xtal + 1, users[ESP_SLEEP_DIG_USE_XTAL_MODE]);
+        TEST_ASSERT_TRUE(tmr.try_configure({1000_Hz, 10, clk_source::rc_fast}).has_value());
+    }
+    deconfigure_all_timers();
+    TEST_ASSERT_EQUAL(xtal, users[ESP_SLEEP_DIG_USE_XTAL_MODE]);
+    TEST_ASSERT_EQUAL(rc_fast, users[ESP_SLEEP_DIG_USE_RC_FAST_MODE]);
+}
+#endif
+
+TEST_CASE("keep_alive output keeps its clock when another timer is deconfigured", "[idfxx][pwm][timer][hw]") {
+    deconfigure_all_timers();
+    // The number of users that need the clock in light sleep.
+    const int32_t* users = esp_sleep_sub_mode_dump_config(nullptr);
+    const auto rc_fast = users[ESP_SLEEP_DIG_USE_RC_FAST_MODE];
+    auto first = timer_0;
+    auto second = timer_1;
+    TEST_ASSERT_TRUE(first.try_configure({1000_Hz, 10, clk_source::rc_fast}).has_value());
+    TEST_ASSERT_TRUE(second.try_configure({500_Hz, 10, clk_source::rc_fast}).has_value());
+    {
+        // The clock is already kept on when the second output starts.
+        auto old = try_start(idfxx::gpio_4, second, channel::ch_1, {.sleep_mode = sleep_mode::keep_alive});
+        TEST_ASSERT_TRUE(old.has_value());
+        auto out = try_start(idfxx::gpio_18, first, channel::ch_0, {.sleep_mode = sleep_mode::keep_alive});
+        TEST_ASSERT_TRUE(out.has_value());
+        const auto frequency = first.frequency();
+        old = idfxx::error(idfxx::errc::fail);
+        TEST_ASSERT_TRUE(second.try_deconfigure().has_value());
+        TEST_ASSERT_TRUE(first.frequency() == frequency);
+        TEST_ASSERT_EQUAL(rc_fast + 1, users[ESP_SLEEP_DIG_USE_RC_FAST_MODE]);
+    }
+    deconfigure_all_timers();
+}
+
+TEST_CASE("auto try_start that fails does not keep a timer", "[idfxx][pwm][auto][clock]") {
+    deconfigure_all_timers();
+    auto out = try_start(
+        idfxx::gpio_18, {.frequency = 5000_Hz, .resolution_bits = 13}, {.hpoint = 1u << 13}
+    );
+    TEST_ASSERT_FALSE(out.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(idfxx::errc::invalid_arg), out.error().value());
+    for (auto tmr : {timer{timer_0}, timer{timer_1}, timer{timer_2}, timer{timer_3}}) {
+        TEST_ASSERT_FALSE(tmr.is_configured());
+    }
 }
 
 // =============================================================================
