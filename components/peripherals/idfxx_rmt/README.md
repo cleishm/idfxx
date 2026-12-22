@@ -152,8 +152,9 @@ if (auto r = t->try_wait_for(100ms); !r) { /* idfxx::errc::timeout or std::errc:
 - `invert`: default false.
 - `dma` (targets with RMT DMA), `allow_power_down` (targets with RMT sleep retention): default
   false.
-- `intr_priority`: an `idfxx::intr_level` from `level_1` to `level_3`. Default `std::nullopt`, so
-  that the driver chooses.
+- `intr_level`: an `idfxx::intr_level` from `level_1` to `level_3`. Default `std::nullopt`, so
+  that the driver chooses. Give the channels that exist at the same time the same level. An RX
+  channel that uses DMA ignores it.
 - `initial_level` (ESP-IDF 5.5.2 or later): default `level::low`.
 
 `transmit_options` fields: `end_level` (default `level::low`) and `loop_count` (default 1, targets
@@ -199,7 +200,9 @@ filter) and `idle_threshold` (required: a level that lasts longer ends the recep
 ## Error Handling
 
 - `errc::invalid_arg`:
-  - an invalid configuration (pin, resolution, memory size, queue depth or interrupt priority)
+  - an invalid configuration (pin, resolution, memory size, queue depth or interrupt level)
+  - on ESP-IDF 6.0 and earlier, an `intr_level` that differs from the level of the channels that
+    exist
   - with `CONFIG_RMT_TX_ISR_CACHE_SAFE`, transmission data that is not in internal RAM
   - empty data or an empty buffer, or a loop count of 0
   - a carrier with a frequency that is not positive or a duty cycle that is not between 0 and 1
@@ -217,7 +220,8 @@ filter) and `idle_threshold` (required: a level that lasts longer ends the recep
   - a transmission that `disable()` or `stop()` canceled, or whose transfer was destroyed while the
     channel was disabled. It may not have been sent in full.
   - a reception that `disable()` or `stop()` canceled. It may not have been received in full.
-- `errc::not_found`: no free channel, DMA channel or sync controller.
+- `errc::not_found`: no free channel, DMA channel or sync controller, or no free interrupt at the
+  `intr_level`.
 - `errc::timeout`: a transfer or reception did not end in time.
 
 ## Important Notes

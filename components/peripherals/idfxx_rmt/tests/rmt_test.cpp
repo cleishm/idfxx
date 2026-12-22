@@ -434,12 +434,12 @@ TEST_CASE("tx_channel::make rejects invalid configurations", "[idfxx][rmt]") {
     TEST_ASSERT_TRUE(!no_queue && no_queue.error() == idfxx::errc::invalid_arg);
 
     auto prio4 = tx_channel::make(
-        {.pin = loopback_pin, .resolution = resolution, .intr_priority = idfxx::intr_level::level_4}
+        {.pin = loopback_pin, .resolution = resolution, .intr_level = idfxx::intr_level::level_4}
     );
     TEST_ASSERT_TRUE(!prio4 && prio4.error() == idfxx::errc::invalid_arg);
 
     auto nmi = tx_channel::make(
-        {.pin = loopback_pin, .resolution = resolution, .intr_priority = idfxx::intr_level::nmi}
+        {.pin = loopback_pin, .resolution = resolution, .intr_level = idfxx::intr_level::nmi}
     );
     TEST_ASSERT_TRUE(!nmi && nmi.error() == idfxx::errc::invalid_arg);
 }
@@ -452,25 +452,25 @@ TEST_CASE("rx_channel::make rejects invalid configurations", "[idfxx][rmt]") {
     TEST_ASSERT_TRUE(!zero_res && zero_res.error() == idfxx::errc::invalid_arg);
 
     auto prio = rx_channel::make(
-        {.pin = loopback_pin, .resolution = resolution, .intr_priority = idfxx::intr_level::level_5}
+        {.pin = loopback_pin, .resolution = resolution, .intr_level = idfxx::intr_level::level_5}
     );
     TEST_ASSERT_TRUE(!prio && prio.error() == idfxx::errc::invalid_arg);
 }
 
 TEST_CASE("channels accept the low and medium interrupt levels", "[idfxx][rmt]") {
     auto tx = tx_channel::make(
-        {.pin = loopback_pin, .resolution = resolution, .intr_priority = idfxx::intr_level::level_3}
+        {.pin = loopback_pin, .resolution = resolution, .intr_level = idfxx::intr_level::level_3}
     );
     TEST_ASSERT_TRUE(tx.has_value());
     auto rx = rx_channel::make(
-        {.pin = second_pin, .resolution = resolution, .intr_priority = idfxx::intr_level::level_3}
+        {.pin = second_pin, .resolution = resolution, .intr_level = idfxx::intr_level::level_3}
     );
     TEST_ASSERT_TRUE(rx.has_value());
 }
 
 TEST_CASE("channels accept the lowest interrupt level", "[idfxx][rmt]") {
     auto tx = tx_channel::make(
-        {.pin = loopback_pin, .resolution = resolution, .intr_priority = idfxx::intr_level::level_1}
+        {.pin = loopback_pin, .resolution = resolution, .intr_level = idfxx::intr_level::level_1}
     );
     TEST_ASSERT_TRUE(tx.has_value());
 }
