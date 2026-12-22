@@ -211,7 +211,10 @@ public:
         /// shorter than this. Higher values filter more noise, and 0 turns the filter off. The
         /// maximum is 7 on the ESP32 and 15 on other targets.
         uint8_t glitch_ignore_cnt = 7;
-        /// Interrupt priority level, or empty for automatic.
+        /// Interrupt priority level: `intr_level::level_1`, `level_2` or `level_3`. Without a
+        /// value, the driver chooses the level.
+        /// @note This has no effect with ESP-IDF 6.1 and earlier. The driver accepts the value, but
+        ///       still chooses any level from 1 to 3.
         std::optional<idfxx::intr_level> intr_level = {};
         /// Enable internal pull-up resistors on SDA and SCL.
         bool enable_internal_pullup = true;
@@ -272,10 +275,10 @@ public:
      *
      * @return The new master_bus, or an error.
      * @retval idfxx::errc::invalid_arg @p cfg is invalid. One of these is true:
-     *         - config::sda or config::scl is not connected, or the driver rejected the pins
-     *           or the interrupt level.
+     *         - config::sda or config::scl is not connected, or the driver rejected the pins.
      *         - config::frequency is 0 Hz or less, or does not fit in 32 bits.
      *         - config::glitch_ignore_cnt is higher than the target's maximum.
+     *         - config::intr_level is higher than `intr_level::level_3`.
      * @retval idfxx::errc::invalid_state @p port is already in use.
      * @retval idfxx::errc::not_supported @p cfg has a setting that the target or port doesn't
      * support, such as config::allow_pd on a target that can't keep the bus powered down during

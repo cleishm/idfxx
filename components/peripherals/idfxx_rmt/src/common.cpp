@@ -69,23 +69,6 @@ rmt_clock_source_t to_idf(enum clk_source src) {
     return RMT_CLK_SRC_DEFAULT;
 }
 
-result<int> to_idf_intr_priority(const std::optional<idfxx::intr_level>& priority) {
-    if (!priority) {
-        return 0;
-    }
-    // The driver accepts the low and medium levels, which C and C++ handlers can serve.
-    switch (*priority) {
-    case idfxx::intr_level::level_1:
-        return 1;
-    case idfxx::intr_level::level_2:
-        return 2;
-    case idfxx::intr_level::level_3:
-        return 3;
-    default:
-        return error(errc::invalid_arg);
-    }
-}
-
 result<void> apply_carrier(
     rmt_channel_handle_t channel,
     const std::optional<carrier_fields>& carrier,

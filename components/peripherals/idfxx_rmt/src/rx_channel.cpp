@@ -156,7 +156,7 @@ result<rx_channel> rx_channel::make(config cfg) {
     if (!resolution) {
         return error(resolution.error());
     }
-    auto priority = internal::to_idf_intr_priority(cfg.intr_priority);
+    auto priority = idfxx::detail::to_idf_intr_priority(cfg.intr_priority);
     if (!priority) {
         return error(priority.error());
     }

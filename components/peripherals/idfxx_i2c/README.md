@@ -370,8 +370,8 @@ the exception-based methods).
 **Construction** (`master_bus`, `master_device`):
 - `idfxx::errc::invalid_arg` - An unconnected SDA/SCL pin, a `frequency` or `scl_speed` that is not
   positive or does not fit in 32 bits, a `glitch_ignore_cnt` above the target's maximum (7 on the
-  ESP32, 15 on other targets), a non-positive `scl_wait`, or a
-  configuration the driver rejects (pins, interrupt level)
+  ESP32, 15 on other targets), an `intr_level` above `level_3`, a non-positive `scl_wait`, or pins
+  that the driver rejects
 - `idfxx::errc::invalid_state` - The port is already in use
 - `idfxx::errc::not_supported` - A setting the target or port doesn't support, such as `allow_pd` or
   an LP I2C clock source

@@ -9,6 +9,7 @@
 
 #include <esp_idf_version.h>
 #include <esp_intr_alloc.h>
+#include <optional>
 #include <type_traits>
 
 using namespace idfxx;
@@ -183,4 +184,23 @@ TEST_CASE("intr_level and intr_flag can be combined for ESP-IDF", "[idfxx][hw_su
     int combined = static_cast<int>(to_underlying(levels)) | static_cast<int>(to_underlying(f));
 
     TEST_ASSERT_EQUAL_INT(ESP_INTR_FLAG_LEVEL1 | ESP_INTR_FLAG_LEVEL2 | ESP_INTR_FLAG_IRAM, combined);
+}
+
+// --- detail::to_idf_intr_priority ---
+
+TEST_CASE("to_idf_intr_priority converts the low and medium levels", "[idfxx][hw_support][intr_alloc]") {
+    TEST_ASSERT_TRUE(detail::to_idf_intr_priority(intr_level::level_1) == 1);
+    TEST_ASSERT_TRUE(detail::to_idf_intr_priority(intr_level::level_2) == 2);
+    TEST_ASSERT_TRUE(detail::to_idf_intr_priority(intr_level::level_3) == 3);
+}
+
+TEST_CASE("to_idf_intr_priority returns 0 without a level", "[idfxx][hw_support][intr_alloc]") {
+    TEST_ASSERT_TRUE(detail::to_idf_intr_priority(std::nullopt) == 0);
+}
+
+TEST_CASE("to_idf_intr_priority rejects the high levels", "[idfxx][hw_support][intr_alloc]") {
+    for (auto level : {intr_level::level_4, intr_level::level_5, intr_level::level_6, intr_level::nmi}) {
+        auto priority = detail::to_idf_intr_priority(level);
+        TEST_ASSERT_TRUE(!priority && priority.error() == errc::invalid_arg);
+    }
 }

@@ -6,7 +6,6 @@
 #include <idfxx/i2c/master>
 
 #include <algorithm>
-#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <driver/i2c_master.h>
@@ -87,6 +86,13 @@ static result<i2c_master_bus_handle_t> make_bus(enum port port, const master_bus
         ESP_LOGD(TAG, "Field 'glitch_ignore_cnt' has an invalid value");
         return error(errc::invalid_arg);
     }
+    // Check the level before the call to the driver. In ESP-IDF 6.0 and earlier, the driver does
+    // not release the port when it rejects the priority.
+    auto intr_priority = idfxx::detail::to_idf_intr_priority(cfg.intr_level);
+    if (!intr_priority) {
+        ESP_LOGD(TAG, "Field 'intr_level' has an invalid value");
+        return error(intr_priority.error());
+    }
 
     i2c_master_bus_config_t bus_config{
         .i2c_port = std::to_underlying(port),
@@ -94,9 +100,7 @@ static result<i2c_master_bus_handle_t> make_bus(enum port port, const master_bus
         .scl_io_num = cfg.scl->idf_num(),
         .clk_source = to_idf(cfg.clk_source),
         .glitch_ignore_cnt = cfg.glitch_ignore_cnt,
-        .intr_priority = cfg.intr_level
-            ? std::countr_zero(static_cast<unsigned>(std::to_underlying(*cfg.intr_level)))
-            : 0,
+        .intr_priority = *intr_priority,
         .trans_queue_depth = 0, // Transfers finish before the driver call returns
         .flags = {
             .enable_internal_pullup = cfg.enable_internal_pullup ? 1u : 0u,

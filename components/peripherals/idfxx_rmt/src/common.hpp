@@ -24,9 +24,6 @@ inline constexpr const char* TAG = "idfxx::rmt";
 // Converts a clock source to the driver's value.
 rmt_clock_source_t to_idf(enum clk_source src);
 
-// Converts an interrupt priority to the driver's value: 0 lets the driver choose.
-result<int> to_idf_intr_priority(const std::optional<idfxx::intr_level>& priority);
-
 // Checks a resolution and converts it to the driver's value.
 result<uint32_t> to_idf_resolution(quanta::frequency::hertz resolution);
 

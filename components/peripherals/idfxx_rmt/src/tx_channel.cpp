@@ -372,7 +372,7 @@ result<tx_channel> tx_channel::make(config cfg) {
     if (cfg.queue_depth == 0) {
         return error(errc::invalid_arg);
     }
-    auto priority = internal::to_idf_intr_priority(cfg.intr_priority);
+    auto priority = idfxx::detail::to_idf_intr_priority(cfg.intr_priority);
     if (!priority) {
         return error(priority.error());
     }
