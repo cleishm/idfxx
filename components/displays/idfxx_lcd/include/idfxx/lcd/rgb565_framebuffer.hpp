@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <span>
 #include <utility>
 #include <vector>
@@ -81,10 +82,14 @@ public:
      * @param height Height in pixels. Must be non-zero.
      *
      * @return The new rgb565_framebuffer, or an error.
-     * @retval idfxx::errc::invalid_arg if @p width or @p height is zero.
+     * @retval idfxx::errc::invalid_arg if @p width or @p height is zero, or the size in bytes
+     * does not fit in a `size_t`.
      */
     [[nodiscard]] static result<rgb565_framebuffer> make(size_t width, size_t height) {
         if (width == 0 || height == 0) {
+            return error(errc::invalid_arg);
+        }
+        if (width > SIZE_MAX / sizeof(rgb565) / height) {
             return error(errc::invalid_arg);
         }
         return rgb565_framebuffer{width, height, std::vector<rgb565>(width * height)};

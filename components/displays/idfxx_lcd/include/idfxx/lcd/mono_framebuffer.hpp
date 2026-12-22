@@ -75,14 +75,18 @@ public:
      * @param height Height in pixels. Must be non-zero and a multiple of 8.
      *
      * @return The new mono_framebuffer, or an error.
-     * @retval idfxx::errc::invalid_arg if @p width is zero, or @p height is zero or not a multiple
-     * of 8.
+     * @retval idfxx::errc::invalid_arg if @p width is zero, @p height is zero or not a multiple
+     * of 8, or the size in bytes does not fit in a `size_t`.
      */
     [[nodiscard]] static result<mono_framebuffer> make(size_t width, size_t height) {
         if (width == 0 || height == 0 || height % 8 != 0) {
             return error(errc::invalid_arg);
         }
-        return mono_framebuffer{width, height, std::vector<uint8_t>(width * height / 8)};
+        const size_t pages = height / 8;
+        if (width > SIZE_MAX / pages) {
+            return error(errc::invalid_arg);
+        }
+        return mono_framebuffer{width, height, std::vector<uint8_t>(width * pages)};
     }
 
     /** @brief Returns the width in pixels. */

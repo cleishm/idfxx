@@ -55,6 +55,13 @@ static_assert(std::is_move_assignable_v<rgb565_framebuffer>);
 // =============================================================================
 
 TEST_CASE("rgb565_framebuffer::make rejects invalid dimensions", "[idfxx][lcd]") {
+    // The number of bytes wraps to zero, or to a small value.
+    for (auto [width, height] : {std::pair<size_t, size_t>{65536, 65536}, {65536, 32768}, {SIZE_MAX, 2}, {SIZE_MAX, SIZE_MAX}}) {
+        auto too_large = rgb565_framebuffer::make(width, height);
+        TEST_ASSERT_FALSE(too_large.has_value());
+        TEST_ASSERT_EQUAL(std::to_underlying(idfxx::errc::invalid_arg), too_large.error().value());
+    }
+
     auto zero_width = rgb565_framebuffer::make(0, 320);
     TEST_ASSERT_FALSE(zero_width.has_value());
     TEST_ASSERT_EQUAL(std::to_underlying(idfxx::errc::invalid_arg), zero_width.error().value());
