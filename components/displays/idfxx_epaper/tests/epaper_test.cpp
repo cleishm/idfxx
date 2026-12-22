@@ -1430,6 +1430,25 @@ TEST_CASE("epaper panel restore_baseline failure invalidates the baseline", "[id
     TEST_ASSERT_EQUAL(std::to_underlying(refresh_mode::partial), std::to_underlying(display.refreshes.back()));
 }
 
+TEST_CASE("epaper framebuffers reject a size that overflows", "[idfxx][epaper]") {
+    const auto invalid_arg = std::to_underlying(idfxx::errc::invalid_arg);
+    // The number of bytes wraps to zero, or to a small value.
+    for (auto [width, height] :
+         {std::pair<size_t, size_t>{524288, 65536}, {SIZE_MAX, SIZE_MAX}, {SIZE_MAX - 6, 16}, {8, SIZE_MAX}}) {
+        if (width != 8) {
+            auto mono = mono_framebuffer::make(width, height);
+            TEST_ASSERT_FALSE(mono.has_value());
+            TEST_ASSERT_EQUAL(invalid_arg, mono.error().value());
+        }
+        auto gray = gray4_framebuffer::make(width, height);
+        TEST_ASSERT_FALSE(gray.has_value());
+        TEST_ASSERT_EQUAL(invalid_arg, gray.error().value());
+        auto color = color6_framebuffer::make(width, height);
+        TEST_ASSERT_FALSE(color.has_value());
+        TEST_ASSERT_EQUAL(invalid_arg, color.error().value());
+    }
+}
+
 TEST_CASE("epaper panel display dimensions equal the panel dimensions", "[idfxx][epaper]") {
     recording_epaper_panel display(122, 250);
     TEST_ASSERT_EQUAL(122, display.display_width());
