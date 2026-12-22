@@ -222,6 +222,13 @@ leading `///` comments instead.
 - **Namespaces**: nested under `idfxx` (`idfxx::gpio`, `idfxx::i2c`)
 - **Constants**: `constexpr` preferred over `#define`
 
+### ESP-IDF Version Differences
+
+Where a higher minimum ESP-IDF version would change the approach or the design, say so in a code
+comment at the place where the change would be made. Name the version, and say what replaces the code
+and what must stay. The comment is not needed if the preprocessor directives
+(`#if ESP_IDF_VERSION ...`) already make it clear.
+
 ### Documentation
 
 **Focus on API purpose, not implementation**: Documentation should describe what the API provides
