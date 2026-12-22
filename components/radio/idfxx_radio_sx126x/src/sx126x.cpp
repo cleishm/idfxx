@@ -1271,6 +1271,11 @@ result<void> sx126x::do_start_listening(
     if (!_state) {
         return error(errc::invalid_state);
     }
+    // The chip counts in steps of 15.625 us. A shorter window would be zero.
+    if (internal::duty_cycle_steps(rx_period) == 0 ||
+        internal::duty_cycle_steps(sleep_period) == 0) {
+        return error(errc::invalid_arg);
+    }
     // SetRxDutyCycle (§13.1.7): the chip alternates receive and sleep windows.
     auto params = internal::pack_rx_duty_cycle(rx_period, sleep_period);
     return arm_stream_receive(*_state, internal::op_set_rx_duty_cycle, params, sleep_period);

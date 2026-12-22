@@ -264,6 +264,7 @@ Uses `idfxx::result<T>` / `idfxx::errc` from `idfxx_core`:
 
 - `errc::timeout` — BUSY did not go low in time, or a blocking call timed out.
 - `errc::invalid_arg` — requested output power is outside the variant's supported range, a
+  duty-cycle window is shorter than 16 µs, a
   configuration value is out of range, a low-level opcode frame is too long, or a buffer
   access is larger than the chip's 256-byte data buffer.
 - `errc::invalid_state` — operation called in an incompatible state.

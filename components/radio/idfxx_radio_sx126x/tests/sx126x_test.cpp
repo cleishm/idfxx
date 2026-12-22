@@ -960,3 +960,21 @@ TEST_CASE("sx126x keeps the pull that is set on DIO1", "[idfxx][radio][sx126x][h
     TEST_ASSERT_TRUE(dio1.get_level() == idfxx::gpio::level::high);
     lower_dio1();
 }
+
+TEST_CASE("sx126x rejects a duty-cycle window of no length", "[idfxx][radio][sx126x][hw]") {
+    isr_service_guard isr;
+    auto& bus = make_unpopulated_bus();
+    auto cfg = no_chip_config();
+    cfg.warm_start = true;
+    auto& radio = held_radio().emplace(sx126x::make(bus, cfg));
+    TEST_ASSERT_TRUE(radio.has_value());
+
+    // The chip counts windows in steps of 15.625 us, so 15 us would be a window of no length.
+    constexpr std::chrono::microseconds too_short{15};
+    constexpr std::chrono::milliseconds valid{10};
+    for (auto cycle : {rx_duty_cycle{too_short, valid}, rx_duty_cycle{valid, too_short}}) {
+        auto r = radio->try_start_listening(cycle);
+        TEST_ASSERT_FALSE(r.has_value());
+        TEST_ASSERT_TRUE(r.error() == idfxx::errc::invalid_arg);
+    }
+}
