@@ -327,6 +327,10 @@ struct sx126x::state {
     // resume_servicing().
     std::atomic<bool> leave_pending{false};
 
+    // Whether the destructor has started, so that the DIO1 interrupt stays
+    // disabled once its handler is removed. Guarded by `service_mu`.
+    bool closing = false;
+
     // Whether the chip raises DIO1 only for rx_done, as in a leave_pending
     // listen, rather than for the IRQs in dio1_mask(). Written under `mode_mu`.
     // The start of an operation reads it without the mutex.
@@ -348,6 +352,12 @@ struct sx126x::state {
     /// to the RTC controller, and held. Its level and edges then do not reach
     /// the digital GPIO.
     [[nodiscard]] result<void> route_dio1();
+
+    /// Enables the DIO1 interrupt, which the ISR disables each time that it runs.
+    /// Returns false, and leaves the interrupt disabled, while DIO1 is high: the
+    /// IRQs must be cleared first. No-op while the worker leaves the chip alone.
+    /// Requires `service_mu` held.
+    [[nodiscard]] bool enable_dio1_interrupt();
 
     /// Lets the worker service the chip again after sx126x_stop_servicing().
     /// No-op if servicing has not stopped. Notifies the worker, because an IRQ

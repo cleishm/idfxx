@@ -15,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <tuple>
 #include <utility>
 
 namespace idfxx::radio {
@@ -328,8 +329,7 @@ result<void> sx126x_stop_servicing(sx126x::state& s) {
         std::lock_guard service(s.service_mu);
         s.leave_pending = true;
     }
-    // A pending packet holds DIO1 high. A GPIO wake from light sleep makes the
-    // interrupt level-triggered, and it would then run at once.
+    // A pending packet holds DIO1 high, so the interrupt would run at once.
     s.cfg.dio1->intr_disable();
     // The worker now leaves the chip alone. Handle the IRQs that it did not
     // read, so that a packet from an earlier listen is not lost.
@@ -362,6 +362,9 @@ void sx126x_dio1_isr_thunk(void* arg) {
     if (s.cfg.dio1->get_level() == gpio::level::high) {
         s.dio1_edge_us.store(esp_timer_get_time());
     }
+    // DIO1 stays high until the worker has cleared the IRQs. The worker then
+    // enables the interrupt again.
+    s.cfg.dio1->intr_disable();
     idfxx::yield_from_isr(s.worker->notify_from_isr());
 }
 
@@ -382,13 +385,23 @@ void sx126x_worker_fn(task::self& self, sx126x::state& s) {
     // Whether IRQs that the worker handled are still set, because their clear
     // did not happen. The worker then reads again soon, to clear them.
     bool clear_pending = false;
+    // Whether the last pass found the chip in a sleep window. It has then set
+    // the time of the next read.
+    bool in_sleep_window = false;
     while (!self.stop_requested()) {
-        // Wait for an ISR notification, with a poll fallback. DIO1 is
-        // edge-triggered, so a missed edge (e.g. a transient SPI failure
-        // aborting the drain loop below while the line is still high, or an
-        // edge lost during a flash-cache-disabled window) would otherwise
-        // leave the chip's IRQ latched and the line high forever. With the
-        // periodic status poll, a missed edge causes only a bounded delay.
+        // Enable the DIO1 interrupt again if the ISR has disabled it and the
+        // last pass did not. DIO1 is still high if that pass could not clear
+        // the IRQs. Read them again soon then, or after the sleep window.
+        {
+            std::lock_guard service(s.service_mu);
+            if (!s.enable_dio1_interrupt() && !in_sleep_window) {
+                next_wait = std::min(next_wait, retry_period);
+            }
+        }
+        in_sleep_window = false;
+        // Wait for an ISR notification, with a poll fallback. The poll finds
+        // IRQs that are not routed to DIO1. It also limits the delay when DIO1
+        // does not reach the GPIO, for example after an ext1 wake.
         const bool notified = self.wait_for(next_wait);
         next_wait = poll_period;
         if (self.stop_requested()) {
@@ -460,6 +473,7 @@ void sx126x_worker_fn(task::self& self, sx126x::state& s) {
                 if (sleep_us != 0 &&
                     (clear_pending || s.cfg.dio1->get_level() == gpio::level::high)) {
                     next_wait = std::min(poll_period, std::chrono::microseconds(sleep_us));
+                    in_sleep_window = true;
                 }
                 break;
             }
@@ -496,6 +510,9 @@ void sx126x_worker_fn(task::self& self, sx126x::state& s) {
                 seen = **read;
                 clear_pending = seen.clear_pending;
             }
+            // The IRQs are cleared. Enable the interrupt before the packet is
+            // read, so that the ISR takes the time of the next IRQ.
+            std::ignore = s.enable_dio1_interrupt();
             if (seen.fresh == 0) {
                 if (clear_pending) {
                     next_wait = retry_period;

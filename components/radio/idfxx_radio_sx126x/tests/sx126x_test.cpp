@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <driver/gpio.h>
 #include <optional>
+#include <soc/gpio_struct.h>
 #include <system_error>
 #include <type_traits>
 #include <utility>
@@ -965,10 +966,7 @@ TEST_CASE("sx126x leaves a packet pending in the chip on request", "[idfxx][radi
     auto none = radio->try_adopt_pending();
     TEST_ASSERT_TRUE(none.has_value());
     TEST_ASSERT_FALSE(none->has_value());
-    // A GPIO wake from light sleep makes the interrupt level-triggered. It must not run the ISR
-    // without end while the packet is pending.
-    idfxx::gpio dio1 = idfxx::gpio_5;
-    dio1.set_intr_type(idfxx::gpio::intr_type::high_level);
+    // The level interrupt must not run the ISR without end while the packet is pending.
     raise_dio1();
     idfxx::delay(past_poll);
     TEST_ASSERT_TRUE(radio->current_mode() == chip_mode::rx);
@@ -1105,6 +1103,68 @@ TEST_CASE("sx126x services the chip again after a leave_pending listen", "[idfxx
     idfxx::delay(past_poll);
     TEST_ASSERT_TRUE(radio->current_mode() == chip_mode::stdby);
     lower_dio1();
+}
+
+TEST_CASE("sx126x keeps a GPIO wake on DIO1 armed", "[idfxx][radio][sx126x][hw]") {
+    auto& radio = make_warm_radio();
+    lower_dio1();
+    idfxx::gpio dio1 = idfxx::gpio_5;
+    // A GPIO wake uses the interrupt type of the pin, and wakes the host only on a level.
+    auto wakes_on_high = [&] { return GPIO.pin[dio1.num()].int_type == GPIO_INTR_HIGH_LEVEL; };
+
+    TEST_ASSERT_TRUE(dio1.try_wakeup_enable(idfxx::gpio::intr_type::high_level).has_value());
+    const bool leave_pending =
+        radio->try_start_listening(test_cycle, sx126x::leave_pending).has_value() && wakes_on_high();
+    const bool standby = radio->try_standby().has_value() && wakes_on_high();
+    const bool listening = radio->try_start_listening(test_cycle).has_value() && wakes_on_high();
+    TEST_ASSERT_TRUE(dio1.try_wakeup_disable().has_value());
+    TEST_ASSERT_TRUE(leave_pending);
+    TEST_ASSERT_TRUE(standby);
+    TEST_ASSERT_TRUE(listening);
+}
+
+TEST_CASE("sx126x starts and stops while a GPIO wake is armed and DIO1 is high", "[idfxx][radio][sx126x][hw]") {
+    isr_service_guard isr;
+    auto& bus = make_unpopulated_bus();
+    auto cfg = no_chip_config();
+    cfg.warm_start = true;
+    raise_dio1();
+    idfxx::gpio dio1 = idfxx::gpio_5;
+    TEST_ASSERT_TRUE(dio1.try_wakeup_enable(idfxx::gpio::intr_type::high_level).has_value());
+
+    // The level interrupt must not run without end before the driver has its handler in place, or
+    // after it has removed it.
+    auto& radio = held_radio().emplace(sx126x::make(bus, cfg));
+    const bool started = radio.has_value();
+    // The packet that raised DIO1 is still pending. Its CRC check fails.
+    std::error_code pending;
+    if (started) {
+        if (auto r = radio->try_adopt_pending(); !r) {
+            pending = r.error();
+        }
+    }
+    held_radio().reset();
+    TEST_ASSERT_TRUE(dio1.try_wakeup_disable().has_value());
+    lower_dio1();
+    TEST_ASSERT_TRUE(started);
+    TEST_ASSERT_TRUE(pending == idfxx::errc::invalid_crc);
+}
+
+TEST_CASE("sx126x handles each packet at its DIO1 interrupt", "[idfxx][radio][sx126x][hw]") {
+    auto& radio = make_warm_radio();
+    lower_dio1();
+    TEST_ASSERT_TRUE(radio->try_standby().has_value());
+
+    // The ISR disables the interrupt, so the worker must enable it again for the second packet.
+    for (int i = 0; i < 2; ++i) {
+        TEST_ASSERT_TRUE(radio->try_start_listening(test_cycle).has_value());
+        raise_dio1();
+        // Shorter than the worker's 1 s poll, so only the interrupt can end the listen in time.
+        idfxx::delay(std::chrono::milliseconds{200});
+        TEST_ASSERT_TRUE(radio->current_mode() == chip_mode::stdby);
+        lower_dio1();
+        idfxx::delay(std::chrono::milliseconds{100});
+    }
 }
 
 TEST_CASE("sx126x keeps its output pins driven in light sleep", "[idfxx][radio][sx126x][hw]") {

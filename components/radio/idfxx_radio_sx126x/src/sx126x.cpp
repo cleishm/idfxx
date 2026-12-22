@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <soc/gpio_struct.h>
 #include <tuple>
 #include <utility>
 
@@ -581,7 +582,9 @@ result<gpio::unique_isr_handle> setup_dio1_isr(sx126x::state& s) {
     if (auto e = s.route_dio1(); !e) {
         return error(e.error());
     }
-    dio1.set_intr_type(gpio::intr_type::posedge);
+    // The chip holds DIO1 high until its IRQs are cleared, so the interrupt is
+    // level-triggered. A GPIO wake from light sleep uses the same type.
+    dio1.set_intr_type(gpio::intr_type::high_level);
     auto h = dio1.try_isr_handler_add(&sx126x_dio1_isr_thunk, &s);
     if (!h) {
         return error(h.error());
@@ -656,8 +659,16 @@ result<void> sx126x::state::route_dio1() {
         // rtc_gpio_deinit() also disables the pulls of the pad on some targets.
         // Keep the pulls that the application has set.
         const auto pad = dio1.get_state();
+        const bool wake_armed = GPIO.pin[num].wakeup_enable;
         if (auto e = wrap(rtc_gpio_deinit(num)); !e) {
             return e;
+        }
+        // It also turns off a clock that a GPIO wake uses on some targets. Keep
+        // a wake that the application has armed.
+        if (wake_armed) {
+            if (auto e = dio1.try_wakeup_enable(gpio::intr_type::high_level); !e) {
+                return e;
+            }
         }
         const auto pull = pad.pullup_enabled && pad.pulldown_enabled
             ? gpio::pull_mode::pullup_pulldown
@@ -672,14 +683,27 @@ result<void> sx126x::state::route_dio1() {
     return dio1.try_set_direction(gpio::mode::input);
 }
 
+bool sx126x::state::enable_dio1_interrupt() {
+    if (leave_pending || closing) {
+        return true;
+    }
+    if (cfg.dio1->get_level() == gpio::level::high) {
+        return false;
+    }
+    cfg.dio1->intr_enable();
+    return true;
+}
+
 void sx126x::state::resume_servicing() {
     if (!leave_pending.exchange(false)) {
         return;
     }
-    // The enable drops an edge that the pin latched while its interrupt was
-    // disabled.
-    cfg.dio1->set_intr_type(gpio::intr_type::posedge);
-    cfg.dio1->intr_enable();
+    {
+        std::lock_guard service(service_mu);
+        // While DIO1 is high, the worker enables the interrupt after it has
+        // cleared the IRQs.
+        std::ignore = enable_dio1_interrupt();
+    }
     worker->try_notify();
 }
 
@@ -1091,6 +1115,10 @@ sx126x::state::~state() {
     // to sleep. This code runs here rather than in ~sx126x, so move-assignment,
     // which destroys the replaced state via unique_ptr, also tears down
     // cleanly.
+    {
+        std::lock_guard service(service_mu);
+        closing = true;
+    }
     dio1_isr = gpio::unique_isr_handle{};
     worker.reset();
     // With the worker joined, nothing can complete an in-flight operation any
@@ -1249,9 +1277,9 @@ result<sx126x> sx126x::make(spi::master_bus& bus, config cfg) {
     if (s->leave_pending) {
         s->cfg.dio1->intr_disable(); // resume_servicing() enables it
     }
-    // Setting up the pin can latch an edge while DIO1 is already high, for
-    // example for a packet that the chip received before a warm start. Forget
-    // it, so that such an edge gives no receive time.
+    // The ISR runs at once if DIO1 is already high, for example for a packet that
+    // the chip received before a warm start. Forget that time, because it is not
+    // the receive time.
     {
         std::lock_guard spi(s->spi_mu);
         s->forget_dio1_edge();
