@@ -134,6 +134,7 @@ Timer and output operations return `idfxx::result<T>` or throw `std::system_erro
   no longer drives its channel
 - `fail` — Requested frequency cannot be achieved, or a fade operation was called before the fade
   service was installed
+- `std::errc::operation_canceled` — A fade was stopped while a fade method waited for its end
 
 ## Important Notes
 
@@ -160,8 +161,13 @@ Timer and output operations return `idfxx::result<T>` or throw `std::system_erro
   configured after the output is destroyed. Another start with the same configuration uses it again.
   Call `output.timer().deconfigure()` after the output is gone if another timer needs a different
   clock source.
-- **Setting a duty ends a fade**: `set_duty()` stops a fade in progress. The ESP32 cannot stop a
-  fade, so `set_duty()` waits there until the fade ends.
+- **A new duty or fade replaces a fade in progress**: `set_duty()` and `fade_to()` stop a fade that
+  is in progress. A task that waits for the stopped fade with `fade_mode::wait_done` gets
+  `std::errc::operation_canceled`. The ESP32 cannot stop a fade, so `set_duty()` and `fade_to()`
+  wait there until the fade ends.
+- **Paused timers**: A fade does not advance while its timer is paused. `multi_fade()` fails with
+  `invalid_state` while the timer is paused. On the ESP32, `start()`, `set_duty()` and `fade_to()`
+  also fail.
 - **Output cleanup**: `output` destructor stops PWM, and the GPIO keeps driving an idle level. This
   is the level that `stop()` set, if the output is stopped. Otherwise it is low, or high if the
   output is inverted. Before another device drives the same line, make the GPIO an input with
@@ -170,7 +176,8 @@ Timer and output operations return `idfxx::result<T>` or throw `std::system_erro
   after a timer was configured
 - **Exceptions in callbacks**: Fade-end callbacks run in ISR context and must not throw, as throwing
   is not permitted there
-- **Thread safety**: `set_duty()` and fade operations use thread-safe ESP-IDF APIs
+- **Thread safety**: Several tasks can call `set_duty()`, `stop()` and the fade methods of the same
+  output
 
 ## License
 

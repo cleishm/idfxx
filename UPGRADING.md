@@ -165,8 +165,18 @@ not yet released are under Unreleased.
   line, first make the GPIO an input with `gpio::set_direction()`.
 - An output that starts on a GPIO that another output drives stops the other output. In 3.x, the new
   output lost its signal when the other output was destroyed.
-- A new duty stops a fade in progress, except on the ESP32. In 3.x, setting the duty waited until
-  the fade ended.
+- A new duty or a new fade stops a fade in progress, except on the ESP32. In 3.x, both waited until
+  the fade ended. To keep the old behavior, start the first fade with `fade_mode::wait_done`.
+- A fade with `fade_mode::wait_done` fails with `std::errc::operation_canceled` if the fade is
+  stopped before its end. In 3.x, the wait had no error for this.
+- On the ESP32, starting an output, setting a duty and starting a fade fail with
+  `idfxx::errc::invalid_state` while the timer is paused. In 3.x, they could block until the timer
+  was resumed.
+- `multi_fade()` fails with `idfxx::errc::invalid_arg` if its steps move the duty out of the range
+  [0, `max_ticks()`]. In 3.x, the duty jumped between 0% and 100%.
+- `multi_fade()` waits for three PWM periods before the fade starts, and fails with
+  `idfxx::errc::invalid_state` while the timer is paused. In 3.x, the app could abort if a change of
+  the duty had not ended.
 - `duty()`, `duty_ticks()` and `pulse_width()` return 0 for an output that no longer drives its
   channel. In 3.x, they returned the last duty.
 - `set_period()` fails with `idfxx::errc::fail` for a period longer than 1 second. In 3.x, it failed

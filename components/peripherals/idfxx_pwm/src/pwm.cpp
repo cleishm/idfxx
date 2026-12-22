@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Chris Leishman
 
+#include <idfxx/memory>
 #include <idfxx/pwm>
 
 #include <algorithm>
@@ -9,9 +10,14 @@
 #include <cmath>
 #include <cstdint>
 #include <driver/ledc.h>
+#include <esp_attr.h>
 #include <esp_clk_tree.h>
 #include <esp_idf_version.h>
 #include <esp_log.h>
+#include <esp_private/esp_ipc.h>
+#include <esp_rom_sys.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -19,6 +25,9 @@
 #include <span>
 #include <utility>
 #include <vector>
+#if SOC_LEDC_GAMMA_CURVE_FADE_SUPPORTED
+#include <soc/ledc_struct.h>
+#endif
 
 // Verify enum values match ESP-IDF constants
 using namespace idfxx::pwm;
@@ -51,7 +60,7 @@ struct timer_state {
     int64_t frequency_hz = 0;    // The requested frequency. The divider can round the actual one.
     // The source that the timer runs from. It is never auto_select once the timer is configured.
     enum clk_source clk_source = clk_source::auto_select;
-    bool paused = false; // protected by config_mutex, not by the mutex of the timer
+    std::atomic<bool> paused = false; // only changed with config_mutex locked
 };
 timer_state timers[LEDC_SPEED_MODE_MAX][SOC_LEDC_TIMER_NUM];
 
@@ -64,19 +73,169 @@ std::mutex config_mutex;
 
 using fade_callback = std::move_only_function<bool() const>;
 
-// The fade-end callback of a channel. The driver gets a pointer to the slot, which is never freed.
-// It does not get a pointer to the callback, because it can still use a pointer that was replaced.
-struct fade_cb_slot {
-    std::atomic<const fade_callback*> callback = nullptr;
-    std::atomic<uint32_t> running = 0; // the number of calls that are in progress
+// A task that waits for the end of a fade. It is in internal RAM, because the fade interrupt can
+// run while the flash cache is disabled.
+struct fade_waiter {
+    StaticSemaphore_t storage;
+    SemaphoreHandle_t sem = xSemaphoreCreateBinaryStatic(&storage);
+    fade_waiter* next = nullptr;
+    bool stopped = false;     // true if the fade was stopped before its end
+    bool until_pause = false; // true if the wait also ends when the timer of the fade pauses
 
-    // Replaces the callback. When this returns, the previous callback can be freed.
-    void set(const fade_callback* cb) {
-        callback = cb;
-        while (running != 0) {
+    fade_waiter() = default;
+    ~fade_waiter() { vSemaphoreDelete(sem); }
+    fade_waiter(const fade_waiter&) = delete;
+    fade_waiter& operator=(const fade_waiter&) = delete;
+
+    // Returns true if the fade reached its end, or false if it was stopped.
+    bool wait() {
+        xSemaphoreTake(sem, portMAX_DELAY);
+        return !stopped;
+    }
+
+    static void* operator new(size_t size) {
+        return idfxx::dram_allocator<std::byte>{}.allocate(size);
+    }
+    static void operator delete(void* p, size_t size) {
+        idfxx::dram_allocator<std::byte>{}.deallocate(static_cast<std::byte*>(p), size);
+    }
+};
+
+// Tracks the fade of a channel. A fade starts and stops with the mutex of the channel locked. The
+// fade interrupt ends it at any time, so `mux` protects the fields.
+struct fade_tracker {
+    portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+    bool running = false;
+    bool muted = false; // true if the callback is not called for the fade in progress
+    fade_waiter* waiters = nullptr;
+    const fade_callback* callback = nullptr;
+
+    void begin() {
+        portENTER_CRITICAL(&mux);
+        running = true;
+        muted = false;
+        portEXIT_CRITICAL(&mux);
+    }
+
+    bool is_running() {
+        portENTER_CRITICAL(&mux);
+        const bool result = running;
+        portEXIT_CRITICAL(&mux);
+        return result;
+    }
+
+    // Adds a task that waits for the end of the fade. Returns false if no fade is in progress.
+    bool add(fade_waiter& waiter) {
+        portENTER_CRITICAL(&mux);
+        const bool result = running;
+        if (result) {
+            waiter.next = waiters;
+            waiters = &waiter;
+        }
+        portEXIT_CRITICAL(&mux);
+        return result;
+    }
+
+    // Ends the fade before the interrupt does. Returns false if no fade was in progress. Otherwise
+    // the interrupt ignores the fade from now on, and the caller must call release() with `list`.
+    bool cancel(fade_waiter*& list) {
+        portENTER_CRITICAL(&mux);
+        const bool result = running;
+        running = false;
+        list = waiters;
+        waiters = nullptr;
+        portEXIT_CRITICAL(&mux);
+        return result;
+    }
+
+    // Prevents the call of the callback for the fade in progress.
+    void mute() {
+        portENTER_CRITICAL(&mux);
+        muted = true;
+        portEXIT_CRITICAL(&mux);
+    }
+
+    // Wakes the tasks that do not wait while the timer is paused.
+    void timer_paused() {
+        fade_waiter* list = nullptr;
+        portENTER_CRITICAL(&mux);
+        for (fade_waiter** link = &waiters; *link != nullptr;) {
+            fade_waiter* waiter = *link;
+            if (waiter->until_pause) {
+                *link = waiter->next;
+                waiter->next = list;
+                list = waiter;
+            } else {
+                link = &waiter->next;
+            }
+        }
+        portEXIT_CRITICAL(&mux);
+        release(list);
+    }
+
+    // Wakes the tasks that waited for a canceled fade.
+    static void release(fade_waiter* list) {
+        while (list != nullptr) {
+            fade_waiter* next = list->next; // the task can free the waiter once it is awake
+            list->stopped = true;
+            xSemaphoreGive(list->sem);
+            list = next;
         }
     }
 };
+
+// Called by the driver when a fade ends. The driver can also call it for a fade that was stopped.
+bool IRAM_ATTR on_fade_end(const ledc_cb_param_t*, void* user_arg) {
+    auto* fade = static_cast<fade_tracker*>(user_arg);
+    portENTER_CRITICAL_ISR(&fade->mux);
+    const bool running = fade->running;
+    fade_waiter* list = fade->waiters;
+    const fade_callback* callback = fade->muted ? nullptr : fade->callback;
+    fade->running = false;
+    fade->waiters = nullptr;
+    portEXIT_CRITICAL_ISR(&fade->mux);
+    if (!running) {
+        return false;
+    }
+
+    const bool yield = callback != nullptr && (*callback)();
+    BaseType_t woken = pdFALSE;
+    while (list != nullptr) {
+        fade_waiter* next = list->next; // the task can free the waiter once it is awake
+        xSemaphoreGiveFromISR(list->sem, &woken);
+        list = next;
+    }
+    return yield || woken == pdTRUE;
+}
+
+#if !CONFIG_FREERTOS_UNICORE
+void ipc_barrier_call(void* sem) {
+    xSemaphoreGive(static_cast<SemaphoreHandle_t>(sem));
+}
+#endif
+
+// Waits until a fade interrupt that is running on another core has returned. While a task runs on a
+// core, no interrupt handler runs there.
+void isr_barrier() {
+#if !CONFIG_FREERTOS_UNICORE
+    StaticSemaphore_t storage;
+    SemaphoreHandle_t sem = xSemaphoreCreateBinaryStatic(&storage);
+    const auto self = static_cast<uint32_t>(xPortGetCoreID());
+    for (uint32_t core = 0; core < CONFIG_FREERTOS_NUMBER_OF_CORES; ++core) {
+        if (core == self) {
+            continue;
+        }
+        // This call runs at the highest priority. esp_ipc_call_blocking() runs at the priority of
+        // this task, so a busy task on the other core could delay it without a limit. The call
+        // fails while another one is in progress.
+        while (esp_ipc_call_nonblocking(core, &ipc_barrier_call, sem) != ESP_OK) {
+            vTaskDelay(1);
+        }
+        xSemaphoreTake(sem, portMAX_DELAY);
+    }
+    vSemaphoreDelete(sem);
+#endif
+}
 
 // Per-channel state protected by a mutex.
 // Tracks ownership (generation counter) and active status.
@@ -87,15 +246,25 @@ struct channel_state {
 #endif
     uint32_t gen = 0;
     bool active = false;
-    bool keep_alive = false; // the output needs its clock in light sleep
     bool output_invert = false;
-    bool fading = false; // true if a fade was started, and it was not stopped
+    bool keep_alive = false; // the output needs its clock in light sleep
+    uint32_t duty_ticks = 0; // the duty that was set last, or the target of the last fade
     idfxx::gpio::level idle_level = idfxx::gpio::level::low; // the level after the next teardown
-    fade_cb_slot fade_cb;
+    fade_tracker fade;
+#if SOC_LEDC_GAMMA_CURVE_FADE_SUPPORTED
+    uint32_t duty_changes = 0; // counts the changes that the driver was given
+#endif
     idfxx::gpio gpio;
     ledc_timer_t ledc_timer = LEDC_TIMER_0;
 };
 channel_state channels[LEDC_SPEED_MODE_MAX][SOC_LEDC_CHANNEL_NUM];
+
+// Records that the driver was given a new duty or a fade. Requires the channel_state to be locked.
+void mark_duty_changed([[maybe_unused]] channel_state& state) {
+#if SOC_LEDC_GAMMA_CURVE_FADE_SUPPORTED
+    ++state.duty_changes;
+#endif
+}
 
 // True once a timer was configured. The driver cannot install the fade service before that.
 // Protected by config_mutex.
@@ -331,11 +500,6 @@ bool is_valid(enum channel ch) {
     return std::to_underlying(ch) >= 0 && std::to_underlying(ch) < SOC_LEDC_CHANNEL_NUM;
 }
 
-struct configure_result {
-    uint32_t gen;
-    uint32_t duty_ticks;
-};
-
 // Returns true if an active channel uses the timer. Requires config_mutex to be locked, so that no
 // output can start on the timer after the check.
 bool has_active_output(ledc_mode_t mode, unsigned int num) {
@@ -348,68 +512,140 @@ bool has_active_output(ledc_mode_t mode, unsigned int num) {
     return false;
 }
 
-#if !SOC_LEDC_SUPPORT_FADE_STOP
-// Waits until the fade that was started on the channel ends. A fade does not advance while its
-// timer is paused, so the timer runs during the wait. Requires config_mutex and the channel_state
-// to be locked.
-void wait_for_fade(ledc_mode_t mode, ledc_channel_t ch, channel_state& state) {
-    if (!state.fading) {
+// Replaces the fade-end callback of a channel. The previous one can be freed afterward. Requires
+// the channel_state to be locked.
+void set_fade_callback(channel_state& state, const fade_callback* callback) {
+    portENTER_CRITICAL(&state.fade.mux);
+    const bool replaced = state.fade.callback != nullptr;
+    state.fade.callback = callback;
+    portEXIT_CRITICAL(&state.fade.mux);
+    if (replaced) {
+        isr_barrier();
+    }
+}
+
+// Stops the fade that is in progress. The ESP32 cannot stop a fade, so this does nothing there.
+// Requires the channel_state to be locked.
+void stop_fade(ledc_mode_t mode, ledc_channel_t ch, channel_state& state) {
+#if SOC_LEDC_SUPPORT_FADE_STOP
+    fade_waiter* waiters = nullptr;
+    if (!state.fade.cancel(waiters)) {
         return;
     }
-    const bool paused = timers[mode][state.ledc_timer].paused;
-    if (paused) {
-        ledc_timer_resume(mode, state.ledc_timer);
+    ledc_fade_stop(mode, ch);
+    mark_duty_changed(state);
+    // An interrupt that still runs for this fade must not be taken for the end of the next one.
+    isr_barrier();
+    state.duty_ticks = ledc_get_duty(mode, ch);
+    fade_tracker::release(waiters);
+#endif
+}
+
+} // namespace
+
+namespace idfxx::pwm {
+
+static result<void>
+_deconfigure_channel(ledc_mode_t ledc_mode, ledc_channel_t ledc_ch, idfxx::gpio::level idle_level);
+
+#if !SOC_LEDC_SUPPORT_FADE_STOP
+// Takes a channel from its output, and waits until no fade is in progress on it. The locks are not
+// held during the wait. Returns true if it waited, because other state can then have changed. The
+// fade can then still be in progress if its timer was paused, so the caller must call this again.
+// Fails if the timer of the fade is paused, because the fade then does not advance.
+// `config_lock` holds config_mutex, and `ch_lock` holds the mutex of the channel.
+static result<bool> _end_fade(
+    std::unique_lock<std::mutex>& config_lock,
+    std::unique_lock<std::mutex>& ch_lock,
+    ledc_mode_t ledc_mode,
+    ledc_channel_t ledc_ch
+) {
+    auto& state = channels[ledc_mode][ledc_ch];
+    if (state.fade.is_running() && timers[ledc_mode][state.ledc_timer].paused) {
+        ESP_LOGD(TAG, "The timer of the fade on channel %d is paused", ledc_ch);
+        return error(errc::invalid_state);
     }
-    // The driver waits for the end of the fade before it sets a duty.
-    ledc_set_duty(mode, ch, 0);
-    state.fading = false;
-    if (paused) {
-        ledc_timer_pause(mode, state.ledc_timer);
+    auto waiter = std::make_unique<fade_waiter>();
+    waiter->until_pause = true;
+    if (!state.fade.add(*waiter)) {
+        return false;
     }
+    // Without its output, no other fade can start on the channel.
+    _deconfigure_channel(ledc_mode, ledc_ch, state.idle_level);
+
+    ch_lock.unlock();
+    config_lock.unlock();
+    waiter->wait();
+    config_lock.lock();
+    ch_lock.lock();
+    return true;
 }
 #endif
 
-// Removes the configuration of a configured timer. Requires config_mutex to be locked.
-idfxx::result<void> deconfigure_timer(ledc_mode_t mode, unsigned int num) {
-    const auto ledc_timer = static_cast<ledc_timer_t>(num);
-    if (has_active_output(mode, num)) {
-        ESP_LOGD(TAG, "Timer %u has an active output", num);
-        return idfxx::error(idfxx::errc::invalid_state);
+// Removes the configuration of a timer. `config_lock` holds config_mutex.
+static result<void>
+_deconfigure_timer(std::unique_lock<std::mutex>& config_lock, const timer& tmr) {
+    if (!tmr.is_configured()) {
+        return {};
+    }
+    const auto ledc_mode = to_ledc(tmr.speed_mode());
+    const auto ledc_timer = static_cast<ledc_timer_t>(tmr.num());
+    if (has_active_output(ledc_mode, tmr.num())) {
+        ESP_LOGD(TAG, "Timer %u has an active output", tmr.num());
+        return error(errc::invalid_state);
     }
 #if !SOC_LEDC_SUPPORT_FADE_STOP
     // A fade that was in progress when its output was stopped still runs. It must end before the
     // timer stops.
     for (int c = 0; c < SOC_LEDC_CHANNEL_NUM; ++c) {
-        auto& state = channels[mode][c];
-        std::scoped_lock ch_lock(state.mutex);
-        if (state.ledc_timer == ledc_timer) {
-            wait_for_fade(mode, static_cast<ledc_channel_t>(c), state);
+        auto& ch_state = channels[ledc_mode][c];
+        std::unique_lock ch_lock(ch_state.mutex);
+        if (ch_state.ledc_timer != ledc_timer || !ch_state.fade.is_running()) {
+            continue;
+        }
+        // The fade does not advance while the timer is paused. No output uses the timer, so it can
+        // run again.
+        if (auto& paused = timers[ledc_mode][ledc_timer].paused; paused) {
+            if (auto err = ledc_timer_resume(ledc_mode, ledc_timer); err != ESP_OK) {
+                return error(err);
+            }
+            paused = false;
+        }
+        auto waited = _end_fade(config_lock, ch_lock, ledc_mode, static_cast<ledc_channel_t>(c));
+        if (!waited) {
+            return error(waited.error());
+        }
+        if (*waited) {
+            // Other tasks could use the timer during the wait, so check again.
+            ch_lock.unlock();
+            return _deconfigure_timer(config_lock, tmr);
         }
     }
 #endif
 
-    if (auto err = remove_timer(mode, ledc_timer); err != ESP_OK) {
-        ESP_LOGD(TAG, "Failed to deconfigure LEDC timer %u: %s", num, esp_err_to_name(err));
-        return idfxx::error(err);
+    if (auto err = remove_timer(ledc_mode, ledc_timer); err != ESP_OK) {
+        ESP_LOGD(TAG, "Failed to deconfigure LEDC timer %u: %s", tmr.num(), esp_err_to_name(err));
+        return error(err);
     }
 
     {
-        auto& state = timers[mode][num];
+        auto& state = timers[ledc_mode][tmr.num()];
         std::scoped_lock tmr_lock(state.mutex);
         state.resolution_bits = 0;
+        state.paused = false;
     }
 
     // The driver then lets the shared clock stop in light sleep, even if an output with
     // sleep_mode::keep_alive on another timer needs it. Make the driver keep the clock running
     // again.
-    if (mode == LEDC_LOW_SPEED_MODE) {
+    if (ledc_mode == LEDC_LOW_SPEED_MODE) {
         for (int c = 0; c < SOC_LEDC_CHANNEL_NUM; ++c) {
-            auto& ch_state = channels[mode][c];
+            auto& ch_state = channels[ledc_mode][c];
             std::scoped_lock ch_lock(ch_state.mutex);
             if (!ch_state.active || !ch_state.keep_alive) {
                 continue;
             }
-            auto& other = timers[mode][ch_state.ledc_timer];
+            auto& other = timers[ledc_mode][ch_state.ledc_timer];
             std::scoped_lock tmr_lock(other.mutex);
             if (!runs_in_light_sleep(other.clk_source)) {
                 continue;
@@ -420,14 +656,14 @@ idfxx::result<void> deconfigure_timer(ledc_mode_t mode, unsigned int num) {
             // connected to its timer again. One output is enough. The driver logs a warning for the
             // timer that was removed.
             const auto ledc_ch = static_cast<ledc_channel_t>(c);
-            ledc_bind_channel_timer(mode, ledc_ch, ledc_timer);
-            ledc_bind_channel_timer(mode, ledc_ch, ch_state.ledc_timer);
+            ledc_bind_channel_timer(ledc_mode, ledc_ch, ledc_timer);
+            ledc_bind_channel_timer(ledc_mode, ledc_ch, ch_state.ledc_timer);
             break;
 #else
             // The driver does this when the frequency of the timer is set. Set the frequency that
             // the timer already has.
             const auto freq_hz = static_cast<uint32_t>(other.frequency_hz);
-            if (auto err = ledc_set_freq(mode, ch_state.ledc_timer, freq_hz); err != ESP_OK) {
+            if (auto err = ledc_set_freq(ledc_mode, ch_state.ledc_timer, freq_hz); err != ESP_OK) {
                 ESP_LOGW(TAG, "An output can stop in light sleep: %s", esp_err_to_name(err));
             }
 #endif
@@ -435,21 +671,6 @@ idfxx::result<void> deconfigure_timer(ledc_mode_t mode, unsigned int num) {
     }
     return {};
 }
-
-// Ends a fade that is in progress. The driver blocks the next change of the duty until the fade
-// ends, and a fade never ends if its timer is stopped. Requires the channel_state to be locked.
-void stop_fade(ledc_mode_t mode, ledc_channel_t ch, channel_state& state) {
-#if SOC_LEDC_SUPPORT_FADE_STOP
-    if (state.fading) {
-        ledc_fade_stop(mode, ch);
-        state.fading = false;
-    }
-#endif
-}
-
-} // namespace
-
-namespace idfxx::pwm {
 
 // ======================================================================
 // timer
@@ -477,7 +698,10 @@ static result<void> _configure_timer(const timer& tmr, const timer::config& cfg)
 
     // The duty and the high point of an output are in ticks, so their meaning depends on the
     // resolution. A change of the frequency or the clock source keeps the duty cycle.
-    if (cfg.resolution_bits != tmr.resolution_bits() && has_active_output(ledc_mode, num)) {
+    // A timer that is not configured has no active output. The caller can then hold the mutex of a
+    // channel.
+    const uint8_t old_bits = tmr.resolution_bits();
+    if (old_bits != 0 && old_bits != cfg.resolution_bits && has_active_output(ledc_mode, num)) {
         ESP_LOGD(TAG, "Cannot change the resolution of timer %u, which has an active output", num);
         return error(errc::invalid_state);
     }
@@ -537,11 +761,8 @@ result<void> timer::try_configure(const config& cfg) {
 }
 
 result<void> timer::try_deconfigure() {
-    std::scoped_lock lock(config_mutex);
-    if (!is_configured()) {
-        return {};
-    }
-    return deconfigure_timer(to_ledc(_speed_mode), _num);
+    std::unique_lock config_lock(config_mutex);
+    return _deconfigure_timer(config_lock, *this);
 }
 
 bool timer::is_configured() const noexcept {
@@ -626,9 +847,25 @@ std::chrono::nanoseconds timer::tick_period() const {
 result<void> timer::try_pause() {
     std::scoped_lock config_lock(config_mutex);
     const auto ledc_mode = to_ledc(_speed_mode);
+#if !SOC_LEDC_SUPPORT_FADE_STOP
+    // The driver waits for the last change of the duty, which a paused timer does not apply. The
+    // timer must not pause while another task changes the duty of a channel.
+    std::array<std::unique_lock<std::mutex>, SOC_LEDC_CHANNEL_NUM> ch_locks;
+    for (size_t c = 0; c < ch_locks.size(); ++c) {
+        ch_locks[c] = std::unique_lock(channels[ledc_mode][c].mutex);
+    }
+#endif
     auto r = wrap(ledc_timer_pause(ledc_mode, static_cast<ledc_timer_t>(_num)));
     if (r) {
         timers[ledc_mode][_num].paused = true;
+#if !SOC_LEDC_SUPPORT_FADE_STOP
+        // The tasks that wait for a fade to change the duty would wait until the timer resumes.
+        for (auto& state : channels[ledc_mode]) {
+            if (state.ledc_timer == static_cast<ledc_timer_t>(_num)) {
+                state.fade.timer_paused();
+            }
+        }
+#endif
     }
     return r;
 }
@@ -651,6 +888,35 @@ result<void> timer::try_reset() {
 // output
 // ======================================================================
 
+// Checks the arguments of an output start.
+static result<void> _check_output(idfxx::gpio gpio, const timer& tmr, const output_config& cfg) {
+    if (!tmr.is_configured()) {
+        ESP_LOGD(TAG, "Timer %u is not configured", tmr.num());
+        return error(errc::invalid_state);
+    }
+    if (!gpio.is_output_capable()) {
+        ESP_LOGD(TAG, "Argument 'gpio' has an invalid value");
+        return error(errc::invalid_arg);
+    }
+    if (std::isnan(cfg.duty)) {
+        ESP_LOGD(TAG, "Field 'duty' is NaN");
+        return error(errc::invalid_arg);
+    }
+    // The driver drops a high point that is out of range without reporting it.
+    if (cfg.hpoint >= tmr.max_ticks()) {
+        ESP_LOGD(TAG, "Field 'hpoint' is out of range");
+        return error(errc::invalid_arg);
+    }
+#if !SOC_LEDC_SUPPORT_FADE_STOP
+    // The driver waits for the last change of the duty, which a paused timer does not apply.
+    if (timers[to_ledc(tmr.speed_mode())][tmr.num()].paused) {
+        ESP_LOGD(TAG, "Timer %u is paused", tmr.num());
+        return error(errc::invalid_state);
+    }
+#endif
+    return {};
+}
+
 result<output> try_start(idfxx::gpio gpio, const timer& tmr, enum channel ch) {
     return try_start(gpio, tmr, ch, output_config{});
 }
@@ -661,10 +927,23 @@ try_start(idfxx::gpio gpio, const timer& tmr, enum channel ch, const output_conf
         ESP_LOGD(TAG, "Argument 'ch' has an invalid value");
         return error(errc::invalid_arg);
     }
+    if (auto r = _check_output(gpio, tmr, cfg); !r) {
+        return error(r.error());
+    }
     // The timer must not be deconfigured before the channel is marked active.
-    std::scoped_lock config_lock(config_mutex);
-    auto& state = channels[to_ledc(tmr.speed_mode())][std::to_underlying(ch)];
-    std::scoped_lock lock(state.mutex);
+    std::unique_lock config_lock(config_mutex);
+    std::unique_lock ch_lock(channels[to_ledc(tmr.speed_mode())][std::to_underlying(ch)].mutex);
+#if !SOC_LEDC_SUPPORT_FADE_STOP
+    while (true) {
+        auto waited = _end_fade(config_lock, ch_lock, to_ledc(tmr.speed_mode()), to_ledc(ch));
+        if (!waited) {
+            return error(waited.error());
+        }
+        if (!*waited) {
+            break;
+        }
+    }
+#endif
     return output::_make(gpio, tmr, ch, cfg);
 }
 
@@ -686,9 +965,52 @@ result<output> try_start(idfxx::gpio gpio, const timer::config& cfg, const outpu
     const auto ledc_mode = to_ledc(mode);
 
     // No other task can configure the timer or use the channel until the output starts.
-    std::scoped_lock config_lock(config_mutex);
+    std::unique_lock config_lock(config_mutex);
 
-    // Step 1: Find a matching or free timer
+    // Step 1: Find a channel. If all are in use, the output that already uses the GPIO is replaced.
+    int free_channel = -1;
+    int fading_channel = -1;
+    int gpio_channel = -1;
+    for (int c = 0; c < SOC_LEDC_CHANNEL_NUM && free_channel < 0; ++c) {
+        auto& state = channels[ledc_mode][c];
+        std::scoped_lock ch_lock(state.mutex);
+        if (state.active) {
+            if (state.gpio == gpio) {
+                gpio_channel = c;
+            }
+        } else if (state.fade.is_running()) {
+            // The fade cannot be stopped, so an output can only start on the channel when it ends.
+            // It does not end while its timer is paused.
+            if (!timers[ledc_mode][state.ledc_timer].paused) {
+                fading_channel = c;
+            }
+        } else {
+            free_channel = c;
+        }
+    }
+    const int c = free_channel >= 0 ? free_channel
+        : gpio_channel >= 0         ? gpio_channel
+                                    : fading_channel;
+    if (c < 0) {
+        ESP_LOGD(TAG, "Auto-allocate: no free channel available");
+        return error(errc::not_found);
+    }
+    // The channel stays locked, so that an output that still uses it cannot start a fade.
+    std::unique_lock ch_lock(channels[ledc_mode][c].mutex);
+#if !SOC_LEDC_SUPPORT_FADE_STOP
+    auto waited = _end_fade(config_lock, ch_lock, ledc_mode, static_cast<ledc_channel_t>(c));
+    if (!waited) {
+        return error(waited.error());
+    }
+    if (*waited) {
+        // Other tasks could use the timers and channels during the wait, so search again.
+        ch_lock.unlock();
+        config_lock.unlock();
+        return try_start(gpio, cfg, out_cfg);
+    }
+#endif
+
+    // Step 2: Find a matching or free timer
     int matched_timer = -1;
     int free_timer = -1;
 
@@ -728,39 +1050,12 @@ result<output> try_start(idfxx::gpio gpio, const timer::config& cfg, const outpu
     }
 
     timer tmr{timer_num, mode};
-
-    // Step 2: Find a channel. If all are in use, the output that already uses the GPIO is replaced.
-    int free_channel = -1;
-    int fading_channel = -1;
-    int gpio_channel = -1;
-    for (int c = 0; c < SOC_LEDC_CHANNEL_NUM && free_channel < 0; ++c) {
-        auto& state = channels[ledc_mode][c];
-        std::scoped_lock ch_lock(state.mutex);
-        if (state.active) {
-            if (state.gpio == gpio) {
-                gpio_channel = c;
-            }
-        } else if (state.fading) {
-            // The fade cannot be stopped, so an output can only start on the channel when it ends.
-            fading_channel = c;
-        } else {
-            free_channel = c;
-        }
-    }
-    const int c = free_channel >= 0 ? free_channel
-        : gpio_channel >= 0         ? gpio_channel
-                                    : fading_channel;
-    result<output> out = error(errc::not_found);
-    if (c >= 0) {
-        std::scoped_lock ch_lock(channels[ledc_mode][c].mutex);
-        out = output::_make(gpio, tmr, static_cast<enum channel>(c), out_cfg);
-    } else {
-        ESP_LOGD(TAG, "Auto-allocate: no free channel available");
-    }
+    auto out = output::_make(gpio, tmr, static_cast<enum channel>(c), out_cfg);
+    ch_lock.unlock();
 
     // A timer that has no output must not stay allocated and limit the clock source of the others.
     if (!out && matched_timer < 0) {
-        deconfigure_timer(ledc_mode, timer_num);
+        _deconfigure_timer(config_lock, tmr);
     }
     return out;
 }
@@ -783,7 +1078,7 @@ _deconfigure_channel(ledc_mode_t ledc_mode, ledc_channel_t ledc_ch, idfxx::gpio:
         return {};
     }
 
-    state.fade_cb.set(nullptr);
+    set_fade_callback(state, nullptr);
     stop_fade(ledc_mode, ledc_ch, state);
     auto err = ledc_stop(ledc_mode, ledc_ch, static_cast<uint32_t>(idle_level));
 
@@ -838,34 +1133,21 @@ static uint32_t driver_duty(const timer& tmr, uint32_t duty) {
     return duty;
 }
 
-// requires channel_state for channel and config_mutex to be locked
-static result<configure_result>
+// Requires channel_state for channel and config_mutex to be locked. On a target that cannot stop a
+// fade, no fade can be in progress on the channel. Returns the generation of the new output.
+static result<uint32_t>
 _configure_channel(enum channel ch, idfxx::gpio gpio, const timer& tmr, const output_config& cfg) {
-    if (!tmr.is_configured()) {
-        ESP_LOGD(TAG, "Timer %u is not configured", tmr.num());
-        return error(errc::invalid_state);
-    }
-    const uint32_t max_ticks = tmr.max_ticks();
-    if (!gpio.is_output_capable()) {
-        ESP_LOGD(TAG, "Argument 'gpio' has an invalid value");
-        return error(errc::invalid_arg);
-    }
-    if (std::isnan(cfg.duty)) {
-        ESP_LOGD(TAG, "Field 'duty' is NaN");
-        return error(errc::invalid_arg);
-    }
-    // The driver drops a high point that is out of range without reporting it.
-    if (cfg.hpoint >= max_ticks) {
-        ESP_LOGD(TAG, "Field 'hpoint' is out of range");
-        return error(errc::invalid_arg);
+    if (auto r = _check_output(gpio, tmr, cfg); !r) {
+        return error(r.error());
     }
 
     auto ledc_mode = to_ledc(tmr.speed_mode());
     auto& state = channels[ledc_mode][std::to_underlying(ch)];
     auto ledc_timer = static_cast<ledc_timer_t>(tmr.num());
     auto ledc_ch = to_ledc(ch);
-    auto duty =
-        static_cast<uint32_t>(std::clamp(cfg.duty, 0.0f, 1.0f) * static_cast<float>(max_ticks));
+    auto duty = static_cast<uint32_t>(
+        std::clamp(cfg.duty, 0.0f, 1.0f) * static_cast<float>(tmr.max_ticks())
+    );
 
     // A previous output loses the channel here, even if the new configuration fails.
     if (state.gpio != gpio) {
@@ -881,11 +1163,8 @@ _configure_channel(enum channel ch, idfxx::gpio gpio, const timer& tmr, const ou
         }
         return error(err);
     };
-    state.fade_cb.set(nullptr);
+    set_fade_callback(state, nullptr);
     stop_fade(ledc_mode, ledc_ch, state);
-#if !SOC_LEDC_SUPPORT_FADE_STOP
-    wait_for_fade(ledc_mode, ledc_ch, state);
-#endif
     state.active = false;
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
     if (state.configured) {
@@ -902,6 +1181,14 @@ _configure_channel(enum channel ch, idfxx::gpio gpio, const timer& tmr, const ou
 #endif
     state.gpio = idfxx::gpio_nc;
     _take_gpio(gpio, ledc_mode, ledc_ch);
+
+#if !SOC_LEDC_SUPPORT_FADE_STOP
+    // The driver waits for the last change of the duty. The previous timer of the channel does not
+    // apply it if that timer is paused or not configured, so the new timer must apply it.
+    if (auto err = ledc_bind_channel_timer(ledc_mode, ledc_ch, ledc_timer); err != ESP_OK) {
+        return fail(err);
+    }
+#endif
 
     ledc_channel_config_t ch_cfg{
         .gpio_num = gpio.num(),
@@ -928,7 +1215,6 @@ _configure_channel(enum channel ch, idfxx::gpio gpio, const timer& tmr, const ou
             esp_err_to_name(err)
         );
         return fail(err);
-        ;
     }
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
     state.configured = true;
@@ -936,22 +1222,24 @@ _configure_channel(enum channel ch, idfxx::gpio gpio, const timer& tmr, const ou
 
     auto gen = ++state.gen;
     state.active = true;
-    state.keep_alive = cfg.sleep_mode == sleep_mode::keep_alive;
     state.output_invert = cfg.output_invert;
+    state.keep_alive = cfg.sleep_mode == sleep_mode::keep_alive;
     state.idle_level = idfxx::gpio::level::low;
+    state.duty_ticks = duty;
     state.gpio = gpio;
     state.ledc_timer = ledc_timer;
-    return configure_result{gen, duty};
+    mark_duty_changed(state);
+    return gen;
 }
 
 // requires channel_state for channel and config_mutex to be locked
 result<output>
 output::_make(idfxx::gpio gpio, const class timer& tmr, enum channel ch, const output_config& cfg) {
-    auto r = _configure_channel(ch, gpio, tmr, cfg);
-    if (!r) {
-        return error(r.error());
+    auto gen = _configure_channel(ch, gpio, tmr, cfg);
+    if (!gen) {
+        return error(gen.error());
     }
-    auto out = output{tmr, ch, r->gen, r->duty_ticks};
+    auto out = output{tmr, ch, *gen};
     ESP_LOGD(
         TAG,
         "LEDC output created (GPIO: %d, Timer: %u, Channel: %d, Duty: %.1f%%)",
@@ -963,11 +1251,196 @@ output::_make(idfxx::gpio gpio, const class timer& tmr, enum channel ch, const o
     return out;
 }
 
-output::output(class timer tmr, enum channel ch, uint32_t gen, uint32_t duty_ticks) noexcept
+output::output(class timer tmr, enum channel ch, uint32_t gen) noexcept
     : _timer(tmr)
     , _channel(ch)
-    , _gen(gen)
-    , _duty_ticks(duty_ticks) {}
+    , _gen(gen) {}
+
+static channel_state& channel_of(const timer& tmr, enum channel ch) {
+    return channels[to_ledc(tmr.speed_mode())][std::to_underlying(ch)];
+}
+
+// Locks the channel of an output. The lock is not held if the output no longer drives the channel.
+static std::unique_lock<std::mutex>
+lock_channel(const timer& tmr, enum channel ch, std::optional<uint32_t> gen) {
+    auto& state = channel_of(tmr, ch);
+    std::unique_lock lock(state.mutex);
+    if (!state.active || gen != state.gen) {
+        lock.unlock();
+    }
+    return lock;
+}
+
+// Locks the channel of an output for a change of the duty. A fade in progress is stopped. The
+// driver waits for a fade, so none can be in progress while the channel is locked for the driver
+// call. The ESP32 cannot stop a fade, so this waits for its end there, with the channel not locked.
+static result<std::unique_lock<std::mutex>>
+lock_for_duty(const timer& tmr, enum channel ch, std::optional<uint32_t> gen) {
+#if SOC_LEDC_SUPPORT_FADE_STOP
+    auto lock = lock_channel(tmr, ch, gen);
+    if (!lock) {
+        return error(errc::invalid_state);
+    }
+    stop_fade(to_ledc(tmr.speed_mode()), to_ledc(ch), channel_of(tmr, ch));
+    return lock;
+#else
+    while (true) {
+        auto lock = lock_channel(tmr, ch, gen);
+        if (!lock) {
+            return error(errc::invalid_state);
+        }
+        // A paused timer does not advance a fade, and does not apply a duty. The driver waits for
+        // both.
+        if (timers[to_ledc(tmr.speed_mode())][tmr.num()].paused) {
+            ESP_LOGD(TAG, "Timer %u is paused", tmr.num());
+            return error(errc::invalid_state);
+        }
+        auto waiter = std::make_unique<fade_waiter>();
+        waiter->until_pause = true;
+        if (!channel_of(tmr, ch).fade.add(*waiter)) {
+            return lock;
+        }
+        lock.unlock();
+        waiter->wait();
+    }
+#endif
+}
+
+#if SOC_LEDC_GAMMA_CURVE_FADE_SUPPORTED
+// Waits until the timer has ended `count` periods. Returns false if the timer is paused or removed.
+// No lock is held during the wait.
+static bool wait_for_periods(const timer& tmr, int count) {
+    // The hardware sets this flag at the end of each period. It does not depend on a clock, so it
+    // is also right after a change of the frequency and after light sleep. If another task waits
+    // for the same timer, it can clear the flag first. The wait is then longer, but never shorter.
+    const uint32_t flag = 1u << tmr.num();
+    const auto& paused = timers[to_ledc(tmr.speed_mode())][tmr.num()].paused;
+    constexpr uint32_t poll_us = 20;
+    uint32_t spin_us = 1000; // a short wait does not take a whole tick
+    for (; count > 0; --count) {
+        LEDC.int_clr.val = flag;
+        while ((LEDC.int_raw.val & flag) == 0) {
+            if (paused || !tmr.is_configured()) {
+                return false;
+            }
+            if (spin_us > 0) {
+                esp_rom_delay_us(poll_us);
+                spin_us -= poll_us;
+            } else {
+                vTaskDelay(1);
+            }
+        }
+    }
+    return true;
+}
+
+// Locks the channel of an output for a multi-fade, and stops a fade in progress. The driver aborts
+// if the end of an earlier change of the duty raises the interrupt during a multi-fade. This waits
+// until every earlier change has ended, with the channel not locked.
+static result<std::unique_lock<std::mutex>>
+lock_for_multi_fade(const timer& tmr, enum channel ch, std::optional<uint32_t> gen) {
+    const auto ledc_mode = to_ledc(tmr.speed_mode());
+    std::optional<uint32_t> waited_for;
+    while (true) {
+        auto lock = lock_channel(tmr, ch, gen);
+        if (!lock) {
+            return error(errc::invalid_state);
+        }
+        if (timers[ledc_mode][tmr.num()].paused) {
+            ESP_LOGD(TAG, "Timer %u is paused", tmr.num());
+            return error(errc::invalid_state);
+        }
+        auto& state = channel_of(tmr, ch);
+        stop_fade(ledc_mode, to_ledc(ch), state);
+        if (waited_for == state.duty_changes) {
+            return lock;
+        }
+        waited_for = state.duty_changes;
+        lock.unlock();
+        // A change starts at the end of a period, and takes one more period. The third period is a
+        // margin.
+        if (!wait_for_periods(tmr, 3)) {
+            ESP_LOGD(TAG, "Timer %u was stopped", tmr.num());
+            return error(errc::invalid_state);
+        }
+    }
+}
+#endif
+
+// Calls `set`, which gives the driver a new duty, and then applies the duty.
+template<typename Set>
+static result<void> change_duty(
+    const timer& tmr,
+    enum channel ch,
+    std::optional<uint32_t> gen,
+    uint32_t duty,
+    Set&& set
+) {
+    auto lock = lock_for_duty(tmr, ch, gen);
+    if (!lock) {
+        return error(lock.error());
+    }
+    const auto ledc_mode = to_ledc(tmr.speed_mode());
+    if (auto err = set(ledc_mode, to_ledc(ch)); err != ESP_OK) {
+        return error(err);
+    }
+    if (auto err = ledc_update_duty(ledc_mode, to_ledc(ch)); err != ESP_OK) {
+        return error(err);
+    }
+    auto& state = channel_of(tmr, ch);
+    mark_duty_changed(state);
+    state.duty_ticks = duty;
+    state.idle_level = idfxx::gpio::level::low; // the output runs again if it was stopped
+    return {};
+}
+
+// Locks the channel with `lock_for_start`, and calls `start`, which starts a fade to `target_duty`
+// and returns without waiting. Then waits for the end of the fade if `mode` is wait_done.
+template<typename Lock, typename Start>
+static result<void> start_fade(
+    const timer& tmr,
+    enum channel ch,
+    std::optional<uint32_t> gen,
+    uint32_t target_duty,
+    enum fade_mode mode,
+    Lock&& lock_for_start,
+    Start&& start
+) {
+    std::unique_ptr<fade_waiter> waiter;
+    if (mode == fade_mode::wait_done) {
+        waiter = std::make_unique<fade_waiter>();
+    }
+    {
+        auto lock = lock_for_start(tmr, ch, gen);
+        if (!lock) {
+            return error(lock.error());
+        }
+        const auto ledc_mode = to_ledc(tmr.speed_mode());
+        auto& state = channel_of(tmr, ch);
+        ledc_cbs_t cbs{.fade_cb = on_fade_end};
+        if (auto err = ledc_cb_register(ledc_mode, to_ledc(ch), &cbs, &state.fade); err != ESP_OK) {
+            return error(err);
+        }
+        // The interrupt can end the fade before the driver call returns.
+        state.fade.begin();
+        if (waiter) {
+            state.fade.add(*waiter);
+        }
+        if (auto err = start(ledc_mode, to_ledc(ch)); err != ESP_OK) {
+            fade_waiter* waiters = nullptr;
+            state.fade.cancel(waiters);
+            fade_tracker::release(waiters);
+            return error(err);
+        }
+        mark_duty_changed(state);
+        state.duty_ticks = target_duty;
+        state.idle_level = idfxx::gpio::level::low; // the output runs again if it was stopped
+    }
+    if (waiter && !waiter->wait()) {
+        return error(std::make_error_code(std::errc::operation_canceled));
+    }
+    return {};
+}
 
 bool is_active(enum channel ch, enum speed_mode mode) {
     if (!is_valid(ch)) {
@@ -1004,8 +1477,6 @@ output::output(output&& other) noexcept
     : _timer(other._timer)
     , _channel(other._channel)
     , _gen(std::exchange(other._gen, std::nullopt))
-    , _duty_ticks(other._duty_ticks)
-    , _faded(other._faded)
     , _fade_cb(std::move(other._fade_cb)) {}
 
 output& output::operator=(output&& other) noexcept {
@@ -1014,8 +1485,6 @@ output& output::operator=(output&& other) noexcept {
         _timer = other._timer;
         _channel = other._channel;
         _gen = std::exchange(other._gen, std::nullopt);
-        _duty_ticks = other._duty_ticks;
-        _faded = other._faded;
         _fade_cb = std::move(other._fade_cb);
     }
     return *this;
@@ -1051,21 +1520,12 @@ uint32_t output::max_ticks() const noexcept {
 }
 
 float output::duty() const {
-    if (!is_active()) {
-        return 0.0f;
-    }
-    auto max = max_ticks();
-    if (max == 0) {
-        return 0.0f;
-    }
-    return static_cast<float>(duty_ticks()) / static_cast<float>(max);
+    return static_cast<float>(duty_ticks()) / static_cast<float>(max_ticks());
 }
 
 uint32_t output::duty_ticks() const {
-    if (!is_active()) {
-        return 0;
-    }
-    return _duty_ticks;
+    auto lock = lock_channel(_timer, _channel, _gen);
+    return lock ? channel_of(_timer, _channel).duty_ticks : 0;
 }
 
 result<void> output::try_set_duty(float duty) {
@@ -1078,94 +1538,6 @@ result<void> output::try_set_duty(float duty) {
     );
 }
 
-// Locks the channel of an output. The lock is not held if the output no longer drives the channel.
-static std::unique_lock<std::mutex>
-lock_channel(const timer& tmr, enum channel ch, std::optional<uint32_t> gen) {
-    auto& state = channels[to_ledc(tmr.speed_mode())][std::to_underlying(ch)];
-    std::unique_lock lock(state.mutex);
-    if (!state.active || gen != state.gen) {
-        lock.unlock();
-    }
-    return lock;
-}
-
-// Calls `set`, which gives the driver a new duty, and then applies the duty. A fade in progress is
-// stopped first, because the driver waits for its end.
-template<typename Set>
-static result<void>
-change_duty(const timer& tmr, enum channel ch, std::optional<uint32_t> gen, Set&& set) {
-    const auto ledc_mode = to_ledc(tmr.speed_mode());
-    const auto ledc_ch = to_ledc(ch);
-    auto& state = channels[ledc_mode][std::to_underlying(ch)];
-    auto lock = lock_channel(tmr, ch, gen);
-    if (!lock) {
-        return error(errc::invalid_state);
-    }
-    stop_fade(ledc_mode, ledc_ch, state);
-#if !SOC_LEDC_SUPPORT_FADE_STOP
-    // The driver can wait for a fade. The channel is not locked during that time.
-    lock.unlock();
-#endif
-    if (auto err = set(ledc_mode, ledc_ch); err != ESP_OK) {
-        return error(err);
-    }
-    if (auto err = ledc_update_duty(ledc_mode, ledc_ch); err != ESP_OK) {
-        return error(err);
-    }
-#if !SOC_LEDC_SUPPORT_FADE_STOP
-    lock = lock_channel(tmr, ch, gen);
-    if (!lock) {
-        return error(errc::invalid_state);
-    }
-#endif
-    // The output runs again if it was stopped.
-    state.idle_level = idfxx::gpio::level::low;
-    return {};
-}
-
-// Calls `start`, which starts a fade, and records the fade so that a teardown of the channel can
-// end it.
-template<typename Start>
-static result<void> start_fade(
-    const timer& tmr,
-    enum channel ch,
-    std::optional<uint32_t> gen,
-    enum fade_mode mode,
-    Start&& start
-) {
-    const auto ledc_mode = to_ledc(tmr.speed_mode());
-    const auto ledc_ch = to_ledc(ch);
-    auto& state = channels[ledc_mode][std::to_underlying(ch)];
-    bool was_fading;
-    if (auto lock = lock_channel(tmr, ch, gen)) {
-        was_fading = std::exchange(state.fading, true);
-    } else {
-        return error(errc::invalid_state);
-    }
-
-    // The channel is not locked here, because the driver can wait for a fade.
-    const auto err =
-        start(ledc_mode, ledc_ch, static_cast<ledc_fade_mode_t>(std::to_underlying(mode)));
-
-    std::scoped_lock lock(state.mutex);
-    if (!state.active || gen != state.gen) {
-        // The output lost the channel while the fade started. The teardown did not see the fade.
-        if (err == ESP_OK && mode == fade_mode::no_wait) {
-            state.fading = true;
-            stop_fade(ledc_mode, ledc_ch, state);
-        }
-        return error(errc::invalid_state);
-    }
-    if (err != ESP_OK) {
-        // If the driver rejects a new fade, an earlier one can still be in progress.
-        state.fading = was_fading;
-        return error(err);
-    }
-    state.fading = mode != fade_mode::wait_done;
-    state.idle_level = idfxx::gpio::level::low;
-    return {};
-}
-
 result<void> output::try_set_duty_ticks(uint32_t duty) {
     if (!is_active()) {
         return error(errc::invalid_state);
@@ -1174,14 +1546,9 @@ result<void> output::try_set_duty_ticks(uint32_t duty) {
     if (duty > max_ticks()) {
         return error(errc::invalid_arg);
     }
-    auto r = change_duty(_timer, _channel, _gen, [&](auto ledc_mode, auto ledc_ch) {
+    return change_duty(_timer, _channel, _gen, duty, [&](auto ledc_mode, auto ledc_ch) {
         return ledc_set_duty(ledc_mode, ledc_ch, driver_duty(_timer, duty));
     });
-    if (r) {
-        _duty_ticks = duty;
-        _faded = false;
-    }
-    return r;
 }
 
 // timer::tick_period() is rounded down to whole nanoseconds, which is an error of several percent
@@ -1224,14 +1591,9 @@ result<void> output::try_set_duty_ticks(uint32_t duty, uint32_t hpoint) {
     if (duty > max_ticks() || hpoint >= max_ticks()) {
         return error(errc::invalid_arg);
     }
-    auto r = change_duty(_timer, _channel, _gen, [&](auto ledc_mode, auto ledc_ch) {
+    return change_duty(_timer, _channel, _gen, duty, [&](auto ledc_mode, auto ledc_ch) {
         return ledc_set_duty_with_hpoint(ledc_mode, ledc_ch, driver_duty(_timer, duty), hpoint);
     });
-    if (r) {
-        _duty_ticks = duty;
-        _faded = false;
-    }
-    return r;
 }
 
 result<void> output::try_stop(idfxx::gpio::level idle_level) {
@@ -1241,30 +1603,22 @@ result<void> output::try_stop(idfxx::gpio::level idle_level) {
     if (!lock) {
         return error(errc::invalid_state);
     }
-    auto& state = channels[ledc_mode][std::to_underlying(_channel)];
-    // The next step of a fade would start the output again.
+    auto& state = channel_of(_timer, _channel);
     stop_fade(ledc_mode, ledc_ch, state);
-#if SOC_LEDC_SUPPORT_FADE_STOP
-    if (_faded) {
-        _duty_ticks = ledc_get_duty(ledc_mode, ledc_ch);
-        _faded = false;
+    // On the ESP32, the fade runs until its end, but the callback must not be called for it.
+    state.fade.mute();
+    if (auto err = ledc_stop(ledc_mode, ledc_ch, static_cast<uint32_t>(idle_level));
+        err != ESP_OK) {
+        return error(err);
     }
-#endif
-    auto r = wrap(ledc_stop(ledc_mode, ledc_ch, static_cast<uint32_t>(idle_level)));
-    if (r) {
-        state.idle_level = idle_level;
-    }
-    return r;
+    state.idle_level = idle_level;
+    return {};
 }
 
 enum channel output::release() noexcept {
-    if (_gen) {
+    if (auto lock = lock_channel(_timer, _channel, _gen)) {
         // This object frees the callback, so the channel must not keep it.
-        auto& state = channels[to_ledc(_timer.speed_mode())][std::to_underlying(_channel)];
-        std::scoped_lock lock(state.mutex);
-        if (_gen == state.gen) {
-            state.fade_cb.set(nullptr);
-        }
+        set_fade_callback(channel_of(_timer, _channel), nullptr);
     }
     _gen.reset();
     return _channel;
@@ -1302,20 +1656,23 @@ result<void> output::_try_fade_to_duty(
     if (target_duty > max_ticks()) {
         return error(errc::invalid_arg);
     }
-    auto r = start_fade(_timer, _channel, _gen, mode, [&](auto ledc_mode, auto ledc_ch, auto wait) {
-        return ledc_set_fade_time_and_start(
-            ledc_mode,
-            ledc_ch,
-            driver_duty(_timer, target_duty),
-            fade_time_ms(_timer, duration),
-            wait
-        );
-    });
-    if (r) {
-        _duty_ticks = target_duty;
-        _faded = true;
-    }
-    return r;
+    return start_fade(
+        _timer,
+        _channel,
+        _gen,
+        target_duty,
+        mode,
+        lock_for_duty,
+        [&](auto ledc_mode, auto ledc_ch) {
+            return ledc_set_fade_time_and_start(
+                ledc_mode,
+                ledc_ch,
+                driver_duty(_timer, target_duty),
+                fade_time_ms(_timer, duration),
+                LEDC_FADE_NO_WAIT
+            );
+        }
+    );
 }
 
 result<void> output::try_fade_with_step(
@@ -1327,19 +1684,32 @@ result<void> output::try_fade_with_step(
     if (!is_active()) {
         return error(errc::invalid_state);
     }
+    // The hardware fields have 10 bits.
+    constexpr uint32_t field_max = 1023;
+    if (scale == 0 || scale > field_max || cycle_num == 0 || cycle_num > field_max) {
+        return error(errc::invalid_arg);
+    }
     if (target_duty > max_ticks()) {
         return error(errc::invalid_arg);
     }
-    auto r = start_fade(_timer, _channel, _gen, mode, [&](auto ledc_mode, auto ledc_ch, auto wait) {
-        return ledc_set_fade_step_and_start(
-            ledc_mode, ledc_ch, driver_duty(_timer, target_duty), scale, cycle_num, wait
-        );
-    });
-    if (r) {
-        _duty_ticks = target_duty;
-        _faded = true;
-    }
-    return r;
+    return start_fade(
+        _timer,
+        _channel,
+        _gen,
+        target_duty,
+        mode,
+        lock_for_duty,
+        [&](auto ledc_mode, auto ledc_ch) {
+            return ledc_set_fade_step_and_start(
+                ledc_mode,
+                ledc_ch,
+                driver_duty(_timer, target_duty),
+                scale,
+                cycle_num,
+                LEDC_FADE_NO_WAIT
+            );
+        }
+    );
 }
 
 #if SOC_LEDC_GAMMA_CURVE_FADE_SUPPORTED
@@ -1374,31 +1744,34 @@ result<void> output::try_multi_fade(
         };
     }
 
-    // The hardware counts the duty modulo max_ticks() + 1.
-    const int64_t modulus = static_cast<int64_t>(max_ticks()) + 1;
-    const uint32_t first_duty = driver_duty(_timer, start_duty);
-    int64_t target = first_duty;
-    for (size_t i = 0; i < steps.size(); ++i) {
+    // A fade that leaves the range of the duty would jump between 0% and 100%.
+    const int64_t max_duty = driver_duty(_timer, max_ticks());
+    int64_t target = start_duty;
+    for (size_t i = 0; i < steps.size() && target <= max_duty; ++i) {
         const int64_t delta = static_cast<int64_t>(params[i].step_num) * params[i].scale;
         target += params[i].dir != 0 ? delta : -delta;
-        target = (target % modulus + modulus) % modulus;
-        // At the widest resolution, the hardware cannot output a duty of max_ticks().
-        if (target != driver_duty(_timer, static_cast<uint32_t>(target))) {
-            ESP_LOGD(TAG, "A fade step reaches a duty that is out of range");
-            return error(errc::invalid_arg);
+        if (target < 0) {
+            break;
         }
     }
-
-    auto r = start_fade(_timer, _channel, _gen, mode, [&](auto ledc_mode, auto ledc_ch, auto wait) {
-        return ledc_set_multi_fade_and_start(
-            ledc_mode, ledc_ch, first_duty, params.data(), steps.size(), wait
-        );
-    });
-    if (r) {
-        _duty_ticks = static_cast<uint32_t>(target);
-        _faded = true;
+    if (target < 0 || target > max_duty) {
+        ESP_LOGD(TAG, "The fade reaches a duty that is out of range");
+        return error(errc::invalid_arg);
     }
-    return r;
+
+    return start_fade(
+        _timer,
+        _channel,
+        _gen,
+        static_cast<uint32_t>(target),
+        mode,
+        lock_for_multi_fade,
+        [&](auto ledc_mode, auto ledc_ch) {
+            return ledc_set_multi_fade_and_start(
+                ledc_mode, ledc_ch, start_duty, params.data(), steps.size(), LEDC_FADE_NO_WAIT
+            );
+        }
+    );
 }
 
 result<fade_param> output::try_read_fade_param(uint32_t range) const {
@@ -1430,6 +1803,9 @@ result<std::vector<fade_param>> output::_try_fill_multi_fade_params(
     if (!is_active()) {
         return error(errc::invalid_state);
     }
+    if (start_duty > max_ticks() || end_duty > max_ticks()) {
+        return error(errc::invalid_arg);
+    }
 
     // If the last step does not reach the end duty exactly, the driver adds one more. It counts
     // that step, but writes it one element too far, which can be one element past the size that it
@@ -1442,8 +1818,8 @@ result<std::vector<fade_param>> output::_try_fill_multi_fade_params(
     auto err = ledc_fill_multi_fade_param_list(
         to_ledc(_timer.speed_mode()),
         to_ledc(_channel),
-        start_duty,
-        end_duty,
+        driver_duty(_timer, start_duty),
+        driver_duty(_timer, end_duty),
         linear_phases,
         fade_time_ms(_timer, max_fade_time),
         gamma_correction,
@@ -1473,70 +1849,40 @@ result<std::vector<fade_param>> output::_try_fill_multi_fade_params(
 }
 #endif // SOC_LEDC_GAMMA_CURVE_FADE_SUPPORTED
 
-namespace {
-
-bool IRAM_ATTR fade_cb_trampoline(const ledc_cb_param_t*, void* user_arg) {
-    auto* slot = static_cast<fade_cb_slot*>(user_arg);
-    // The driver sets the callback before its argument, so the first call can have no argument.
-    if (slot == nullptr) {
-        return false;
-    }
-    ++slot->running;
-    const fade_callback* cb = slot->callback;
-    const bool woken = cb != nullptr && (*cb)();
-    --slot->running;
-    return woken;
-}
-
-} // namespace
-
 result<void>
 output::try_register_fade_end_callback(std::move_only_function<bool() const> callback) {
-    if (!_gen) {
+    std::unique_ptr<fade_callback> new_cb;
+    if (callback) {
+        new_cb = std::make_unique<fade_callback>(std::move(callback));
+    }
+    auto lock = lock_channel(_timer, _channel, _gen);
+    if (!lock) {
         return error(errc::invalid_state);
     }
-    if (!callback) {
-        auto lock = lock_channel(_timer, _channel, _gen);
-        if (!lock) {
-            return error(errc::invalid_state);
+    auto& state = channel_of(_timer, _channel);
+    if (new_cb) {
+        // This reports a fade service that is not installed.
+        ledc_cbs_t cbs{.fade_cb = on_fade_end};
+        if (auto err = ledc_cb_register(
+                to_ledc(_timer.speed_mode()), to_ledc(_channel), &cbs, &state.fade
+            );
+            err != ESP_OK) {
+            return error(err);
         }
-        channels[to_ledc(_timer.speed_mode())][std::to_underlying(_channel)].fade_cb.set(nullptr);
-        _fade_cb.reset();
-        return {};
     }
-    auto new_cb = std::make_unique<fade_callback>(std::move(callback));
-    auto& state = channels[to_ledc(_timer.speed_mode())][std::to_underlying(_channel)];
-    std::scoped_lock lock(state.mutex);
-    if (!state.active || _gen != state.gen) {
-        return error(errc::invalid_state);
-    }
-    ledc_cbs_t cbs{.fade_cb = fade_cb_trampoline};
-    if (auto err =
-            ledc_cb_register(to_ledc(_timer.speed_mode()), to_ledc(_channel), &cbs, &state.fade_cb);
-        err != ESP_OK) {
-        return error(err);
-    }
-    state.fade_cb.set(new_cb.get());
+    set_fade_callback(state, new_cb.get());
     _fade_cb = std::move(new_cb);
     return {};
 }
 
 #if SOC_LEDC_SUPPORT_FADE_STOP
 result<void> output::try_fade_stop() {
-    const auto ledc_mode = to_ledc(_timer.speed_mode());
-    const auto ledc_ch = to_ledc(_channel);
     auto lock = lock_channel(_timer, _channel, _gen);
     if (!lock) {
         return error(errc::invalid_state);
     }
-    auto r = wrap(ledc_fade_stop(ledc_mode, ledc_ch));
-    // The fade can stop before its target. A duty that was set without a fade is not read back,
-    // because the hardware only reports it from the next PWM cycle.
-    if (r && _faded) {
-        _duty_ticks = ledc_get_duty(ledc_mode, ledc_ch);
-        _faded = false;
-    }
-    return r;
+    stop_fade(to_ledc(_timer.speed_mode()), to_ledc(_channel), channel_of(_timer, _channel));
+    return {};
 }
 #endif
 
@@ -1553,14 +1899,28 @@ output::try_install_fade_service(idfxx::intr_levels levels, idfxx::flags<intr_fl
 }
 
 void output::uninstall_fade_service() {
-    ledc_fade_func_uninstall();
-    // The driver no longer waits for the fades.
-    for (auto& mode_channels : channels) {
-        for (auto& state : mode_channels) {
-            std::scoped_lock lock(state.mutex);
-            state.fading = false;
+    std::unique_lock config_lock(config_mutex);
+    // No fade can start until the service is uninstalled.
+    std::vector<std::unique_lock<std::mutex>> locks;
+    for (int m = 0; m < LEDC_SPEED_MODE_MAX; ++m) {
+        for (int c = 0; c < SOC_LEDC_CHANNEL_NUM; ++c) {
+            auto& state = channels[m][c];
+            locks.emplace_back(state.mutex);
+#if SOC_LEDC_SUPPORT_FADE_STOP
+            stop_fade(static_cast<ledc_mode_t>(m), static_cast<ledc_channel_t>(c), state);
+#else
+            // Only the service can continue the fade to its end, so wait for the end.
+            auto waiter = std::make_unique<fade_waiter>();
+            if (state.fade.add(*waiter)) {
+                locks.clear();
+                config_lock.unlock();
+                waiter->wait();
+                return uninstall_fade_service();
+            }
+#endif
         }
     }
+    ledc_fade_func_uninstall();
 }
 
 } // namespace idfxx::pwm

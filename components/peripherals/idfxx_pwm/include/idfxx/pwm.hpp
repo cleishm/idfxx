@@ -128,10 +128,21 @@ enum class clk_source : int {
 /**
  * @headerfile <idfxx/pwm>
  * @brief Fade operation blocking mode.
+ *
+ * With `wait_done`, the function fails with `std::errc::operation_canceled` if the fade is stopped
+ * before its end. A new duty, a new fade, output::stop(), output::fade_stop() and
+ * output::uninstall_fade_service() stop a fade. A fade also stops when its output no longer drives
+ * the channel (see output::is_active()).
+ *
+ * A fade does not advance while its timer is paused, so `wait_done` then also waits until the timer
+ * is resumed.
+ *
+ * On the ESP32, a fade cannot be stopped. It always runs until its end, and `wait_done` waits for
+ * that.
  */
 enum class fade_mode : int {
     no_wait = 0, ///< Return immediately while the fade runs in the background
-    wait_done,   ///< Block until the fade completes
+    wait_done,   ///< Block until the fade ends
 };
 
 /**
@@ -319,7 +330,8 @@ public:
      * The timer stops, and other timers no longer have to use a clock source that is compatible
      * with it. Automatic allocation can then select the timer again. This has no effect on a timer
      * that is not configured. On the ESP32, a fade that was in progress when its output was stopped
-     * cannot be ended early. This waits until such a fade on the timer ends.
+     * cannot be ended early. This waits until such a fade on the timer ends. If the timer is
+     * paused, it runs again during the wait.
      *
      * This fails if an active output uses the timer. An output is active until it is destroyed or
      * the free function stop() stops it. output::stop() and output::release() leave the channel
@@ -337,7 +349,8 @@ public:
      * The timer stops, and other timers no longer have to use a clock source that is compatible
      * with it. Automatic allocation can then select the timer again. This has no effect on a timer
      * that is not configured. On the ESP32, a fade that was in progress when its output was stopped
-     * cannot be ended early. This waits until such a fade on the timer ends.
+     * cannot be ended early. This waits until such a fade on the timer ends. If the timer is
+     * paused, it runs again during the wait.
      *
      * This fails if an active output uses the timer. An output is active until it is destroyed or
      * the free function stop() stops it. output::stop() and output::release() leave the channel
@@ -504,6 +517,10 @@ public:
     /**
      * @brief Pauses the timer counter.
      *
+     * A fade does not advance while its timer is paused. A multi-fade cannot start, and fails with
+     * `idfxx::errc::invalid_state`. On the ESP32, starting an output, setting a duty and starting a
+     * fade also fail with this error while the timer is paused.
+     *
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
      * @throws std::system_error on failure.
      */
@@ -512,6 +529,10 @@ public:
 
     /**
      * @brief Pauses the timer counter.
+     *
+     * A fade does not advance while its timer is paused. A multi-fade cannot start, and fails with
+     * `idfxx::errc::invalid_state`. On the ESP32, starting an output, setting a duty and starting a
+     * fade also fail with this error while the timer is paused.
      *
      * @return Success, or an error.
      */
@@ -619,7 +640,8 @@ struct output_config {
  * using the provided timer's frequency and resolution.
  * An output that already uses the channel or the GPIO pin is stopped, and becomes inactive.
  * On the ESP32, a fade that was in progress when an output was stopped cannot be ended early. If
- * the channel still runs such a fade, this waits until the fade ends.
+ * the channel still runs such a fade, this waits until the fade ends. This fails if the timer of
+ * the fade is paused.
  *
  * @param gpio GPIO pin for the output.
  * @param tmr Configured timer to use. Must have been configured via timer::configure().
@@ -701,14 +723,16 @@ void stop(
  * using the provided timer's frequency and resolution.
  * An output that already uses the channel or the GPIO pin is stopped, and becomes inactive.
  * On the ESP32, a fade that was in progress when an output was stopped cannot be ended early. If
- * the channel still runs such a fade, this waits until the fade ends.
+ * the channel still runs such a fade, this waits until the fade ends. This fails if the timer of
+ * the fade is paused.
  *
  * @param gpio GPIO pin for the output.
  * @param tmr Configured timer to use. Must have been configured via timer::configure().
  * @param ch Channel slot to use.
  * @return The active output, or an error.
  *
- * @retval invalid_state Timer not configured.
+ * @retval invalid_state Timer not configured. On the ESP32, also if the timer is paused, or if the
+ *         channel still runs a fade whose timer is paused.
  * @retval invalid_arg GPIO not connected or invalid channel.
  *
  * @code
@@ -735,7 +759,8 @@ void stop(
  * @param cfg Output configuration.
  * @return The active output, or an error.
  *
- * @retval invalid_state Timer not configured.
+ * @retval invalid_state Timer not configured. On the ESP32, also if the timer is paused, or if the
+ *         channel still runs a fade whose timer is paused.
  * @retval invalid_arg GPIO not connected, invalid channel, or `cfg.duty` is NaN.
  */
 [[nodiscard]] result<output>
@@ -923,7 +948,7 @@ public:
      *
      * Thread-safe. The new duty takes effect on the next PWM cycle. A fade in progress is stopped,
      * and its fade-end callback is not called. On the ESP32, a fade cannot be stopped, so this
-     * waits until the fade ends.
+     * waits until the fade ends. On the ESP32, this fails if the timer is paused.
      *
      * @param duty Duty ratio in range [0.0, 1.0]. A value outside this range is clamped to it.
      *             NaN is rejected.
@@ -938,7 +963,7 @@ public:
      *
      * Thread-safe. The new duty takes effect on the next PWM cycle. A fade in progress is stopped,
      * and its fade-end callback is not called. On the ESP32, a fade cannot be stopped, so this
-     * waits until the fade ends.
+     * waits until the fade ends. On the ESP32, this fails if the timer is paused.
      *
      * @param duty Duty ratio in range [0.0, 1.0]. A value outside this range is clamped to it.
      *             NaN is rejected.
@@ -1016,6 +1041,8 @@ public:
     /**
      * @brief Sets the PWM duty cycle as a pulse width duration.
      *
+     * Thread-safe. A fade in progress is stopped, as set_duty() describes.
+     *
      * @tparam Rep Duration representation type.
      * @tparam Period Duration period type.
      * @param width Pulse width duration. A negative width is treated as zero. A width longer than
@@ -1036,6 +1063,8 @@ public:
 
     /**
      * @brief Sets the PWM duty cycle as a pulse width duration.
+     *
+     * Thread-safe. A fade in progress is stopped, as set_duty() describes.
      *
      * @tparam Rep Duration representation type.
      * @tparam Period Duration period type.
@@ -1060,6 +1089,10 @@ public:
      *
      * Requires the fade service to be installed via install_fade_service().
      *
+     * Thread-safe. The fade starts from the current duty. It replaces a fade in progress, whose
+     * fade-end callback is not called. On the ESP32, a fade cannot be stopped, so this first waits
+     * until the fade in progress ends. On the ESP32, this fails if the timer is paused.
+     *
      * @tparam Rep Duration representation type.
      * @tparam Period Duration period type.
      * @param target Duty ratio in range [0.0, 1.0]. A value outside this range is clamped to it.
@@ -1067,7 +1100,7 @@ public:
      * @param duration Fade duration, rounded up to whole milliseconds. A negative duration is
      *                 treated as zero. A duration longer than the driver supports is clamped to
      *                 the longest duration that it supports.
-     * @param mode Whether to block until the fade completes.
+     * @param mode Whether to block until the fade ends (see fade_mode).
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
      * @throws std::system_error on failure.
      */
@@ -1086,6 +1119,10 @@ public:
      *
      * Requires the fade service to be installed via install_fade_service().
      *
+     * Thread-safe. The fade starts from the current duty. It replaces a fade in progress, whose
+     * fade-end callback is not called. On the ESP32, a fade cannot be stopped, so this first waits
+     * until the fade in progress ends. On the ESP32, this fails if the timer is paused.
+     *
      * @tparam Rep Duration representation type.
      * @tparam Period Duration period type.
      * @param target Duty ratio in range [0.0, 1.0]. A value outside this range is clamped to it.
@@ -1093,11 +1130,14 @@ public:
      * @param duration Fade duration, rounded up to whole milliseconds. A negative duration is
      *                 treated as zero. A duration longer than the driver supports is clamped to
      *                 the longest duration that it supports.
-     * @param mode Whether to block until the fade completes.
+     * @param mode Whether to block until the fade ends (see fade_mode).
      * @return Success, or an error.
      *
+     * @retval invalid_state The output no longer drives the channel (see is_active()).
      * @retval fail Fade service not installed.
      * @retval invalid_arg Invalid parameters, or @p target is NaN.
+     * @retval operation_canceled The fade was stopped before its end (`std::errc`, only with
+     *         `fade_mode::wait_done`).
      */
     template<typename Rep, typename Period>
     [[nodiscard]] result<void> try_fade_to(
@@ -1121,13 +1161,17 @@ public:
      *
      * Requires the fade service to be installed via install_fade_service().
      *
+     * Thread-safe. The fade starts from the current duty. It replaces a fade in progress, whose
+     * fade-end callback is not called. On the ESP32, a fade cannot be stopped, so this first waits
+     * until the fade in progress ends. On the ESP32, this fails if the timer is paused.
+     *
      * @tparam Rep Duration representation type.
      * @tparam Period Duration period type.
      * @param target_duty Duty in ticks, in range [0, max_ticks()].
      * @param duration Fade duration, rounded up to whole milliseconds. A negative duration is
      *                 treated as zero. A duration longer than the driver supports is clamped to
      *                 the longest duration that it supports.
-     * @param mode Whether to block until the fade completes.
+     * @param mode Whether to block until the fade ends (see fade_mode).
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
      * @throws std::system_error on failure.
      */
@@ -1146,17 +1190,24 @@ public:
      *
      * Requires the fade service to be installed via install_fade_service().
      *
+     * Thread-safe. The fade starts from the current duty. It replaces a fade in progress, whose
+     * fade-end callback is not called. On the ESP32, a fade cannot be stopped, so this first waits
+     * until the fade in progress ends. On the ESP32, this fails if the timer is paused.
+     *
      * @tparam Rep Duration representation type.
      * @tparam Period Duration period type.
      * @param target_duty Duty in ticks, in range [0, max_ticks()].
      * @param duration Fade duration, rounded up to whole milliseconds. A negative duration is
      *                 treated as zero. A duration longer than the driver supports is clamped to
      *                 the longest duration that it supports.
-     * @param mode Whether to block until the fade completes.
+     * @param mode Whether to block until the fade ends (see fade_mode).
      * @return Success, or an error.
      *
+     * @retval invalid_state The output no longer drives the channel (see is_active()).
      * @retval fail Fade service not installed.
      * @retval invalid_arg Invalid parameters.
+     * @retval operation_canceled The fade was stopped before its end (`std::errc`, only with
+     *         `fade_mode::wait_done`).
      */
     template<typename Rep, typename Period>
     [[nodiscard]] result<void> try_fade_to_duty_ticks(
@@ -1177,6 +1228,10 @@ public:
      *
      * Requires the fade service to be installed via install_fade_service().
      *
+     * Thread-safe. The fade starts from the current duty. It replaces a fade in progress, whose
+     * fade-end callback is not called. On the ESP32, a fade cannot be stopped, so this first waits
+     * until the fade in progress ends. On the ESP32, this fails if the timer is paused.
+     *
      * @tparam Rep1 Target width representation type.
      * @tparam Period1 Target width period type.
      * @tparam Rep2 Duration representation type.
@@ -1186,7 +1241,7 @@ public:
      * @param duration Fade duration, rounded up to whole milliseconds. A negative duration is
      *                 treated as zero. A duration longer than the driver supports is clamped to
      *                 the longest duration that it supports.
-     * @param mode Whether to block until the fade completes.
+     * @param mode Whether to block until the fade ends (see fade_mode).
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
      * @throws std::system_error on failure.
      */
@@ -1205,6 +1260,10 @@ public:
      *
      * Requires the fade service to be installed via install_fade_service().
      *
+     * Thread-safe. The fade starts from the current duty. It replaces a fade in progress, whose
+     * fade-end callback is not called. On the ESP32, a fade cannot be stopped, so this first waits
+     * until the fade in progress ends. On the ESP32, this fails if the timer is paused.
+     *
      * @tparam Rep1 Target width representation type.
      * @tparam Period1 Target width period type.
      * @tparam Rep2 Duration representation type.
@@ -1214,12 +1273,14 @@ public:
      * @param duration Fade duration, rounded up to whole milliseconds. A negative duration is
      *                 treated as zero. A duration longer than the driver supports is clamped to
      *                 the longest duration that it supports.
-     * @param mode Whether to block until the fade completes.
+     * @param mode Whether to block until the fade ends (see fade_mode).
      * @return Success, or an error.
      *
-     * @retval invalid_state Timer not configured.
+     * @retval invalid_state The output no longer drives the channel (see is_active()).
      * @retval fail Fade service not installed.
      * @retval invalid_arg Invalid parameters.
+     * @retval operation_canceled The fade was stopped before its end (`std::errc`, only with
+     *         `fade_mode::wait_done`).
      */
     template<typename Rep1, typename Period1, typename Rep2, typename Period2>
     [[nodiscard]] result<void> try_fade_to_pulse_width(
@@ -1240,10 +1301,14 @@ public:
      *
      * Requires the fade service to be installed via install_fade_service().
      *
+     * Thread-safe. The fade starts from the current duty. It replaces a fade in progress, whose
+     * fade-end callback is not called. On the ESP32, a fade cannot be stopped, so this first waits
+     * until the fade in progress ends. On the ESP32, this fails if the timer is paused.
+     *
      * @param target_duty Duty in ticks, in range [0, max_ticks()].
-     * @param scale Duty change per step.
-     * @param cycle_num Number of PWM cycles per step.
-     * @param mode Whether to block until the fade completes.
+     * @param scale Duty change per step, in ticks, in range [1, 1023].
+     * @param cycle_num Number of PWM cycles per step, in range [1, 1023].
+     * @param mode Whether to block until the fade ends (see fade_mode).
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
      * @throws std::system_error on failure.
      */
@@ -1262,14 +1327,21 @@ public:
      *
      * Requires the fade service to be installed via install_fade_service().
      *
+     * Thread-safe. The fade starts from the current duty. It replaces a fade in progress, whose
+     * fade-end callback is not called. On the ESP32, a fade cannot be stopped, so this first waits
+     * until the fade in progress ends. On the ESP32, this fails if the timer is paused.
+     *
      * @param target_duty Target duty in ticks, in range [0, max_ticks()].
-     * @param scale Duty change per step.
-     * @param cycle_num Number of PWM cycles per step.
-     * @param mode Whether to block until the fade completes.
+     * @param scale Duty change per step, in ticks, in range [1, 1023].
+     * @param cycle_num Number of PWM cycles per step, in range [1, 1023].
+     * @param mode Whether to block until the fade ends (see fade_mode).
      * @return Success, or an error.
      *
+     * @retval invalid_state The output no longer drives the channel (see is_active()).
      * @retval fail Fade service not installed.
      * @retval invalid_arg Invalid parameters.
+     * @retval operation_canceled The fade was stopped before its end (`std::errc`, only with
+     *         `fade_mode::wait_done`).
      */
     [[nodiscard]] result<void> try_fade_with_step(
         uint32_t target_duty,
@@ -1285,12 +1357,19 @@ public:
      *
      * Each step in the sequence defines a direction, scale, cycle count, and
      * step count for one hardware fade range. Requires the fade service to be
-     * installed via install_fade_service(). Thread-safe.
+     * installed via install_fade_service().
+     *
+     * Thread-safe. The sequence replaces a fade in progress, whose fade-end callback is not called.
+     * This first waits for three PWM periods, so that the hardware has ended every earlier change
+     * of the duty. This fails if the timer is paused.
+     *
+     * The duty must stay in range [0, max_ticks()] during the whole sequence. If the timer has the
+     * widest resolution of the target, the duty must stay below max_ticks().
      *
      * @param start_duty Starting duty in ticks.
      * @param steps Fade steps to execute. The cycle count, scale and step count of a step are at
      *              most 1023.
-     * @param mode Whether to block until the entire sequence completes.
+     * @param mode Whether to block until the sequence ends (see fade_mode).
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
      * @throws std::system_error on failure.
      */
@@ -1308,16 +1387,27 @@ public:
      *
      * Each step in the sequence defines a direction, scale, cycle count, and
      * step count for one hardware fade range. Requires the fade service to be
-     * installed via install_fade_service(). Thread-safe.
+     * installed via install_fade_service().
+     *
+     * Thread-safe. The sequence replaces a fade in progress, whose fade-end callback is not called.
+     * This first waits for three PWM periods, so that the hardware has ended every earlier change
+     * of the duty. This fails if the timer is paused.
+     *
+     * The duty must stay in range [0, max_ticks()] during the whole sequence. If the timer has the
+     * widest resolution of the target, the duty must stay below max_ticks().
      *
      * @param start_duty Starting duty in ticks.
      * @param steps Fade steps to execute. The cycle count, scale and step count of a step are at
      *              most 1023.
-     * @param mode Whether to block until the entire sequence completes.
+     * @param mode Whether to block until the sequence ends (see fade_mode).
      * @return Success, or an error.
      *
+     * @retval invalid_state The output no longer drives the channel (see is_active()), or the timer
+     *         is paused.
      * @retval fail Fade service not installed.
-     * @retval invalid_arg Invalid parameters.
+     * @retval invalid_arg Invalid parameters, or the duty leaves its range.
+     * @retval operation_canceled The fade was stopped before its end (`std::errc`, only with
+     *         `fade_mode::wait_done`).
      */
     [[nodiscard]] result<void> try_multi_fade(
         uint32_t start_duty,
@@ -1469,7 +1559,9 @@ public:
     /**
      * @brief Stops an in-progress fade operation.
      *
-     * The duty is guaranteed to be fixed within one PWM cycle after return.
+     * The output keeps the duty that the fade reached. The duty is guaranteed to be fixed within
+     * one PWM cycle after return. The fade-end callback is not called. This has no effect if no
+     * fade is in progress.
      *
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
      * @throws std::system_error on failure.
@@ -1480,7 +1572,9 @@ public:
     /**
      * @brief Stops an in-progress fade operation.
      *
-     * The duty is guaranteed to be fixed within one PWM cycle after return.
+     * The output keeps the duty that the fade reached. The duty is guaranteed to be fixed within
+     * one PWM cycle after return. The fade-end callback is not called. This has no effect if no
+     * fade is in progress.
      *
      * @return Success, or an error.
      */
@@ -1527,7 +1621,10 @@ public:
     /**
      * @brief Uninstalls the PWM fade service.
      *
-     * All fade operations must be stopped before calling this.
+     * Fades in progress are stopped, and their fade-end callbacks are not called.
+     *
+     * On the ESP32, a fade cannot be stopped, so this waits until all fades end. A fade does not
+     * end while its timer is paused.
      */
     static void uninstall_fade_service();
 
@@ -1536,7 +1633,8 @@ public:
      * @brief Stops PWM output and sets the GPIO to an idle level.
      *
      * The GPIO keeps driving this level when the output is destroyed. The next change of the duty
-     * starts the output again.
+     * starts the output again. A fade in progress is stopped, and its fade-end callback is not
+     * called. On the ESP32, the GPIO gets the idle level, but the fade runs until its end.
      *
      * @param idle_level Output level after stopping. If the output is inverted, the level is
      *                   inverted too.
@@ -1552,7 +1650,8 @@ public:
      * @brief Stops PWM output and sets the GPIO to an idle level.
      *
      * The GPIO keeps driving this level when the output is destroyed. The next change of the duty
-     * starts the output again.
+     * starts the output again. A fade in progress is stopped, and its fade-end callback is not
+     * called. On the ESP32, the GPIO gets the idle level, but the fade runs until its end.
      *
      * @param idle_level Output level after stopping. If the output is inverted, the level is
      *                   inverted too.
@@ -1579,7 +1678,7 @@ private:
     [[nodiscard]] static result<output>
     _make(idfxx::gpio gpio, const class timer& tmr, enum channel ch, const output_config& cfg);
 
-    explicit output(class timer tmr, enum channel ch, uint32_t gen, uint32_t duty_ticks) noexcept;
+    explicit output(class timer tmr, enum channel ch, uint32_t gen) noexcept;
 
     [[nodiscard]] result<void> _try_set_pulse_width(std::chrono::nanoseconds width);
 
@@ -1610,8 +1709,6 @@ private:
     class timer _timer;
     enum channel _channel;
     std::optional<uint32_t> _gen;
-    uint32_t _duty_ticks = 0;
-    bool _faded = false; // true if a fade was the last operation that changed the duty
     std::unique_ptr<std::move_only_function<bool() const>> _fade_cb;
 };
 

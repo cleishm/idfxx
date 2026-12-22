@@ -9,8 +9,12 @@
 
 #include <chrono>
 #include <esp_private/esp_sleep_internal.h>
+#include <esp_rom_sys.h>
 #include <esp_sleep.h>
+#include <functional>
 #include <limits>
+#include <system_error>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -1142,6 +1146,184 @@ TEST_CASE("output set_duty and stop end a fade in progress", "[idfxx][pwm][outpu
 }
 #endif
 
+TEST_CASE("fade-end callback is not called for a fade that stop() ends", "[idfxx][pwm][output][hw]") {
+    using namespace std::chrono_literals;
+    auto tmr = timer_0;
+    TEST_ASSERT_TRUE(tmr.try_configure(5000_Hz, 13).has_value());
+    auto out = try_start(idfxx::gpio_18, tmr, channel::ch_0);
+    TEST_ASSERT_TRUE(out.has_value());
+    TEST_ASSERT_TRUE(output::try_install_fade_service().has_value());
+    static volatile int calls;
+    calls = 0;
+    auto registered = out->try_register_fade_end_callback([] {
+        calls = calls + 1;
+        return false;
+    });
+    TEST_ASSERT_TRUE(registered.has_value());
+
+    TEST_ASSERT_TRUE(out->try_fade_to(1.0f, 200ms).has_value());
+    TEST_ASSERT_TRUE(out->try_stop().has_value());
+    vTaskDelay(pdMS_TO_TICKS(400));
+    TEST_ASSERT_EQUAL(0, calls);
+    // The callback is called again for the next fade.
+    TEST_ASSERT_TRUE(out->try_fade_to(0.5f, 50ms, fade_mode::wait_done).has_value());
+    vTaskDelay(pdMS_TO_TICKS(50));
+    TEST_ASSERT_EQUAL(1, calls);
+    output::uninstall_fade_service();
+}
+
+TEST_CASE("output try_fade_with_step with an out-of-range step returns error", "[idfxx][pwm][output]") {
+    auto tmr = timer_0;
+    TEST_ASSERT_TRUE(tmr.try_configure(5000_Hz, 13).has_value());
+    auto out = try_start(idfxx::gpio_18, tmr, channel::ch_0);
+    TEST_ASSERT_TRUE(out.has_value());
+    assert_error(idfxx::errc::invalid_arg, out->try_fade_with_step(100, 0, 1));
+    assert_error(idfxx::errc::invalid_arg, out->try_fade_with_step(100, 1024, 1));
+    assert_error(idfxx::errc::invalid_arg, out->try_fade_with_step(100, 1, 0));
+    assert_error(idfxx::errc::invalid_arg, out->try_fade_with_step(100, 1, 1024));
+    assert_error(idfxx::errc::invalid_arg, out->try_fade_with_step(tmr.max_ticks() + 1, 1, 1));
+}
+
+#if SOC_LEDC_SUPPORT_FADE_STOP
+TEST_CASE("a stopped fade releases the task that waits for it", "[idfxx][pwm][output][hw]") {
+    using namespace std::chrono_literals;
+    auto tmr = timer_0;
+    TEST_ASSERT_TRUE(tmr.try_configure(5000_Hz, 13).has_value());
+
+    const std::function<void(output&)> actions[] = {
+        [](output& out) { TEST_ASSERT_TRUE(out.try_set_duty(0.25f).has_value()); },
+        [](output& out) { TEST_ASSERT_TRUE(out.try_fade_to(0.25f, 50ms, fade_mode::wait_done).has_value()); },
+        [](output& out) { TEST_ASSERT_TRUE(out.try_fade_stop().has_value()); },
+        [](output& out) { TEST_ASSERT_TRUE(out.try_stop().has_value()); },
+        [](output& out) { TEST_ASSERT_TRUE(try_stop(out.channel()).has_value()); },
+        [](output&) { output::uninstall_fade_service(); },
+    };
+    for (const auto& action : actions) {
+        auto out = try_start(idfxx::gpio_18, tmr, channel::ch_0);
+        TEST_ASSERT_TRUE(out.has_value());
+        TEST_ASSERT_TRUE(output::try_install_fade_service().has_value());
+
+        idfxx::result<void> faded;
+        const auto start = std::chrono::steady_clock::now();
+        std::thread waiting([&] { faded = out->try_fade_to(1.0f, 5s, fade_mode::wait_done); });
+        vTaskDelay(pdMS_TO_TICKS(100));
+        action(*out);
+        waiting.join();
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        output::uninstall_fade_service();
+
+        TEST_ASSERT_TRUE(elapsed < 1s);
+        TEST_ASSERT_FALSE(faded.has_value());
+        TEST_ASSERT_TRUE(faded.error() == std::errc::operation_canceled);
+    }
+}
+
+TEST_CASE("a new fade replaces the fade in progress", "[idfxx][pwm][output][hw]") {
+    using namespace std::chrono_literals;
+    auto tmr = timer_0;
+    TEST_ASSERT_TRUE(tmr.try_configure(5000_Hz, 13).has_value());
+    auto out = try_start(idfxx::gpio_18, tmr, channel::ch_0);
+    TEST_ASSERT_TRUE(out.has_value());
+    TEST_ASSERT_TRUE(output::try_install_fade_service().has_value());
+    static volatile int calls;
+    calls = 0;
+    auto registered = out->try_register_fade_end_callback([] {
+        calls = calls + 1;
+        return false;
+    });
+    TEST_ASSERT_TRUE(registered.has_value());
+
+    const auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i < 20; ++i) {
+        TEST_ASSERT_TRUE(out->try_fade_to((i % 2) == 0 ? 1.0f : 0.0f, 5s).has_value());
+        vTaskDelay(1);
+    }
+    TEST_ASSERT_EQUAL(0, calls);
+    TEST_ASSERT_TRUE(out->try_fade_to(0.5f, 50ms, fade_mode::wait_done).has_value());
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    output::uninstall_fade_service();
+
+    TEST_ASSERT_TRUE(elapsed < 2s);
+    TEST_ASSERT_EQUAL(1, calls);
+    TEST_ASSERT_EQUAL(1u << 12, out->duty_ticks());
+}
+#else
+TEST_CASE("output changes that wait for a fade fail when the timer pauses", "[idfxx][pwm][output][hw]") {
+    using namespace std::chrono_literals;
+    auto tmr = timer_0;
+    TEST_ASSERT_TRUE(tmr.try_configure(5000_Hz, 13).has_value());
+    auto out = try_start(idfxx::gpio_18, tmr, channel::ch_0);
+    TEST_ASSERT_TRUE(out.has_value());
+    TEST_ASSERT_TRUE(output::try_install_fade_service().has_value());
+
+    TEST_ASSERT_TRUE(out->try_fade_to(1.0f, 500ms).has_value());
+    idfxx::result<void> changed;
+    const auto start = std::chrono::steady_clock::now();
+    std::thread waiting([&] { changed = out->try_set_duty(0.25f); });
+    vTaskDelay(pdMS_TO_TICKS(100));
+    TEST_ASSERT_TRUE(tmr.try_pause().has_value());
+    waiting.join();
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    TEST_ASSERT_TRUE(tmr.try_resume().has_value());
+    output::uninstall_fade_service();
+
+    TEST_ASSERT_TRUE(elapsed < 300ms);
+    assert_error(idfxx::errc::invalid_state, changed);
+}
+
+TEST_CASE("output changes fail while the timer is paused", "[idfxx][pwm][output][hw]") {
+    using namespace std::chrono_literals;
+    auto tmr = timer_0;
+    TEST_ASSERT_TRUE(tmr.try_configure(5000_Hz, 13).has_value());
+    auto out = try_start(idfxx::gpio_18, tmr, channel::ch_0);
+    TEST_ASSERT_TRUE(out.has_value());
+    TEST_ASSERT_TRUE(output::try_install_fade_service().has_value());
+
+    TEST_ASSERT_TRUE(tmr.try_pause().has_value());
+    assert_error(idfxx::errc::invalid_state, out->try_set_duty(0.5f));
+    assert_error(idfxx::errc::invalid_state, out->try_fade_to(0.5f, 20ms));
+    auto other = try_start(idfxx::gpio_4, tmr, channel::ch_1);
+    TEST_ASSERT_FALSE(other.has_value());
+    TEST_ASSERT_TRUE(tmr.try_resume().has_value());
+    TEST_ASSERT_TRUE(out->try_fade_to(0.5f, 20ms, fade_mode::wait_done).has_value());
+    output::uninstall_fade_service();
+}
+
+TEST_CASE("output set_duty waits for the end of a fade", "[idfxx][pwm][output][hw]") {
+    using namespace std::chrono_literals;
+    auto tmr = timer_0;
+    TEST_ASSERT_TRUE(tmr.try_configure(5000_Hz, 13).has_value());
+    auto out = try_start(idfxx::gpio_18, tmr, channel::ch_0);
+    TEST_ASSERT_TRUE(out.has_value());
+    TEST_ASSERT_TRUE(output::try_install_fade_service().has_value());
+
+    const auto start = std::chrono::steady_clock::now();
+    TEST_ASSERT_TRUE(out->try_fade_to(1.0f, 500ms).has_value());
+    TEST_ASSERT_TRUE(out->try_set_duty(0.25f).has_value());
+    TEST_ASSERT_TRUE(std::chrono::steady_clock::now() - start > 300ms);
+    TEST_ASSERT_EQUAL_FLOAT(0.25f, out->duty());
+
+    // The service is removed after the fade ends, so the output can be used again.
+    TEST_ASSERT_TRUE(out->try_fade_to(1.0f, 500ms).has_value());
+    output::uninstall_fade_service();
+    TEST_ASSERT_TRUE(out->try_set_duty(0.5f).has_value());
+}
+
+TEST_CASE("channel can be used again after its timer stops at once", "[idfxx][pwm][output][hw]") {
+    deconfigure_all_timers();
+    auto first = timer_0;
+    auto second = timer_1;
+    // The timer stops before its first period ends, so it does not apply the duty.
+    TEST_ASSERT_TRUE(first.try_configure(1_Hz, 13).has_value());
+    TEST_ASSERT_TRUE(try_start(idfxx::gpio_18, first, channel::ch_0).has_value());
+    TEST_ASSERT_TRUE(first.try_deconfigure().has_value());
+    TEST_ASSERT_TRUE(second.try_configure(5000_Hz, 13).has_value());
+    // This blocks forever if the driver still waits for the first timer.
+    TEST_ASSERT_TRUE(try_start(idfxx::gpio_18, second, channel::ch_0).has_value());
+    deconfigure_all_timers();
+}
+#endif
+
 TEST_CASE("channel can be used again after its output is destroyed during a fade", "[idfxx][pwm][output][hw]") {
     using namespace std::chrono_literals;
     deconfigure_all_timers();
@@ -1181,6 +1363,42 @@ TEST_CASE("output try_multi_fade with an out-of-range step returns error", "[idf
     assert_error(idfxx::errc::invalid_arg, out->try_multi_fade(0, steps));
 }
 
+TEST_CASE("output try_multi_fade outside the duty range returns error", "[idfxx][pwm][output]") {
+    auto tmr = timer_0;
+    TEST_ASSERT_TRUE(tmr.try_configure(5000_Hz, 10).has_value());
+    auto out = try_start(idfxx::gpio_18, tmr, channel::ch_0);
+    TEST_ASSERT_TRUE(out.has_value());
+    const fade_param above[] = {
+        {.increasing = true, .cycle_num = 1, .scale = 5, .step_num = 205},
+        {.increasing = false, .cycle_num = 1, .scale = 5, .step_num = 205},
+    };
+    const fade_param below[] = {
+        {.increasing = false, .cycle_num = 1, .scale = 1, .step_num = 11},
+        {.increasing = true, .cycle_num = 1, .scale = 1, .step_num = 11},
+    };
+    assert_error(idfxx::errc::invalid_arg, out->try_multi_fade(0, above));
+    assert_error(idfxx::errc::invalid_arg, out->try_multi_fade(10, below));
+    assert_error(idfxx::errc::invalid_arg, out->try_multi_fade(1025, below));
+}
+
+TEST_CASE("filled multi-fade steps at the widest resolution can be used", "[idfxx][pwm][output][hw]") {
+    using namespace std::chrono_literals;
+    deconfigure_all_timers();
+    auto tmr = timer_0;
+    TEST_ASSERT_TRUE(tmr.try_configure(10_Hz, SOC_LEDC_TIMER_BIT_WIDTH).has_value());
+    {
+        auto out = try_start(idfxx::gpio_18, tmr, channel::ch_0);
+        TEST_ASSERT_TRUE(out.has_value());
+        auto steps = out->try_fill_multi_fade_params(0, tmr.max_ticks(), 1, 2s, [](uint32_t duty) { return duty; });
+        TEST_ASSERT_TRUE(steps.has_value());
+        TEST_ASSERT_TRUE(output::try_install_fade_service().has_value());
+        auto faded = out->try_multi_fade(0, *steps);
+        output::uninstall_fade_service();
+        TEST_ASSERT_TRUE(faded.has_value());
+    }
+    deconfigure_all_timers();
+}
+
 TEST_CASE("filled multi-fade steps reach the end duty", "[idfxx][pwm][output][hw]") {
     using namespace std::chrono_literals;
     auto tmr = timer_0;
@@ -1215,6 +1433,64 @@ TEST_CASE("output duty after a multi-fade is the final duty", "[idfxx][pwm][outp
 
     TEST_ASSERT_TRUE(faded.has_value());
     TEST_ASSERT_EQUAL(800u, out->duty_ticks());
+}
+
+TEST_CASE("output try_multi_fade replaces a change of the duty that has not ended", "[idfxx][pwm][output][hw]") {
+    using namespace std::chrono_literals;
+    auto tmr = timer_0;
+    TEST_ASSERT_TRUE(tmr.try_configure(1000_Hz, 13).has_value());
+    auto out = try_start(idfxx::gpio_18, tmr, channel::ch_0);
+    TEST_ASSERT_TRUE(out.has_value());
+    TEST_ASSERT_TRUE(output::try_install_fade_service().has_value());
+    const fade_param steps[] = {
+        {.increasing = true, .cycle_num = 1, .scale = 10, .step_num = 10},
+        {.increasing = false, .cycle_num = 1, .scale = 5, .step_num = 10},
+    };
+    // The driver aborts if the interrupt of the earlier change arrives during the multi-fade. The
+    // delays move the start of the multi-fade through the PWM period.
+    for (uint32_t i = 0; i < 100; ++i) {
+        if (i % 2 == 0) {
+            TEST_ASSERT_TRUE(out->try_fade_to(1.0f, 5s).has_value());
+        } else {
+            TEST_ASSERT_TRUE(out->try_set_duty(0.5f).has_value());
+        }
+        esp_rom_delay_us(i * 30);
+        TEST_ASSERT_TRUE(out->try_multi_fade(0, steps, fade_mode::wait_done).has_value());
+        TEST_ASSERT_EQUAL(50u, out->duty_ticks());
+    }
+
+    // The wait before a multi-fade takes real PWM periods.
+    const auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i < 10; ++i) {
+        TEST_ASSERT_TRUE(out->try_multi_fade(0, steps).has_value());
+    }
+    TEST_ASSERT_TRUE(std::chrono::steady_clock::now() - start >= 20ms);
+
+    // The interrupt of one change can end the next short fade early.
+    for (uint32_t i = 0; i < 100; ++i) {
+        TEST_ASSERT_TRUE(out->try_set_duty(0.5f).has_value());
+        esp_rom_delay_us(i * 30);
+        TEST_ASSERT_TRUE(out->try_fade_to(0.25f, 0ms, fade_mode::wait_done).has_value());
+        TEST_ASSERT_TRUE(out->try_fade_to(0.75f, 0ms, fade_mode::wait_done).has_value());
+        TEST_ASSERT_TRUE(out->try_multi_fade(0, steps, fade_mode::wait_done).has_value());
+    }
+
+    // A change can still have the period of the old frequency.
+    for (uint32_t i = 0; i < 20; ++i) {
+        TEST_ASSERT_TRUE(tmr.try_set_frequency(50_Hz).has_value());
+        TEST_ASSERT_TRUE(out->try_set_duty(0.5f).has_value());
+        vTaskDelay(pdMS_TO_TICKS(i));
+        TEST_ASSERT_TRUE(tmr.try_set_frequency(1000_Hz).has_value());
+        TEST_ASSERT_TRUE(out->try_multi_fade(0, steps, fade_mode::wait_done).has_value());
+    }
+
+    // A multi-fade that is rejected does not stop the fade in progress.
+    TEST_ASSERT_TRUE(out->try_fade_to(1.0f, 200ms).has_value());
+    TEST_ASSERT_TRUE(tmr.try_pause().has_value());
+    assert_error(idfxx::errc::invalid_state, out->try_multi_fade(0, steps));
+    TEST_ASSERT_EQUAL(tmr.max_ticks(), out->duty_ticks());
+    TEST_ASSERT_TRUE(tmr.try_resume().has_value());
+    output::uninstall_fade_service();
 }
 #endif
 
