@@ -100,6 +100,9 @@ result<timer> timer::make(const config& cfg, void (*callback)(void*), void* arg)
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
 timer::timer(const config& cfg, std::move_only_function<void()> callback)
     : timer(unwrap(make(cfg, std::move(callback)))) {}
+
+timer::timer(const config& cfg, void (*callback)(void*), void* arg)
+    : timer(unwrap(make(cfg, callback, arg))) {}
 #endif
 
 timer::timer(esp_timer_handle_t handle, std::string name, context* ctx)
@@ -144,18 +147,25 @@ void timer::_stop_and_delete() noexcept {
 namespace {
 
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)
-// How many times in total an absolute-time call with a time clamped to now is made. The call is
-// made again when the clamped time is already too far in the past when ESP-IDF checks it.
+// How many times in total start_at_or_now() makes the call.
 constexpr int max_clamp_attempts = 3;
 
 // Microseconds since boot of a time point, as taken by the esp_timer absolute-time API.
 uint64_t to_alarm_us(timer::clock::time_point time) {
     return static_cast<uint64_t>(time.time_since_epoch().count());
 }
-#else
-// Microseconds remaining until a time point, or zero if it has passed.
-uint64_t remaining_us(timer::clock::time_point time) {
-    return static_cast<uint64_t>(std::max(int64_t{0}, (time - timer::clock::now()).count()));
+
+// Calls start() with the alarm time in microseconds since boot, or with the current time if the
+// alarm time has passed. ESP-IDF accepts a time that is no more than the minimum timer period in
+// the past. It gives ESP_ERR_INVALID_ARG if the time was further in the past when the call checked
+// it. In that case, read the current time again and retry.
+template<typename Start>
+esp_err_t start_at_or_now(timer::clock::time_point time, Start&& start) {
+    esp_err_t err = ESP_ERR_INVALID_ARG;
+    for (int attempt = 0; attempt < max_clamp_attempts && err == ESP_ERR_INVALID_ARG; ++attempt) {
+        err = start(to_alarm_us(std::max(time, timer::clock::now())));
+    }
+    return err;
 }
 #endif
 
@@ -177,56 +187,46 @@ result<void> timer::try_start_once(clock::time_point time) {
     }
     return wrap(esp_timer_start_once(_handle, 0));
 #else
-    return wrap(esp_timer_start_once(_handle, remaining_us(time)));
+    auto now = clock::now();
+    return try_start_once(std::max(time, now) - now);
 #endif
 }
 
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)
 result<void> timer::try_restart(clock::time_point next) {
-    if (_handle == nullptr) {
-        return error(errc::invalid_state);
-    }
-    // A one-shot timer reports a period of zero, which esp_timer_restart_at() ignores for it.
-    uint64_t period_us = 0;
-    esp_timer_get_period(_handle, &period_us);
-    return _try_restart_at(next, period_us);
+    // A one-shot timer reports a period of zero, which esp_timer_restart_at() ignores for it
+    return _try_restart_at(next, period());
 }
 
-result<void> timer::_try_restart_at(clock::time_point next, uint64_t period_us) {
+result<void> timer::_try_restart_at(clock::time_point next, std::chrono::microseconds period) {
     if (_handle == nullptr) {
         return error(errc::invalid_state);
     }
-    // A relative restart would also replace the period of a periodic timer, so clamp a time in
-    // the past to now instead. See _try_start_periodic_at() for why ESP_ERR_INVALID_ARG means
-    // that the clamped time is too far in the past, and why the call is then retried.
+    // A relative restart would also replace the period of a periodic timer, so use the current time
+    // for a time in the past
+    auto err = start_at_or_now(next, [&](uint64_t alarm_us) {
+        return esp_timer_restart_at(_handle, static_cast<uint64_t>(period.count()), alarm_us);
+    });
     // esp_timer_restart_at() checks the time before it checks whether the timer is running, so
-    // ESP_ERR_INVALID_STATE means that the timer must be started instead.
-    esp_err_t err = ESP_ERR_INVALID_ARG;
-    for (int attempt = 0; attempt < max_clamp_attempts && err == ESP_ERR_INVALID_ARG; ++attempt) {
-        auto at = std::max(next, clock::now());
-        err = esp_timer_restart_at(_handle, period_us, to_alarm_us(at));
-    }
+    // ESP_ERR_INVALID_STATE means that the timer must be started instead
     if (err == ESP_ERR_INVALID_STATE) {
         return try_start_once(next);
     }
     return wrap(err);
 }
 
-result<void> timer::_try_start_periodic_at(clock::time_point first, uint64_t interval_us) {
+result<void>
+timer::_try_start_periodic_at(clock::time_point first, std::chrono::microseconds interval) {
     if (_handle == nullptr) {
         return error(errc::invalid_state);
     }
-    // There is no relative call that fires a periodic timer at once, so clamp a first time in
-    // the past to now. esp_timer_start_periodic_at() accepts a time that is no more than the
-    // minimum timer period in the past. The handle is checked above, so ESP_ERR_INVALID_ARG can
-    // only mean that the time was further in the past than that when the call checked it. In
-    // that case, read the current time again and retry, up to max_clamp_attempts times in total.
-    esp_err_t err = ESP_ERR_INVALID_ARG;
-    for (int attempt = 0; attempt < max_clamp_attempts && err == ESP_ERR_INVALID_ARG; ++attempt) {
-        auto at = std::max(first, clock::now());
-        err = esp_timer_start_periodic_at(_handle, interval_us, to_alarm_us(at));
-    }
-    return wrap(err);
+    // There is no relative call that fires a periodic timer at once, so use the current time for a
+    // time in the past
+    return wrap(start_at_or_now(first, [&](uint64_t alarm_us) {
+        return esp_timer_start_periodic_at(
+            _handle, static_cast<uint64_t>(interval.count()), alarm_us
+        );
+    }));
 }
 #endif
 

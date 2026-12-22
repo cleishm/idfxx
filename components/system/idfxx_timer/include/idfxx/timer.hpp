@@ -110,6 +110,19 @@ public:
      * @throws std::system_error on failure.
      */
     [[nodiscard]] explicit timer(const config& cfg, std::move_only_function<void()> callback);
+
+    /**
+     * @brief Creates a timer with a raw function pointer callback.
+     *
+     * @note This overload is suitable for ISR dispatch.
+     *
+     * @param cfg Timer configuration.
+     * @param callback Function to call when timer fires.
+     * @param arg Argument passed to the callback.
+     * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
+     * @throws std::system_error on failure.
+     */
+    [[nodiscard]] explicit timer(const config& cfg, void (*callback)(void*), void* arg);
 #endif
 
     /**
@@ -413,7 +426,7 @@ public:
      * @param callback Function to call when timer fires.
      * @return The new running timer, or an error.
 
-     * @retval invalid_arg Invalid configuration or timeout value.
+     * @retval invalid_arg Invalid configuration.
      * @retval invalid_state Timer could not be started.
      */
     template<typename Rep, typename Period>
@@ -422,15 +435,9 @@ public:
         const std::chrono::duration<Rep, Period>& timeout,
         std::move_only_function<void()> callback
     ) {
-        auto t = make(cfg, std::move(callback));
-        if (!t) {
-            return t;
-        }
-        auto r = t->try_start_once(timeout);
-        if (!r) {
-            return error(r.error());
-        }
-        return t;
+        return make(cfg, std::move(callback)).and_then([&](timer t) {
+            return t.try_start_once(timeout).transform([&] { return std::move(t); });
+        });
     }
 
     /**
@@ -449,7 +456,7 @@ public:
      * @param arg Argument passed to the callback.
      * @return The new running timer, or an error.
      *
-     * @retval invalid_arg Invalid configuration or timeout value.
+     * @retval invalid_arg Invalid configuration.
      * @retval invalid_state Timer could not be started.
      */
     template<typename Rep, typename Period>
@@ -459,15 +466,9 @@ public:
         void (*callback)(void*),
         void* arg
     ) {
-        auto t = make(cfg, callback, arg);
-        if (!t) {
-            return t;
-        }
-        auto r = t->try_start_once(timeout);
-        if (!r) {
-            return error(r.error());
-        }
-        return t;
+        return make(cfg, callback, arg).and_then([&](timer t) {
+            return t.try_start_once(timeout).transform([&] { return std::move(t); });
+        });
     }
 
     /**
@@ -494,15 +495,9 @@ public:
         clock::time_point time,
         std::move_only_function<void()> callback
     ) {
-        auto t = make(cfg, std::move(callback));
-        if (!t) {
-            return t;
-        }
-        auto r = t->try_start_once(time);
-        if (!r) {
-            return error(r.error());
-        }
-        return t;
+        return make(cfg, std::move(callback)).and_then([&](timer t) {
+            return t.try_start_once(time).transform([&] { return std::move(t); });
+        });
     }
 
     /**
@@ -526,15 +521,9 @@ public:
      */
     [[nodiscard]] static result<timer>
     try_start_once(const config& cfg, clock::time_point time, void (*callback)(void*), void* arg) {
-        auto t = make(cfg, callback, arg);
-        if (!t) {
-            return t;
-        }
-        auto r = t->try_start_once(time);
-        if (!r) {
-            return error(r.error());
-        }
-        return t;
+        return make(cfg, callback, arg).and_then([&](timer t) {
+            return t.try_start_once(time).transform([&] { return std::move(t); });
+        });
     }
 
     /**
@@ -553,7 +542,7 @@ public:
      * @param callback Function to call when timer fires.
      * @return The new running timer, or an error.
 
-     * @retval invalid_arg Invalid configuration or interval value.
+     * @retval invalid_arg Invalid configuration, or the interval is negative.
      * @retval invalid_state Timer could not be started.
      */
     template<typename Rep, typename Period>
@@ -562,15 +551,9 @@ public:
         const std::chrono::duration<Rep, Period>& interval,
         std::move_only_function<void()> callback
     ) {
-        auto t = make(cfg, std::move(callback));
-        if (!t) {
-            return t;
-        }
-        auto r = t->try_start_periodic(interval);
-        if (!r) {
-            return error(r.error());
-        }
-        return t;
+        return make(cfg, std::move(callback)).and_then([&](timer t) {
+            return t.try_start_periodic(interval).transform([&] { return std::move(t); });
+        });
     }
 
     /**
@@ -589,7 +572,7 @@ public:
      * @param arg Argument passed to the callback.
      * @return The new running timer, or an error.
      *
-     * @retval invalid_arg Invalid configuration or interval value.
+     * @retval invalid_arg Invalid configuration, or the interval is negative.
      * @retval invalid_state Timer could not be started.
      */
     template<typename Rep, typename Period>
@@ -599,15 +582,9 @@ public:
         void (*callback)(void*),
         void* arg
     ) {
-        auto t = make(cfg, callback, arg);
-        if (!t) {
-            return t;
-        }
-        auto r = t->try_start_periodic(interval);
-        if (!r) {
-            return error(r.error());
-        }
-        return t;
+        return make(cfg, callback, arg).and_then([&](timer t) {
+            return t.try_start_periodic(interval).transform([&] { return std::move(t); });
+        });
     }
 
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)
@@ -633,7 +610,7 @@ public:
      * @return The new running timer, or an error.
      * @note Only available on ESP-IDF 6.1 and later.
      *
-     * @retval invalid_arg Invalid configuration.
+     * @retval invalid_arg Invalid configuration, or the interval is negative.
      * @retval invalid_state Timer could not be started.
      */
     template<typename Rep, typename Period>
@@ -643,15 +620,9 @@ public:
         const std::chrono::duration<Rep, Period>& interval,
         std::move_only_function<void()> callback
     ) {
-        auto t = make(cfg, std::move(callback));
-        if (!t) {
-            return t;
-        }
-        auto r = t->try_start_periodic(first, interval);
-        if (!r) {
-            return error(r.error());
-        }
-        return t;
+        return make(cfg, std::move(callback)).and_then([&](timer t) {
+            return t.try_start_periodic(first, interval).transform([&] { return std::move(t); });
+        });
     }
 
     /**
@@ -676,7 +647,7 @@ public:
      * @return The new running timer, or an error.
      * @note Only available on ESP-IDF 6.1 and later.
      *
-     * @retval invalid_arg Invalid configuration.
+     * @retval invalid_arg Invalid configuration, or the interval is negative.
      * @retval invalid_state Timer could not be started.
      */
     template<typename Rep, typename Period>
@@ -687,15 +658,9 @@ public:
         void (*callback)(void*),
         void* arg
     ) {
-        auto t = make(cfg, callback, arg);
-        if (!t) {
-            return t;
-        }
-        auto r = t->try_start_periodic(first, interval);
-        if (!r) {
-            return error(r.error());
-        }
-        return t;
+        return make(cfg, callback, arg).and_then([&](timer t) {
+            return t.try_start_periodic(first, interval).transform([&] { return std::move(t); });
+        });
     }
 #endif
 
@@ -727,6 +692,9 @@ public:
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
     /**
      * @brief Starts the timer as a one-shot timer.
+     *
+     * The callback will be invoked once after the specified timeout. If the
+     * timeout is negative, the timer fires as soon as possible.
      *
      * @tparam Rep Duration representation type.
      * @tparam Period Duration period type.
@@ -808,14 +776,14 @@ public:
     /**
      * @brief Starts the timer as a one-shot timer.
      *
-     * The callback will be invoked once after the specified timeout.
+     * The callback will be invoked once after the specified timeout. If the
+     * timeout is negative, the timer fires as soon as possible.
      *
      * @tparam Rep Duration representation type.
      * @tparam Period Duration period type.
      * @param timeout Time until the callback is invoked.
      * @return Success, or an error.
      * @retval invalid_state Timer is already running.
-     * @retval invalid_arg Invalid timeout value.
      */
     template<typename Rep, typename Period>
     [[nodiscard]] result<void> try_start_once(const std::chrono::duration<Rep, Period>& timeout) {
@@ -867,13 +835,16 @@ public:
      * @param interval Time between callback invocations.
      * @return Success, or an error.
      * @retval invalid_state Timer is already running.
-     * @retval invalid_arg Invalid interval value.
+     * @retval invalid_arg The interval is negative.
      */
     template<typename Rep, typename Period>
     [[nodiscard]] result<void>
     try_start_periodic(const std::chrono::duration<Rep, Period>& interval) {
         if (_handle == nullptr) {
             return error(errc::invalid_state);
+        }
+        if (interval < interval.zero()) {
+            return error(errc::invalid_arg);
         }
         return wrap(esp_timer_start_periodic(_handle, to_us(interval)));
     }
@@ -893,15 +864,19 @@ public:
      * @return Success, or an error.
      * @note Only available on ESP-IDF 6.1 and later.
      * @retval invalid_state Timer is already running.
-     * @retval invalid_arg The start time (@p first, or the current time if @p first has passed)
-     *         was too far in the past when ESP-IDF checked it, on every attempt.
+     * @retval invalid_arg The interval is negative, or the start time (@p first, or the current
+     * time if @p first has passed) was too far in the past when ESP-IDF checked it, on every
+     * attempt.
      */
     template<typename Rep, typename Period>
     [[nodiscard]] result<void> try_start_periodic(
         clock::time_point first,
         const std::chrono::duration<Rep, Period>& interval
     ) {
-        return _try_start_periodic_at(first, to_us(interval));
+        if (interval < interval.zero()) {
+            return error(errc::invalid_arg);
+        }
+        return _try_start_periodic_at(first, idfxx::detail::delay_microseconds(interval));
     }
 #endif
 
@@ -994,18 +969,23 @@ public:
      * @brief Restarts the timer with a new timeout.
      *
      * If the timer is running, it will be stopped and restarted. If not running,
-     * it will be started as a one-shot timer.
+     * it will be started as a one-shot timer. The timeout is also the new period
+     * of a running periodic timer. If the timeout is negative, a one-shot timer
+     * fires as soon as possible.
      *
      * @tparam Rep Duration representation type.
      * @tparam Period Duration period type.
      * @param timeout Time until the callback is invoked.
      * @return Success, or an error.
-     * @retval invalid_arg Invalid timeout value.
+     * @retval invalid_arg The timeout is negative and the timer is a running periodic timer.
      */
     template<typename Rep, typename Period>
     [[nodiscard]] result<void> try_restart(const std::chrono::duration<Rep, Period>& timeout) {
         if (_handle == nullptr) {
             return error(errc::invalid_state);
+        }
+        if (timeout < timeout.zero() && period() > std::chrono::microseconds{0}) {
+            return error(errc::invalid_arg);
         }
         auto err = esp_timer_restart(_handle, to_us(timeout));
         if (err == ESP_ERR_INVALID_STATE) {
@@ -1048,13 +1028,17 @@ public:
      * @return Success, or an error.
      * @note Only available on ESP-IDF 6.1 and later.
      * @retval invalid_state The timer could not be started.
-     * @retval invalid_arg The rearm time (@p next, or the current time if @p next has passed) was
-     *         too far in the past when ESP-IDF checked it, on every attempt.
+     * @retval invalid_arg The period is negative, or the rearm time (@p next, or the current time
+     *         if @p next has passed) was too far in the past when ESP-IDF checked it, on every
+     *         attempt.
      */
     template<typename Rep, typename Period>
     [[nodiscard]] result<void>
     try_restart(clock::time_point next, const std::chrono::duration<Rep, Period>& period) {
-        return _try_restart_at(next, to_us(period));
+        if (period < period.zero()) {
+            return error(errc::invalid_arg);
+        }
+        return _try_restart_at(next, idfxx::detail::delay_microseconds(period));
     }
 #endif
 
@@ -1295,10 +1279,11 @@ public:
      * @brief Returns the absolute expiry time for a one-shot timer.
      *
      * For periodic timers, returns clock::time_point::max() as a sentinel value
-     * since periodic timers do not have a single expiry time.
+     * since periodic timers do not have a single expiry time. Also returns
+     * clock::time_point::max() if the timer is not running.
      *
      * @return The expiry time.
-     * @retval clock::time_point::max() For periodic timers.
+     * @retval clock::time_point::max() For periodic timers and timers that are not running.
      */
     [[nodiscard]] clock::time_point expiry_time() const noexcept {
         if (_handle == nullptr) {
@@ -1308,7 +1293,8 @@ public:
         if (esp_timer_get_expiry_time(_handle, &expiry) != ESP_OK) {
             return clock::time_point::max();
         }
-        if (expiry > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+        // The expiry of a timer that is not armed is zero
+        if (expiry == 0 || expiry > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
             return clock::time_point::max();
         }
         return clock::time_point{clock::duration{static_cast<int64_t>(expiry)}};
@@ -1331,19 +1317,21 @@ private:
     struct context;
     /// @endcond
 
-    explicit timer(esp_timer_handle_t handle, std::string name, context* ctx = nullptr);
+    timer(esp_timer_handle_t handle, std::string name, context* ctx);
 
     void _stop_and_delete() noexcept;
 
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)
     [[nodiscard]] result<void>
-    _try_start_periodic_at(clock::time_point first, uint64_t interval_us);
-    [[nodiscard]] result<void> _try_restart_at(clock::time_point next, uint64_t period_us);
+    _try_start_periodic_at(clock::time_point first, std::chrono::microseconds interval);
+    [[nodiscard]] result<void>
+    _try_restart_at(clock::time_point next, std::chrono::microseconds period);
 #endif
 
+    // Converts a duration to whole microseconds, rounded up. A negative duration gives zero.
     template<typename Rep, typename Period>
-    static constexpr int64_t to_us(const std::chrono::duration<Rep, Period>& d) {
-        return std::chrono::duration_cast<std::chrono::microseconds>(d).count();
+    [[nodiscard]] static constexpr uint64_t to_us(const std::chrono::duration<Rep, Period>& d) {
+        return static_cast<uint64_t>(idfxx::detail::delay_microseconds(d).count());
     }
 
     static void trampoline(void* arg);
