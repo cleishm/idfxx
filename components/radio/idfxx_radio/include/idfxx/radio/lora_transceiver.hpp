@@ -366,7 +366,8 @@ public:
      * @param rx_period    Time to listen in each cycle.
      * @param sleep_period Time to sleep in each cycle.
      * @return Success, or an error.
-     * @retval invalid_arg @p rx_period or @p sleep_period is not positive.
+     * @retval invalid_arg @p rx_period or @p sleep_period is not positive, or is shorter than the
+     * radio supports.
      * @retval invalid_state A transmit, channel scan or single-shot receive is in progress.
      * @retval not_supported The driver has no hardware duty-cycled listening.
      */

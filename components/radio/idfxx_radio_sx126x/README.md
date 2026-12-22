@@ -43,7 +43,7 @@ Add to your project's `idf_component.yml`:
 ```yaml
 dependencies:
   idfxx_radio_sx126x:
-    version: "^3.0.0"
+    version: "^4.0.0"
 ```
 
 Or add `idfxx_radio_sx126x` to the `REQUIRES` list in your component's `CMakeLists.txt`.
@@ -216,6 +216,10 @@ is noise and no packet follows:
   transitions than the inherited RC-oscillator `standby()`).
 - `sleep(sleep_mode::cold)` — lowest-power sleep, losing all configuration (the inherited `sleep()`
   performs a warm, configuration-retaining sleep).
+- `start_listening(cycle, sx126x::leave_pending)` — duty-cycled listen for a host that is about to
+  sleep. The driver leaves a received packet in the chip, with DIO1 high, for `adopt_pending()`.
+- `adopt_pending()` — move a packet that the chip received while no driver serviced it into the
+  receive FIFO.
 - `set_cad_params(p)` — tune CAD detection thresholds.
 - `set_sync_word(uint16_t)` — raw sync-word register value for non-standard networks (the inherited
   overload selects `lora_network` semantically).
@@ -252,7 +256,7 @@ is noise and no packet follows:
 | `busy_timeout`         | `100 ms`                         | Chip worst-case post-sleep wake is ~3.5 ms.                                            |
 | `dio1_mask`            | `std::nullopt`                   | IRQ flags that raise DIO1. Unset = driver default (tx/rx done, preamble, CRC, CAD). The chip records every IRQ that the driver handles in either case. |
 | `longest_preamble`     | `std::nullopt`                   | Longest preamble, in symbols, of a packet that the node receives. Unset = the preamble length of the packet params. Sets how long `reception_state()` stays at `preamble` without a header. |
-| `warm_start`           | `false`                          | Attach to an already configured chip: no reset pulse, no configuration commands.       |
+| `warm_start`           | `false`                          | Attach to an already configured chip: no reset pulse, no configuration commands. The driver leaves the chip alone until the application uses it. |
 | `loop`                 | `nullptr`                        | Event loop to post radio events on. `nullptr` disables event posting.                  |
 | `worker_priority`      | `18`                             | High enough to keep up with PHY events.                                                |
 | `worker_stack_size`    | `4096`                           | At least `configMINIMAL_STACK_SIZE`.                                                   |
@@ -264,6 +268,7 @@ Uses `idfxx::result<T>` / `idfxx::errc` from `idfxx_core`:
 
 - `errc::timeout` — BUSY did not go low in time, or a blocking call timed out.
 - `errc::invalid_arg` — requested output power is outside the variant's supported range, a
+  duty-cycle window is shorter than 16 µs, a
   configuration value is out of range, a low-level opcode frame is too long, or a buffer
   access is larger than the chip's 256-byte data buffer.
 - `errc::invalid_state` — operation called in an incompatible state.
@@ -330,30 +335,47 @@ Uses `idfxx::result<T>` / `idfxx::errc` from `idfxx_core`:
   (`write_command`/`write_register`/`write_buffer` and their `read` counterparts) are intended for
   use with that document.
 - **Wake-on-radio across host deep sleep**:
-  1. Leave the chip duty-cycle listening (`start_listening(rx_duty_cycle)`).
-  2. Route DIO1 to an RTC wake pin.
-  3. Put the host in deep sleep *without destroying the driver*. The driver's destructor puts the
-     chip to sleep.
+  1. Route DIO1 to an RTC wake pin, and configure the host to wake on its high level.
+  2. Start the listen with `start_listening(cycle, sx126x::leave_pending)`. From this call on, the
+     driver leaves a received packet in the chip, with DIO1 high. Without `leave_pending`, the
+     driver reads a packet that arrives before the deep sleep. The chip then stops listening, and
+     DIO1 does not wake the host.
+  3. Call `read_received` until it reports `errc::not_found`, because a deep sleep loses the receive
+     FIFO. Then do any last work and put the host in deep sleep. Destroy the driver first: with
+     `leave_pending`, the destructor leaves the chip listening and holds the CS pin high, so that it
+     does not float while the host sleeps. If a packet has arrived, the host wakes at once. If your
+     code uses `esp_deep_sleep_try_to_start()` and the sleep is rejected, create the SPI bus again
+     before the driver, because ESP-IDF can leave the pins of the bus turned off.
   4. After the wake, reconstruct the driver with `.nreset = gpio::nc(), .warm_start = true`.
   5. Call `adopt_pending()`. It moves the packet that the chip received while the host slept into
-     the receive FIFO, where `read_received` returns it.
+     the receive FIFO, where `read_received` returns it. If it finds no packet, the chip still
+     listens: destroy the driver and put the host in deep sleep again. If it fails with
+     `errc::invalid_crc`, the packet was corrupt. The listen has ended, as after a good packet.
   6. Call `standby()` before reconfiguring or transmitting. Call it after `adopt_pending`, because
      standby clears latched IRQs.
+  7. After a packet, good or corrupt, or after `standby()`, the chip no longer listens. Before the
+     next deep sleep, set the modulation and the packet params, and continue from step 2.
 
-  In this design, set `config::dio1_mask` without `preamble_detected`. Otherwise the host wakes on
-  every preamble symbol instead of once per completed packet. The chip still records the preamble
-  IRQ, so `reception_state()` reports a packet that is arriving while the host is awake. The driver
-  posts the `preamble_detected` event only when `preamble_detected` is in `config::dio1_mask`. It
-  posts the `crc_error` event for a header or CRC error without `rx_done` only when that error is in
-  `config::dio1_mask`.
+  During a `leave_pending` listen, only `rx_done` raises DIO1, whatever `config::dio1_mask` holds. As
+  a result, the host wakes once per completed packet, and not for a preamble or a header error. The
+  chip still records the preamble IRQ, so `reception_state()` reports a packet that is arriving while
+  the host is awake.
+
+  A warm-started driver reads no packet and posts no events until `adopt_pending()` finds a packet,
+  or until the application starts an operation or calls `standby()` or `sleep()`.
 
   A warm-started driver does not know whether the chip is listening, so `reception_state()` reports
   `reception::none` until the driver starts a receive. It also does not know the modulation and the
   packet params. Set both before the driver starts a receive or a transmit: every receive and
-  transmit writes the packet params that the driver holds. A warm-started driver also writes no IRQ
-  masks, so the chip keeps the masks of the cold start. A chip that a 3.x driver configured records
-  only the IRQs in its DIO1 mask and never `header_valid`. Until a cold start configures the chip
-  again, `reception_state()` can then miss the preamble and header stages of a packet.
+  transmit writes the packet params that the driver holds.
+
+  If the host does not sleep, or returns from a light sleep, call `adopt_pending()` on the same
+  driver. If it finds no packet, the chip keeps listening with `leave_pending`. `standby()`,
+  `sleep()` or another `start_listening` call ends that listen.
+
+  For a light sleep with DIO1 as an EXT0 or EXT1 wake pin, use a light-sleep call of `idfxx_sleep`
+  1.2.0 or later. It makes DIO1 a digital GPIO again before it returns. After an automatic light
+  sleep (`CONFIG_PM_ENABLE`) or `esp_light_sleep_start()`, the driver can miss the level of DIO1.
 
   The external `rxen`/`txen` pins need no extra steps. The driver holds them through the deep
   sleep, and the warm-started driver keeps their levels until its first mode change.
@@ -362,9 +384,9 @@ Uses `idfxx::result<T>` / `idfxx::errc` from `idfxx_core`:
   a level, the driver writes the new level, releases the pin, and holds it again. On esp32,
   esp32s2, esp32s3 and esp32c3, the driver also calls `gpio::deep_sleep_hold_enable()` and does
   not disable it. That setting applies only to pads that are held. The destructor parks the switch
-  and releases the pins. A hold stays in effect after a reset (a panic, `esp_restart()` or a wake
-  from deep sleep). The pins keep their levels until a new driver is constructed, or until the
-  application calls `hold_disable()` on them.
+  and releases the pins, unless the chip listens with `leave_pending`. A hold stays in effect after
+  a reset (a panic, `esp_restart()` or a wake from deep sleep). The pins keep their levels until a
+  new driver is constructed, or until the application calls `hold_disable()` on them.
 
 ## License
 

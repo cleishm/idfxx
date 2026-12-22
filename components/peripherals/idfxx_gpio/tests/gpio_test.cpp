@@ -8,6 +8,7 @@
 #include "test_cleanup.hpp"
 #include "unity.h"
 
+#include <atomic>
 #include <driver/gpio.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -424,6 +425,53 @@ TEST_CASE("gpio ISR handler add and remove with functional callback", "[idfxx][g
     auto remove_result = g.try_isr_handler_remove(*handle_result);
     TEST_ASSERT_TRUE(remove_result.has_value());
 
+    release_isr_service();
+}
+
+TEST_CASE("gpio ISR handler add without the ISR service fails", "[idfxx][gpio]") {
+    gpio g = gpio::make(0).value();
+    TEST_ASSERT_FALSE(g.try_isr_handler_add([](void*) {}, nullptr).has_value());
+    TEST_ASSERT_FALSE(g.try_isr_handler_add([]() {}).has_value());
+}
+
+TEST_CASE("gpio wake-up rejects an edge", "[idfxx][gpio]") {
+    gpio g = gpio::make(4).value();
+    for (auto type : {gpio::intr_type::posedge, gpio::intr_type::negedge, gpio::intr_type::anyedge}) {
+        auto r = g.try_wakeup_enable(type);
+        TEST_ASSERT_FALSE(r.has_value());
+        TEST_ASSERT_TRUE(r.error() == errc::invalid_arg);
+    }
+    TEST_ASSERT_TRUE(g.try_wakeup_enable(gpio::intr_type::high_level).has_value());
+    TEST_ASSERT_TRUE(g.try_wakeup_disable().has_value());
+}
+
+TEST_CASE("gpio ISR handler added at an active level is called", "[idfxx][gpio][hw]") {
+    TEST_ASSERT_TRUE(install_isr_service().has_value());
+    gpio g = gpio::make(4).value();
+    TEST_ASSERT_TRUE(g.try_set_direction(gpio::mode::input).has_value());
+    TEST_ASSERT_TRUE(g.try_set_pull_mode(gpio::pull_mode::pullup).has_value());
+    g.set_intr_type(gpio::intr_type::high_level);
+
+    // The interrupt is active before the handler is added. The first call must reach the handler,
+    // which disables the interrupt. Otherwise the interrupt runs without end.
+    static gpio pin;
+    static std::atomic<int> calls;
+    pin = g;
+    calls = 0;
+    auto handle = g.try_isr_handler_add(
+        [](void*) {
+            pin.intr_disable();
+            ++calls;
+        },
+        nullptr
+    );
+    TEST_ASSERT_TRUE(handle.has_value());
+    TEST_ASSERT_EQUAL(1, calls.load());
+    g.intr_enable();
+    TEST_ASSERT_EQUAL(2, calls.load());
+
+    TEST_ASSERT_TRUE(g.try_isr_handler_remove(*handle).has_value());
+    TEST_ASSERT_TRUE(g.try_set_pull_mode(gpio::pull_mode::floating).has_value());
     release_isr_service();
 }
 

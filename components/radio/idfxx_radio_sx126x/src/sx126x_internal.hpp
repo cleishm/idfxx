@@ -26,6 +26,7 @@
 #include <optional>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 namespace idfxx::radio::sx126x_internal {
 
@@ -99,6 +100,7 @@ inline constexpr uint16_t reg_lora_sync_word_msb = 0x0740;
 
 // Errata / tuning registers (addresses from table 12-1; the errata bit
 // definitions are in §15).
+inline constexpr uint16_t reg_retention_list = 0x029F;  // registers kept in warm sleep (§9.6)
 inline constexpr uint16_t reg_iq_polarity = 0x0736;     // §15.4 inverted-IQ optimization
 inline constexpr uint16_t reg_tx_modulation = 0x0889;   // §15.1 BW500 modulation quality
 inline constexpr uint16_t reg_rx_gain = 0x08AC;         // Rx gain (§9.6, table 9-3)
@@ -243,6 +245,14 @@ inline constexpr bool idfxx::enable_flags_operators<idfxx::radio::sx126x_interna
 
 namespace idfxx::radio::sx126x_internal {
 
+/// The IRQs that one read found, and the packet that they delivered.
+struct handled_irqs {
+    uint16_t mask = 0;
+    uint16_t on_dio1 = 0;              ///< The IRQs that raised DIO1 when the chip recorded `mask`.
+    std::optional<rx_info> received{}; ///< Empty if no packet was read, or if its CRC failed.
+    std::error_code drain_error{};     ///< Set if a received packet could not be read.
+};
+
 /// Completion latch for one async data-path operation (transmit, single-shot
 /// receive, or channel scan). It is heap-allocated per operation. The driver
 /// state holds it while the operation is in flight, and every future given to
@@ -306,6 +316,54 @@ struct sx126x::state {
     // waits for it: it only tries to take it.
     std::mutex mode_mu;
 
+    // Held by the worker from its read of the IRQs until it has handled them,
+    // but not while it posts their events. A post can wait for the task that
+    // waits for this mutex. Taken after `mode_mu` and before `mu`.
+    std::mutex service_mu;
+
+    // Whether the worker leaves the chip alone, so that a received packet
+    // stays pending in the chip with DIO1 high. Set under `service_mu` by
+    // sx126x_stop_servicing(), and by make() for a warm start. Cleared by
+    // resume_servicing().
+    std::atomic<bool> leave_pending{false};
+
+    // Whether the destructor has started, so that the DIO1 interrupt stays
+    // disabled once its handler is removed. Guarded by `service_mu`.
+    bool closing = false;
+
+    // Whether the chip raises DIO1 only for rx_done, as in a leave_pending
+    // listen, rather than for the IRQs in dio1_mask(). Written under `mode_mu`.
+    // The start of an operation reads it without the mutex.
+    std::atomic<bool> dio1_rx_done_only{false};
+
+    // Whether wait_busy_waking() has woken the chip since the warm start, since
+    // the leave_pending listen started, or since the last SetSleep. The
+    // destructor then checks whether the chip still listens, or puts it to
+    // sleep again.
+    std::atomic<bool> woke_chip{false};
+
+    // IRQs that a caller's task handled and whose events the worker has not
+    // posted yet, oldest first. sx126x_defer_irq_events() adds them. Guarded by
+    // `mu`.
+    static constexpr size_t max_deferred = 4;
+    std::vector<sx126x_internal::handled_irqs> deferred;
+
+    /// Makes DIO1 a digital input. A wake from sleep can leave the pad routed
+    /// to the RTC controller, and held. Its level and edges then do not reach
+    /// the digital GPIO.
+    [[nodiscard]] result<void> route_dio1();
+
+    /// Enables the DIO1 interrupt, which the ISR disables each time that it runs.
+    /// Returns false, and leaves the interrupt disabled, while DIO1 is high: the
+    /// IRQs must be cleared first. No-op while the worker leaves the chip alone.
+    /// Requires `service_mu` held.
+    [[nodiscard]] bool enable_dio1_interrupt();
+
+    /// Lets the worker service the chip again after sx126x_stop_servicing().
+    /// No-op if servicing has not stopped. Notifies the worker, because an IRQ
+    /// that is already on DIO1 raises no new edge.
+    void resume_servicing();
+
     // Read lock-free by current_mode(). Written under `mu` with driver_state.
     std::atomic<chip_mode> mode{chip_mode::stdby};
     sx126x_internal::driver_activity driver_state = sx126x_internal::driver_activity::idle;
@@ -315,18 +373,18 @@ struct sx126x::state {
     // observe_irqs() updates it, for the worker and for reception_state().
     sx126x_internal::reception_progress rx_progress{};
 
-    // Longest time that a packet stays at the preamble stage, for the
-    // modulation and packet params that the driver last set. Guarded by `mu`.
-    // It is std::nullopt until the driver sets the modulation, and a preamble
-    // stage then does not expire.
-    std::optional<std::chrono::microseconds> preamble_window;
-
     /// IRQs that raise DIO1: config::dio1_mask, or the driver default. The
     /// worker posts the preamble_detected event only when that IRQ is in this
     /// mask.
     [[nodiscard]] uint16_t dio1_mask() const noexcept {
         return cfg.dio1_mask ? idfxx::to_underlying(*cfg.dio1_mask)
                              : sx126x_internal::default_irq_mask;
+    }
+
+    /// IRQs that raise DIO1 now: only rx_done in a leave_pending listen, and
+    /// otherwise the IRQs in dio1_mask().
+    [[nodiscard]] uint16_t routed_dio1_mask() const noexcept {
+        return dio1_rx_done_only ? sx126x_internal::irq_bit_rx_done : dio1_mask();
     }
 
     // Time of the latest DIO1 rising edge since the IRQs on DIO1 were last
@@ -354,7 +412,8 @@ struct sx126x::state {
 
     // Most-recent packet params written via set_packet_params. Transmit
     // re-issues these with an updated payload length, so it never overwrites
-    // the caller's header/CRC/IQ choices.
+    // the caller's header/CRC/IQ choices. Written under `mu`. The worker reads
+    // it under `mu` for the time of a preamble stage.
     lora_packet_params last_packet_params{};
 
     // Most-recent modulation written via set_modulation. It is std::nullopt
@@ -363,17 +422,9 @@ struct sx126x::state {
     // `mu`. The worker reads it under `mu` for the receive time of a packet.
     std::optional<lora_modulation> last_modulation;
 
-    /// Sets `preamble_window` from `last_modulation`, `last_packet_params`
-    /// and config::longest_preamble. Takes `mu`.
-    void update_preamble_window();
-
     /// Updates `rx_progress` after a read of the IRQ register that found the
     /// bits `bits` set and cleared the bits `cleared`. Requires `mu` held.
-    void advance_reception(uint16_t bits, uint16_t cleared) {
-        rx_progress = sx126x_internal::next_reception_progress(
-            rx_progress, bits, cleared, std::chrono::steady_clock::now(), preamble_window
-        );
-    }
+    void advance_reception(uint16_t bits, uint16_t cleared);
 
     // Band of the most recent CalibrateImage, so retuning within the same band
     // (e.g. frequency hopping) skips the redundant recalibration. Cleared on
@@ -390,8 +441,7 @@ struct sx126x::state {
     // LoRa airtime limits the arrival rate, so a few slots can hold the packets
     // that arrive during a consumer stall of several packet times. On overflow,
     // the oldest packet is dropped, because the newest is the one still worth
-    // acting on. Only the worker writes the ring. Pops advance the head only,
-    // so the tail slot is stable until the worker commits it.
+    // acting on. `mu` guards the ring.
     struct rx_slot {
         rx_info info{};
         std::array<std::byte, 256> buf{};
@@ -421,16 +471,16 @@ struct sx126x::state {
 
     // =========================================================================
     // SPI I/O. These methods are the only implementation of the BUSY-wait +
-    // transfer sequence, apart from observe_irqs(), which sends no frame while BUSY is high. They
-    // are shared by
-    // the public API (sx126x.cpp) and the worker (sx126x_isr.cpp). Each method takes `spi_mu`
-    // first, then waits BUSY low, then transfers, so the BUSY check and the transaction are atomic
-    // with respect to the lock.
+    // transfer sequence, apart from observe_irqs(), which sends no frame while
+    // BUSY is high. They are shared by the public API (sx126x.cpp) and the
+    // worker (sx126x_isr.cpp). Each method takes `spi_mu` first, then waits BUSY
+    // low, then transfers, so the BUSY check and the transaction are atomic with
+    // respect to the lock.
     // =========================================================================
 
-    /// Waits for BUSY to go low (no-op if BUSY is not wired). Must be called
-    /// with `spi_mu` held by the transfer primitives. Safe to call on its own
-    /// after reset, where no transfer immediately follows.
+    /// Waits for BUSY to go low. Must be called with `spi_mu` held by the
+    /// transfer primitives. Safe to call on its own after reset, where no
+    /// transfer immediately follows.
     [[nodiscard]] result<void> wait_busy();
 
     /// wait_busy(), but first wakes the chip if it is asleep. In SLEEP mode,
@@ -475,8 +525,6 @@ struct sx126x::state {
     /// status byte that the chip sends after the opcode.
     [[nodiscard]] result<uint8_t> read_command_held(uint8_t opcode, byte_span response);
 
-    /// Reads the 16-bit GetIrqStatus register.
-    [[nodiscard]] result<uint16_t> read_irq_status();
     /// Clears the given chip IRQ bits.
     [[nodiscard]] result<void> clear_irq_status(uint16_t mask);
     /// Longest time that an awake chip holds BUSY high: the longest processing
@@ -486,25 +534,21 @@ struct sx126x::state {
 
     /// Waits at most `limit` for BUSY low, without waking the chip. Returns
     /// false when BUSY stays high: the chip is asleep, for example in a sleep
-    /// window of a duty-cycled listen, or still busy. Returns true at
-    /// once if BUSY is not wired. Call it without `mu` held, so that the wait
-    /// does not block other callers.
+    /// window of a duty-cycled listen, or still busy. Call it without `mu`
+    /// held, so that the wait does not block other callers.
     [[nodiscard]] bool wait_awake(std::chrono::microseconds limit);
 
     /// The result of observe_irqs().
     struct irq_observation {
-        /// The IRQ bits that the chip recorded.
-        uint16_t bits = 0;
-        /// The recorded bits that no earlier caller handled: `bits` without
-        /// the bits in `uncleared`.
+        /// The IRQ bits that the chip recorded and that no earlier caller
+        /// handled: the bits read without the bits in `uncleared`.
         uint16_t fresh = 0;
         /// Whether bits that a caller handled are still set, because their
         /// clear did not happen. The caller tries again later.
         bool clear_pending = false;
-        /// `dio1_edge_us` before the read: the time of the latest DIO1 edge
-        /// since the last reset of the IRQs on DIO1, or no_edge. An IRQ that
-        /// the read holds raised it.
-        int64_t edge_us = sx126x_internal::no_edge;
+        /// Time of the DIO1 edge that rx_done raised, or no_edge if rx_done
+        /// is not set or did not raise the latest edge.
+        int64_t rx_edge_us = sx126x_internal::no_edge;
     };
 
     /// Reads the IRQ register for the reception state, without waking the
@@ -527,12 +571,29 @@ struct sx126x::state {
     [[nodiscard]] bool chip_listening();
 };
 
-// External-linkage helper shared by the public API (sx126x.cpp) and the worker
-// (sx126x_isr.cpp), following the sx126x_worker_fn/sx126x_dio1_isr_thunk
-// precedent. Drives the external RF-switch GPIOs (config rxen/txen) to match the
-// requested chip mode, as sx126x_internal::rf_switch_for() describes, and
-// holds or releases them. Defined once in sx126x.cpp. No-op on unconnected
-// pins.
+// External-linkage helpers that sx126x.cpp and sx126x_isr.cpp share.
+
+// Drives the external RF-switch GPIOs (config rxen/txen) to match the requested
+// chip mode, as sx126x_internal::rf_switch_for() describes, and holds or
+// releases them. No-op on unconnected pins. Defined in sx126x.cpp.
 void sx126x_set_rf_switch(sx126x::state& s, chip_mode mode) noexcept;
+
+// The body of the worker task. Defined in sx126x_isr.cpp.
+void sx126x_worker_fn(task::self& self, sx126x::state& s);
+
+// The DIO1 interrupt handler. `arg` is the driver state. Defined in
+// sx126x_isr.cpp.
+void sx126x_dio1_isr_thunk(void* arg);
+
+// Reads one received packet out of the chip. Defined in sx126x_isr.cpp.
+[[nodiscard]] result<rx_info>
+sx126x_drain_received(sx126x::state& s, bool crc_failed, int64_t edge_us, bool mode_held);
+
+// Stops the worker's servicing of the chip, until state::resume_servicing().
+// Waits for the worker to handle the IRQs that it has read, then handles the
+// IRQs that are still set. The worker posts their events. Requires the chip in
+// standby, and `mode_mu` held. When it fails, servicing has stopped, and the
+// caller resumes it. Defined in sx126x_isr.cpp.
+[[nodiscard]] result<void> sx126x_stop_servicing(sx126x::state& s);
 
 } // namespace idfxx::radio

@@ -91,7 +91,9 @@ namespace idfxx::radio {
  *
  * Move-only and non-copyable, like the rest of idfxx. The destructor
  * tears down the worker task, removes the DIO1 ISR, and puts the chip in
- * sleep mode.
+ * sleep mode. A chip that listens with @ref leave_pending keeps listening
+ * instead. A warm-started driver leaves the chip as it is until the
+ * application uses it (see `config::warm_start`).
  */
 class sx126x final : public lora_transceiver {
 public:
@@ -180,6 +182,20 @@ public:
         sym_16 = 0x04, ///< CAD over 16 symbols (CAD_ON_16_SYMB).
     };
 
+    /// @cond INTERNAL
+    // The type of `leave_pending`, selecting the start_listening() overload that leaves a received
+    // packet in the chip.
+    struct leave_pending_t {
+        explicit leave_pending_t() = default;
+    };
+    /// @endcond
+
+    /**
+     * @brief Tag requesting a listen that leaves a received packet pending in the chip:
+     *        `radio.start_listening(cycle, sx126x::leave_pending)`.
+     */
+    static constexpr leave_pending_t leave_pending{};
+
     /**
      * @headerfile <idfxx/radio/sx126x>
      * @brief SX126x-specific channel-activity-detection parameters.
@@ -239,7 +255,8 @@ public:
         /// (esp32, esp32s2, esp32s3, esp32c3), the driver calls
         /// gpio::deep_sleep_hold_enable() and does not disable it. That
         /// setting applies only to pads that are held. The destructor parks
-        /// the switch and releases the pins.
+        /// the switch and releases the pins, unless the chip listens with
+        /// @ref leave_pending.
         idfxx::gpio txen = gpio::nc();
         /// Optional TCXO. Leave unset for a crystal.
         std::optional<tcxo_config> tcxo = std::nullopt;
@@ -263,9 +280,8 @@ public:
         /// a header or CRC error without rx_done only when that error is in
         /// this mask.
         ///
-        /// Wake-on-radio designs that sleep the host while the chip listens
-        /// typically leave out preamble_detected, so that DIO1 only rises once
-        /// a packet has fully arrived.
+        /// In a listen that is started with @ref leave_pending, only rx_done
+        /// raises DIO1, whatever this mask holds.
         std::optional<flags<sx126x_irq_flag>> dio1_mask = std::nullopt;
         /// Longest preamble, in symbols, of a packet that this node receives.
         /// Leave unset to use the preamble length of the packet params.
@@ -296,14 +312,24 @@ public:
         /// previous driver held through the deep sleep until the first mode
         /// change.
         ///
+        /// A warm-started driver leaves the chip alone, as in a
+        /// @ref leave_pending listen. It reads no packet and posts no events
+        /// until one of these calls:
+        /// - @ref try_adopt_pending, if it finds a packet. If it finds none,
+        ///   the chip keeps listening, and the host can sleep again.
+        /// - A start of a listen, receive, transmit or channel scan. A pending
+        ///   packet then goes into the receive FIFO.
+        /// - @ref lora_transceiver::standby or @ref lora_transceiver::sleep.
+        ///   Both discard a pending packet.
+        ///
+        /// Before such a call, the destructor also leaves the chip as it is.
+        /// Any other command, such as @ref lora_transceiver::probe, wakes a chip
+        /// that sleeps. If that chip does not listen and holds no packet, the
+        /// destructor puts it to sleep again.
+        ///
         /// A warm-started driver does not know whether the chip is listening,
         /// so @ref lora_transceiver::reception_state reports `reception::none`
-        /// until the driver starts a receive. A warm-started driver also writes
-        /// no IRQ masks, so the chip keeps the masks of the cold start. A chip
-        /// that a 3.x driver configured records only the IRQs in its DIO1 mask
-        /// and never header_valid. Until a cold start configures the chip
-        /// again, @ref lora_transceiver::reception_state can then miss the
-        /// preamble and header stages of a packet.
+        /// until the driver starts a receive.
         ///
         /// A warm-started driver does not know the modulation and the packet
         /// params. Set both before the driver starts a receive or a transmit:
@@ -386,9 +412,11 @@ public:
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
     using lora_transceiver::sleep;
     using lora_transceiver::standby;
+    using lora_transceiver::start_listening;
 #endif
     using lora_transceiver::try_sleep;
     using lora_transceiver::try_standby;
+    using lora_transceiver::try_start_listening;
 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
     /**
@@ -417,6 +445,56 @@ public:
      * @throws std::system_error on failure.
      */
     void sleep(sleep_mode mode) { unwrap(try_sleep(mode)); }
+
+    /**
+     * @brief Starts a duty-cycled listen that leaves a received packet pending in the chip.
+     *
+     * Use this overload when the host does more work and then sleeps while the
+     * chip listens. From this call on, the driver does not read a received
+     * packet and posts no events. The packet stays pending in the chip and
+     * holds DIO1 high, so that the host wakes, or does not go to sleep. Collect
+     * the packet with @ref adopt_pending, after a warm start (see
+     * `config::warm_start`) or on this driver.
+     *
+     * The driver services the chip again after one of these calls:
+     * - @ref adopt_pending, if it finds a packet. If it finds none, the
+     *   chip keeps listening and a later packet stays pending.
+     * - Another `start_listening` overload.
+     * - @ref lora_transceiver::standby or @ref lora_transceiver::sleep. Both discard a
+     *   pending packet.
+     *
+     * Destroying the driver in this state leaves the chip listening. It also
+     * holds the CS pin high, and keeps the rxen and txen pins held, until a new
+     * driver is constructed. Destroy the driver before a deep sleep, so that
+     * the CS pin does not float while the host sleeps.
+     *
+     * A warm-started driver starts in this state.
+     *
+     * A packet that the chip received before this call goes into the receive
+     * FIFO as usual. Its event can arrive after this call returns. Call
+     * @ref lora_transceiver::read_received after this call and before the host
+     * sleeps, because a deep sleep loses the FIFO.
+     *
+     * During this listen, only `rx_done` raises DIO1, whatever
+     * `config::dio1_mask` holds. As a result, DIO1 rises only for a complete
+     * packet, which can have a CRC error.
+     *
+     * @param cycle Listen/sleep windows for each cycle.
+     * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
+     * @throws std::system_error on failure, including `errc::invalid_arg` for a
+     *         listen or sleep window that is shorter than 16 us, and
+     *         `errc::invalid_state` when a transmit, channel scan or single-shot
+     *         receive is in progress.
+     *
+     * @code
+     * radio.start_listening(cycle, idfxx::radio::sx126x::leave_pending);
+     * save_state();        // a packet that arrives here stays pending
+     * enter_deep_sleep();  // DIO1 is high, so the host wakes at once
+     * @endcode
+     */
+    void start_listening(rx_duty_cycle cycle, leave_pending_t) {
+        unwrap(try_start_listening(cycle, leave_pending));
+    }
 #endif
 
     /**
@@ -435,6 +513,46 @@ public:
      * @return Success, or an error.
      */
     result<void> try_sleep(sleep_mode mode);
+
+    /**
+     * @brief Starts a duty-cycled listen that leaves a received packet pending in the chip.
+     *
+     * Use this overload when the host does more work and then sleeps while the
+     * chip listens. From this call on, the driver does not read a received
+     * packet and posts no events. The packet stays pending in the chip and
+     * holds DIO1 high, so that the host wakes, or does not go to sleep. Collect
+     * the packet with @ref try_adopt_pending, after a warm start (see
+     * `config::warm_start`) or on this driver.
+     *
+     * The driver services the chip again after one of these calls:
+     * - @ref try_adopt_pending, if it finds a packet. If it finds none, the
+     *   chip keeps listening and a later packet stays pending.
+     * - Another `start_listening` overload.
+     * - @ref lora_transceiver::standby or @ref lora_transceiver::sleep. Both discard a
+     *   pending packet.
+     *
+     * Destroying the driver in this state leaves the chip listening. It also
+     * holds the CS pin high, and keeps the rxen and txen pins held, until a new
+     * driver is constructed. Destroy the driver before a deep sleep, so that
+     * the CS pin does not float while the host sleeps.
+     *
+     * A warm-started driver starts in this state.
+     *
+     * A packet that the chip received before this call goes into the receive
+     * FIFO as usual. Its event can arrive after this call returns. Call
+     * @ref lora_transceiver::read_received after this call and before the host
+     * sleeps, because a deep sleep loses the FIFO.
+     *
+     * During this listen, only `rx_done` raises DIO1, whatever
+     * `config::dio1_mask` holds. As a result, DIO1 rises only for a complete
+     * packet, which can have a CRC error.
+     *
+     * @param cycle Listen/sleep windows for each cycle.
+     * @return Success, or an error. After an SPI or BUSY error, the radio is in standby.
+     * @retval invalid_arg A window of @p cycle is shorter than 16 us.
+     * @retval invalid_state A transmit, channel scan or single-shot receive is in progress.
+     */
+    [[nodiscard]] result<void> try_start_listening(rx_duty_cycle cycle, leave_pending_t);
 
     // =========================================================================
     // SX126x-specific API
@@ -472,10 +590,11 @@ public:
     void set_cad_params(cad_params params) { unwrap(try_set_cad_params(params)); }
 
     /**
-     * @brief Drains an IRQ that the chip latched while no driver was running.
+     * @brief Drains an IRQ that the chip latched while no driver serviced it.
      *
      * Intended for use immediately after a warm start (see
-     * `config::warm_start`). A packet that the chip received while the host
+     * `config::warm_start`), or during a listen that was started with
+     * @ref leave_pending. A packet that the chip received while the host
      * slept leaves `rx_done` latched and DIO1 high, but the driver's interrupt
      * handler never saw the edge. This call reads and clears the pending IRQ
      * status. For a latched `rx_done`, it also reads the packet out of the
@@ -483,11 +602,19 @@ public:
      * returns it. The driver cannot tell when the packet ended, so its
      * @ref rx_info::received_at is empty.
      *
+     * If it finds no packet, the chip keeps listening, and a later packet stays
+     * pending.
+     *
+     * In any other state, the driver services the chip itself. The call then
+     * changes nothing and returns `std::nullopt`, also when a packet has just
+     * arrived. The driver reads that packet.
+     *
      * @return The received packet's info if one was adopted, or `std::nullopt`
      *         if no packet was pending.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error on failure (including a corrupt pending
-     *         packet, reported as `idfxx::errc::invalid_crc`).
+     *         packet, reported as `idfxx::errc::invalid_crc`). A corrupt packet
+     *         also ends the listen, so start a new listen before the host sleeps.
      *
      * @code
      * // After waking from deep sleep with the chip left duty-cycle listening:
@@ -523,15 +650,16 @@ public:
 #endif
 
     /**
-     * @brief Drains an IRQ that the chip latched while no driver was running.
+     * @brief Drains an IRQ that the chip latched while no driver serviced it.
      *
      * Result variant of @ref adopt_pending. See @ref adopt_pending for the
-     * warm-start recovery flow that this call supports.
+     * recovery flow that this call supports.
      *
      * @return The received packet's info if one was adopted, `std::nullopt`
      *         if no packet was pending, or an error.
      * @retval idfxx::errc::invalid_crc A packet was pending but failed the
-     *         chip's CRC check. The IRQ has been cleared.
+     *         chip's CRC check. The IRQ has been cleared. The listen has ended,
+     *         so start a new listen before the host sleeps.
      */
     [[nodiscard]] result<std::optional<rx_info>> try_adopt_pending();
 

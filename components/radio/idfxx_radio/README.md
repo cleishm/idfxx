@@ -42,7 +42,7 @@ Add to your project's `idf_component.yml`:
 ```yaml
 dependencies:
   idfxx_radio:
-    version: "^3.0.0"
+    version: "^4.0.0"
 ```
 
 Or add `idfxx_radio` to the `REQUIRES` list in your component's `CMakeLists.txt`.

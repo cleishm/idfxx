@@ -45,7 +45,9 @@ struct gpio_handlers {
     std::atomic<bool> activated{false};
 
     inline gpio_num_t num() const;
-    result<void> activate();
+    void reserve();
+    result<void> activate(uint32_t id);
+    void erase(uint32_t id);
     bool compact();
 };
 
@@ -54,23 +56,6 @@ gpio_handlers handlers[GPIO_MAX];
 
 gpio_num_t gpio_handlers::num() const {
     return static_cast<gpio_num_t>(this - handlers);
-}
-
-result<void> gpio_handlers::activate() {
-    if (activated.load(std::memory_order_relaxed)) {
-        return {};
-    }
-
-    // Pre-allocate before the ISR is registered so that the first
-    // handler additions don't allocate inside the critical section.
-    raw.reserve(2);
-    functional.reserve(2);
-
-    auto _num = num();
-    auto err = gpio_isr_handler_add(
-        _num, &trampoline, reinterpret_cast<void*>(static_cast<uintptr_t>(_num))
-    );
-    return wrap(err).transform([this]() { activated.store(true, std::memory_order_relaxed); });
 }
 
 bool gpio_handlers::compact() {
@@ -87,6 +72,49 @@ uint32_t next_id = 1;
 bool iram_isr = false;
 portMUX_TYPE handlers_mux = portMUX_INITIALIZER_UNLOCKED;
 portMUX_TYPE active_mux = portMUX_INITIALIZER_UNLOCKED;
+
+// Makes each change of a pin's interrupt and wake-up settings atomic. One
+// register holds all of them, and ESP-IDF enables and disables the interrupt
+// without a lock. Such a change could otherwise undo a change that another task
+// or an ISR makes at the same time. Taken after `handlers_mux`.
+portMUX_TYPE settings_mux = portMUX_INITIALIZER_UNLOCKED;
+
+// Allocates before the ISR is registered, so that the first handler additions
+// don't allocate inside the critical section.
+void gpio_handlers::reserve() {
+    if (!activated.load(std::memory_order_relaxed)) {
+        raw.reserve(2);
+        functional.reserve(2);
+    }
+}
+
+// Registers the ISR of the pin, if it is not registered yet. This enables the
+// interrupt, so the new handler `id` must already be stored: a level interrupt
+// without a handler would run without end. Removes the handler on failure.
+result<void> gpio_handlers::activate(uint32_t id) {
+    if (activated.load(std::memory_order_relaxed)) {
+        return {};
+    }
+    auto _num = num();
+    auto err = gpio_isr_handler_add(
+        _num, &trampoline, reinterpret_cast<void*>(static_cast<uintptr_t>(_num))
+    );
+    if (err != ESP_OK) {
+        erase(id);
+        return error(err);
+    }
+    activated.store(true, std::memory_order_relaxed);
+    return {};
+}
+
+void gpio_handlers::erase(uint32_t id) {
+    portENTER_CRITICAL(&handlers_mux);
+    portENTER_CRITICAL(&active_mux);
+    std::erase_if(raw, [id](const raw_entry& e) { return e.id == id; });
+    std::erase_if(functional, [id](const functional_entry& e) { return e.id == id; });
+    portEXIT_CRITICAL(&active_mux);
+    portEXIT_CRITICAL(&handlers_mux);
+}
 
 void IRAM_ATTR trampoline(void* arg) {
     auto pin = static_cast<gpio_num_t>(reinterpret_cast<uintptr_t>(arg));
@@ -262,19 +290,25 @@ result<gpio::drive_cap> gpio::try_get_drive_capability() const {
 
 void gpio::set_intr_type(enum intr_type intr_type) {
     if (is_connected()) {
+        portENTER_CRITICAL_SAFE(&settings_mux);
         gpio_set_intr_type(_num, static_cast<gpio_int_type_t>(intr_type));
+        portEXIT_CRITICAL_SAFE(&settings_mux);
     }
 }
 
 void gpio::intr_enable() {
     if (is_connected()) {
+        portENTER_CRITICAL_SAFE(&settings_mux);
         gpio_intr_enable(_num);
+        portEXIT_CRITICAL_SAFE(&settings_mux);
     }
 }
 
 void GPIO_CTRL_ATTR gpio::intr_disable() {
     if (is_connected()) {
+        portENTER_CRITICAL_SAFE(&settings_mux);
         gpio_intr_disable(_num);
+        portEXIT_CRITICAL_SAFE(&settings_mux);
     }
 }
 
@@ -282,14 +316,24 @@ result<void> gpio::try_wakeup_enable(enum intr_type intr_type) {
     if (!is_connected()) {
         return error(errc::invalid_state);
     }
-    return wrap(gpio_wakeup_enable(_num, static_cast<gpio_int_type_t>(intr_type)));
+    // ESP-IDF logs an invalid type, which is not allowed in a critical section.
+    if (intr_type != intr_type::low_level && intr_type != intr_type::high_level) {
+        return error(errc::invalid_arg);
+    }
+    portENTER_CRITICAL_SAFE(&settings_mux);
+    auto err = gpio_wakeup_enable(_num, static_cast<gpio_int_type_t>(intr_type));
+    portEXIT_CRITICAL_SAFE(&settings_mux);
+    return wrap(err);
 }
 
 result<void> gpio::try_wakeup_disable() {
     if (!is_connected()) {
         return error(errc::invalid_state);
     }
-    return wrap(gpio_wakeup_disable(_num));
+    portENTER_CRITICAL_SAFE(&settings_mux);
+    auto err = gpio_wakeup_disable(_num);
+    portEXIT_CRITICAL_SAFE(&settings_mux);
+    return wrap(err);
 }
 
 result<void> gpio::try_hold_enable() {
@@ -369,24 +413,24 @@ result<gpio::isr_handle> gpio::try_isr_handler_add(std::move_only_function<void(
         return error(errc::not_supported);
     }
     auto& gpio_handler = handlers[_num];
-    return gpio_handler.activate().transform([&, handler = std::move(handler)]() mutable {
-        portENTER_CRITICAL(&handlers_mux);
-        gpio_handler.functional.reserve(gpio_handler.functional.size() + 1);
+    gpio_handler.reserve();
 
-        portENTER_CRITICAL(&active_mux);
-        uint32_t id = next_id++;
-        gpio_handler.functional.push_back(
-            functional_entry{
-                .id = id,
-                .fn = std::move(handler),
-                .active = true,
-            }
-        );
-        portEXIT_CRITICAL(&active_mux);
+    portENTER_CRITICAL(&handlers_mux);
+    gpio_handler.functional.reserve(gpio_handler.functional.size() + 1);
 
-        portEXIT_CRITICAL(&handlers_mux);
-        return isr_handle{_num, id};
-    });
+    portENTER_CRITICAL(&active_mux);
+    uint32_t id = next_id++;
+    gpio_handler.functional.push_back(
+        functional_entry{
+            .id = id,
+            .fn = std::move(handler),
+            .active = true,
+        }
+    );
+    portEXIT_CRITICAL(&active_mux);
+
+    portEXIT_CRITICAL(&handlers_mux);
+    return gpio_handler.activate(id).transform([&]() { return isr_handle{_num, id}; });
 }
 
 result<gpio::isr_handle> gpio::try_isr_handler_add(void (*fn)(void*), void* arg) {
@@ -394,25 +438,25 @@ result<gpio::isr_handle> gpio::try_isr_handler_add(void (*fn)(void*), void* arg)
         return error(errc::invalid_state);
     }
     auto& gpio_handler = handlers[_num];
-    return gpio_handler.activate().transform([&, fn, arg]() {
-        portENTER_CRITICAL(&handlers_mux);
-        gpio_handler.raw.reserve(gpio_handler.raw.size() + 1);
+    gpio_handler.reserve();
 
-        portENTER_CRITICAL(&active_mux);
-        uint32_t id = next_id++;
-        gpio_handler.raw.push_back(
-            raw_entry{
-                .id = id,
-                .fn = fn,
-                .arg = arg,
-                .active = true,
-            }
-        );
-        portEXIT_CRITICAL(&active_mux);
+    portENTER_CRITICAL(&handlers_mux);
+    gpio_handler.raw.reserve(gpio_handler.raw.size() + 1);
 
-        portEXIT_CRITICAL(&handlers_mux);
-        return isr_handle{_num, id};
-    });
+    portENTER_CRITICAL(&active_mux);
+    uint32_t id = next_id++;
+    gpio_handler.raw.push_back(
+        raw_entry{
+            .id = id,
+            .fn = fn,
+            .arg = arg,
+            .active = true,
+        }
+    );
+    portEXIT_CRITICAL(&active_mux);
+
+    portEXIT_CRITICAL(&handlers_mux);
+    return gpio_handler.activate(id).transform([&]() { return isr_handle{_num, id}; });
 }
 
 result<void> gpio::try_isr_handler_remove(isr_handle handle) {
@@ -458,6 +502,10 @@ result<void> gpio::try_isr_handler_remove(isr_handle handle) {
         std::erase_if(gpio_handler.raw, matches);
         std::erase_if(gpio_handler.functional, matches);
         needs_remove = gpio_handler.compact();
+        if (needs_remove) {
+            // A level interrupt without a handler would run without end.
+            intr_disable();
+        }
 
         portEXIT_CRITICAL(&active_mux);
         portEXIT_CRITICAL(&handlers_mux);
@@ -506,6 +554,10 @@ void gpio::isr_handler_remove_all() {
         gpio_handler.raw.clear();
         gpio_handler.functional.clear();
         needs_remove = gpio_handler.compact();
+        if (needs_remove) {
+            // A level interrupt without a handler would run without end.
+            intr_disable();
+        }
 
         portEXIT_CRITICAL(&active_mux);
         portEXIT_CRITICAL(&handlers_mux);

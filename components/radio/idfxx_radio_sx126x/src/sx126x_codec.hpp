@@ -460,6 +460,12 @@ min_time_on_air(lora_modulation mod, size_t length) noexcept {
     return ((status >> 4) & 0x7) == 0x5;
 }
 
+/// Decodes the GetIrqStatus reply (§13.3.3): the 16-bit IRQ register (table
+/// 13-29), MSB first.
+[[nodiscard]] constexpr uint16_t decode_irq_status(const std::array<uint8_t, 2>& r) noexcept {
+    return static_cast<uint16_t>((r[0] << 8) | r[1]);
+}
+
 /// Packs the eight SetDioIrqParams bytes (§13.3.1, table 13-25): IrqMask,
 /// DIO1Mask, DIO2Mask and DIO3Mask, each MSB first. DIO2 and DIO3 raise no
 /// IRQs. The chip raises DIO1 only for an IRQ that it also records

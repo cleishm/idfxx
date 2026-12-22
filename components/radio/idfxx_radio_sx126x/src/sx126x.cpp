@@ -11,11 +11,12 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <driver/rtc_io.h>
 #include <esp_log.h>
-#include <esp_timer.h>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <soc/gpio_struct.h>
 #include <tuple>
 #include <utility>
 
@@ -25,18 +26,10 @@ namespace idfxx::radio {
 
 namespace internal = sx126x_internal;
 
-// Forward declarations. They are defined in sx126x_isr.cpp. These are
-// external-linkage helpers within the idfxx::radio namespace that the two TU's
-// share.
-void sx126x_worker_fn(task::self& self, sx126x::state* state);
-void sx126x_dio1_isr_thunk(void* arg);
-result<rx_info> sx126x_drain_received(sx126x::state& s, bool crc_failed, int64_t edge_us);
-
 namespace {
 
 constexpr const char* TAG = "idfxx::radio::sx126x";
 
-using internal::default_irq_mask;
 using internal::recorded_irq_mask;
 
 // The codec's raw IRQ bits must match the public flag values.
@@ -64,12 +57,10 @@ void cancel_active_op(sx126x::state& s) {
     }
 }
 
-// Resets the driver activity back to idle, parking the chip-mode bookkeeping
-// and RF switch in `parked`. Used to unwind a partially armed
-// transmit/receive/scan on an early error, and by the standby/sleep
-// cancellation paths. Completes any latch the unwound operation had armed.
-void reset_idle(sx126x::state& s, chip_mode parked = chip_mode::stdby) {
-    std::lock_guard g(s.mu);
+// Sets the driver activity to idle and parks the chip-mode bookkeeping and RF
+// switch in `parked`. Cancels the operation that is in flight, if any.
+// Must be called with s.mu held.
+void park_idle(sx126x::state& s, chip_mode parked) {
     s.driver_state = internal::driver_activity::idle;
     s.mode = parked;
     s.duty_sleep_us = 0;
@@ -77,16 +68,95 @@ void reset_idle(sx126x::state& s, chip_mode parked = chip_mode::stdby) {
     sx126x_set_rf_switch(s, parked);
 }
 
+// Ends whatever the driver does, as park_idle() describes, and lets the worker
+// service the chip again if it had stopped. Used by standby and sleep, and when
+// a listen fails to start. Requires `mode_mu` held. Otherwise a leave_pending
+// listen could start before the call to resume_servicing(), which would then
+// end its `leave_pending`.
+void reset_idle(sx126x::state& s, chip_mode parked = chip_mode::stdby) {
+    {
+        std::lock_guard g(s.mu);
+        park_idle(s, parked);
+    }
+    s.resume_servicing();
+}
+
+// Unwinds a one-shot operation that failed to start. `latch` is the latch that
+// claim_data_path() returned for it. No-op if the operation has already ended.
+// A standby has then canceled it, and a new operation or listen can have
+// started. The worker services the chip while a one-shot operation is in
+// flight, so there is no servicing to resume.
+void abandon_op(sx126x::state& s, const std::shared_ptr<internal::op_latch>& latch) {
+    std::lock_guard g(s.mu);
+    if (s.active_op == latch) {
+        park_idle(s, chip_mode::stdby);
+    }
+}
+
+// SetDioIrqParams (§13.3.1). The chip records every IRQ that the driver
+// handles and raises DIO1 only for the IRQs in `dio1`. An IRQ raises DIO1 only
+// if the chip also records it (§13.3.2.1), so the chip also records the IRQs in
+// the configured DIO1 mask.
+result<void> write_irq_params(sx126x::state& s, uint16_t dio1) {
+    return s.write_command(
+        internal::op_set_dio_irq_params,
+        internal::pack_dio_irq_params(recorded_irq_mask | s.dio1_mask(), dio1)
+    );
+}
+
+// Routes the IRQs of the configured mask to DIO1 again after a leave_pending
+// listen, which routes only rx_done. Requires `mode_mu` held, and the chip in
+// standby. After a failure, the next call tries again.
+result<void> restore_dio1_mask(sx126x::state& s) {
+    if (!s.dio1_rx_done_only) {
+        return {};
+    }
+    auto r = write_irq_params(s, s.dio1_mask());
+    if (r) {
+        s.dio1_rx_done_only = false;
+    }
+    return r;
+}
+
 // Writes the boosted-RX gain register (reg_rx_gain, table 9-3) before a
-// receive, if requested. DS §9.6 notes the Rx-gain register is not part of the
-// warm-start retention memory, so refreshing it before every SetRx avoids
-// the warm-start gain (sensitivity) loss.
+// receive, if requested. The chip keeps it in warm sleep and in the sleep
+// windows of a duty-cycled listen only while the register is in the retention
+// list, which a cold start writes. A chip that an older driver configured does
+// not have it there, so refresh the gain before every SetRx.
 result<void> apply_rx_boost(sx126x::state& s) {
     if (!s.cfg.rx_boost) {
         return {};
     }
     std::array<uint8_t, 1> gain{internal::rx_gain_boosted};
     return s.write_register(internal::reg_rx_gain, gain);
+}
+
+// Prepares the chip for an operation that is not a listen, when the chip can
+// still raise DIO1 only for rx_done. This is the case after a warm start, or
+// after an earlier restore of the DIO1 mask failed. The chip can still listen,
+// so stop it. A packet that it holds goes into the receive FIFO, because the new
+// operation would overwrite it in the chip. No-op in a leave_pending listen that
+// this driver started: the operation then fails, as in any listen.
+result<void> take_over_chip(sx126x::state& s) {
+    if (!s.dio1_rx_done_only) {
+        return {};
+    }
+    std::lock_guard mode_lock(s.mode_mu);
+    {
+        std::lock_guard g(s.mu);
+        if (!s.dio1_rx_done_only || s.driver_state != internal::driver_activity::idle) {
+            return {};
+        }
+    }
+    auto r = s.command1(internal::op_set_standby, internal::stdby_rc);
+    if (r) {
+        r = sx126x_stop_servicing(s);
+    }
+    if (r) {
+        r = restore_dio1_mask(s);
+    }
+    s.resume_servicing();
+    return r;
 }
 
 // Claims the data path for a new one-shot operation (idle -> `activity`) and
@@ -100,6 +170,9 @@ result<std::shared_ptr<internal::op_latch>> claim_data_path(
     chip_mode mode,
     byte_span rx_target = {}
 ) {
+    if (auto e = take_over_chip(s); !e) {
+        return error(e.error());
+    }
     std::lock_guard g(s.mu);
     if (s.driver_state != internal::driver_activity::idle) {
         return error(errc::invalid_state);
@@ -124,34 +197,40 @@ result<void> write_rx_packet_params(sx126x::state& s) {
     );
 }
 
-// Clears the preamble and header IRQs and resets the reception state, before
-// a receive command. A previous listen can leave these IRQs set: the chip
-// keeps them across a sleep, and the worker does not clear an IRQ that is not
-// on DIO1 until its poll reads it. The chip is not receiving, so it records no
-// new IRQ before the receive command. Holding `mu` keeps the worker from
-// reading the old IRQs after the reset.
-result<void> reset_reception(sx126x::state& s) {
+// The IRQs that only the reception state uses.
+constexpr uint16_t reception_irqs =
+    internal::irq_bit_preamble_detected | internal::irq_bit_header_valid;
+
+// Clears the IRQs in `mask` and resets the reception state, before a receive
+// command. `mask` holds at least the preamble and header IRQs. A previous
+// listen can leave these IRQs set: the chip keeps them across a sleep, and the
+// worker does not clear an IRQ that is not on DIO1 until its poll reads it. The
+// chip is not receiving, so it records no new IRQ before the receive command.
+// Holding `mu` keeps the worker from reading the old IRQs after the reset.
+result<void> reset_reception(sx126x::state& s, uint16_t mask = reception_irqs) {
     std::lock_guard g(s.mu);
     s.rx_progress = {};
-    return s.clear_irq_status(internal::irq_bit_preamble_detected | internal::irq_bit_header_valid);
+    return s.clear_irq_status(mask);
 }
 
 // Arms a stream receive (continuous or duty-cycled) with the given SetRx /
 // SetRxDutyCycle command. It refreshes the boosted-RX gain, points the RF
 // switch at the receiver, issues the command, and records the rx bookkeeping.
-// The chip loses the boosted-RX gain across duty-cycle sleep windows, so
-// refreshing it before every arm avoids the warm-start sensitivity loss.
 // Duty-cycled receive also uses rx_continuous. For rx_continuous, the worker
 // posts rx_done and never completes a blocking waiter, which is exactly the
 // duty-cycle behavior.
 // `sleep_period` is the duty cycle's sleep window (zero for continuous).
+// With `leave_pending`, the worker stops servicing the chip before the listen
+// starts, so that a packet that arrives at once also stays in the chip.
 result<void> arm_stream_receive(
     sx126x::state& s,
     uint8_t opcode,
     byte_view params,
-    std::chrono::microseconds sleep_period
+    std::chrono::microseconds sleep_period,
+    bool leave_pending = false
 ) {
-    // A standby or sleep waits until the receive command has been sent.
+    // Held until the receive command has been sent, so that a standby or sleep
+    // waits for it.
     std::lock_guard mode_lock(s.mode_mu);
     // Claim the data path, as claim_data_path() does for a one-shot
     // operation. A stream receive starts from idle, or replaces the listen
@@ -170,15 +249,43 @@ result<void> arm_stream_receive(
         s.duty_sleep_us = 0;
     }
     auto fail = [&](std::error_code ec) -> result<void> {
+        if (auto e = restore_dio1_mask(s); !e) {
+            ESP_LOGW(TAG, "DIO1 mask not restored: %s", e.error().message().c_str());
+        }
         reset_idle(s);
         return error(ec);
     };
     // A re-arm stops the previous listen first, so that it records no IRQ
-    // after the reset below.
-    if (rearm) {
+    // after the reset below. A chip whose servicing stops, or had stopped, must
+    // be in standby. It can be asleep, or can still listen after a warm start.
+    const bool drain = leave_pending || s.leave_pending;
+    if (rearm || drain) {
         if (auto e = s.command1(internal::op_set_standby, internal::stdby_rc); !e) {
             return fail(e.error());
         }
+    }
+    uint16_t stale_irqs = reception_irqs;
+    if (drain) {
+        // A pending packet goes into the receive FIFO, because the new listen
+        // would overwrite it in the chip.
+        if (auto e = sx126x_stop_servicing(s); !e) {
+            return fail(e.error());
+        }
+        // An IRQ that stays set would hold DIO1 high and wake the host.
+        stale_irqs = 0xFFFF;
+    }
+    if (leave_pending) {
+        // Only a packet may wake the host. An IRQ of a chip that then goes back
+        // to a sleep window would hold DIO1 high, and nothing would clear it.
+        s.dio1_rx_done_only = true;
+        if (auto e = write_irq_params(s, internal::irq_bit_rx_done); !e) {
+            return fail(e.error());
+        }
+    } else {
+        if (auto e = restore_dio1_mask(s); !e) {
+            return fail(e.error());
+        }
+        s.resume_servicing();
     }
     if (auto e = apply_rx_boost(s); !e) {
         return fail(e.error());
@@ -196,7 +303,7 @@ result<void> arm_stream_receive(
     if (auto e = s.write_command(internal::op_set_buffer_base_addr, bases); !e) {
         return fail(e.error());
     }
-    if (auto e = reset_reception(s); !e) {
+    if (auto e = reset_reception(s, stale_irqs); !e) {
         return fail(e.error());
     }
     {
@@ -208,6 +315,7 @@ result<void> arm_stream_receive(
         s.duty_sleep_us = static_cast<uint32_t>(
             std::min<std::chrono::microseconds::rep>(sleep_period.count(), UINT32_MAX)
         );
+        s.woke_chip = false;
     }
     // The receive command is sent without `mu`. The worker can then record
     // the first IRQs of the new listen at once.
@@ -215,6 +323,25 @@ result<void> arm_stream_receive(
         return fail(e.error());
     }
     return {};
+}
+
+// Starts a duty-cycled listen (SetRxDutyCycle, §13.1.7): the chip alternates
+// receive and sleep windows.
+result<void> arm_duty_cycle(
+    sx126x::state& s,
+    std::chrono::microseconds rx_period,
+    std::chrono::microseconds sleep_period,
+    bool leave_pending
+) {
+    // The chip counts in steps of 15.625 us. A shorter window would be zero.
+    if (internal::duty_cycle_steps(rx_period) == 0 ||
+        internal::duty_cycle_steps(sleep_period) == 0) {
+        return error(errc::invalid_arg);
+    }
+    auto params = internal::pack_rx_duty_cycle(rx_period, sleep_period);
+    return arm_stream_receive(
+        s, internal::op_set_rx_duty_cycle, params, sleep_period, leave_pending
+    );
 }
 
 // SetCadParams (§13.4.7, table 13-71): 7 bytes. They are cadSymbolNum (table
@@ -233,6 +360,12 @@ result<void> write_cad_params(sx126x::state& s, sx126x::cad_params params) {
         0x00, // no timeout
     };
     return s.write_command(internal::op_set_cad_params, p);
+}
+
+// SetPaConfig (§13.1.14).
+result<void> write_pa_config(sx126x::state& s, const internal::pa_config_row& pa) {
+    std::array<uint8_t, 4> params{pa.pa_duty_cycle, pa.hp_max, pa.device_sel, pa.pa_lut};
+    return s.write_command(internal::op_set_pa_config, params);
 }
 
 result<void> apply_default_config(sx126x::state& s) {
@@ -280,8 +413,7 @@ result<void> apply_default_config(sx126x::state& s) {
     // set_output_power re-issues it with SetTxParams for the requested power.
     auto limits = internal::power_limits_for(s.cfg.variant);
     auto pa = internal::tx_power_config_for(s.cfg.variant, limits.max_dbm).pa;
-    std::array<uint8_t, 4> pa_params{pa.pa_duty_cycle, pa.hp_max, pa.device_sel, pa.pa_lut};
-    if (auto e = s.write_command(internal::op_set_pa_config, pa_params); !e) {
+    if (auto e = write_pa_config(s, pa); !e) {
         return e;
     }
 
@@ -299,18 +431,32 @@ result<void> apply_default_config(sx126x::state& s) {
         }
     }
 
-    // SetDioIrqParams (§13.3.1). The chip records every IRQ that the driver
-    // handles and raises DIO1 only for the IRQs in the DIO1 mask. An IRQ
-    // raises DIO1 only if the chip also records it (§13.3.2.1), so the chip
-    // also records the IRQs in the DIO1 mask.
-    const auto irq_params = internal::pack_dio_irq_params(recorded_irq_mask, s.dio1_mask());
-    if (auto e = s.write_command(internal::op_set_dio_irq_params, irq_params); !e) {
+    // The IRQs that the chip records and raises DIO1 for.
+    if (auto e = write_irq_params(s, s.dio1_mask()); !e) {
         return e;
     }
 
     // Buffer base addresses TX=0, RX=0 (SetBufferBaseAddress, §13.4.8).
     std::array<uint8_t, 2> bases{0x00, 0x00};
     if (auto e = s.write_command(internal::op_set_buffer_base_addr, bases); !e) {
+        return e;
+    }
+
+    // Registers that the chip keeps in warm sleep and in the sleep windows of a
+    // duty-cycled listen, in addition to its configuration (§9.6): a count,
+    // then the addresses. They are the registers that Semtech's driver retains.
+    constexpr auto msb = [](uint16_t addr) { return static_cast<uint8_t>(addr >> 8); };
+    constexpr auto lsb = [](uint16_t addr) { return static_cast<uint8_t>(addr); };
+    const std::array<uint8_t, 7> retained{
+        3,
+        msb(internal::reg_rx_gain),
+        lsb(internal::reg_rx_gain),
+        msb(internal::reg_tx_modulation),
+        lsb(internal::reg_tx_modulation),
+        msb(internal::reg_iq_polarity),
+        lsb(internal::reg_iq_polarity),
+    };
+    if (auto e = s.write_register(internal::reg_retention_list, retained); !e) {
         return e;
     }
 
@@ -376,12 +522,13 @@ result<void> reset_chip(sx126x::state& s) {
     return s.wait_busy();
 }
 
-result<void> setup_busy_pin(sx126x::state& s) {
-    if (!s.cfg.busy->is_connected()) {
-        return {};
-    }
-    auto busy = s.cfg.busy.get();
-    return busy.try_set_direction(gpio::mode::input);
+// On these targets, a digital pad keeps its hold through a deep sleep only when
+// the deep-sleep hold of digital pads is also enabled. It applies only to pads
+// that are held.
+void enable_deep_sleep_hold() {
+#if !SOC_GPIO_SUPPORT_HOLD_SINGLE_IO_IN_DSLP && !CONFIG_IDF_TARGET_ESP32P4
+    gpio::deep_sleep_hold_enable();
+#endif
 }
 
 // Configures any connected external RF-switch control pins as outputs and
@@ -412,12 +559,7 @@ result<void> setup_rf_switch_pins(sx126x::state& s) {
         }
     }
     if (hold) {
-        // On these targets, a digital pad keeps its hold through a deep sleep
-        // only when the deep-sleep hold of digital pads is also enabled. It
-        // applies only to pads that are held.
-#if !SOC_GPIO_SUPPORT_HOLD_SINGLE_IO_IN_DSLP && !CONFIG_IDF_TARGET_ESP32P4
-        gpio::deep_sleep_hold_enable();
-#endif
+        enable_deep_sleep_hold();
     } else {
         ESP_LOGW(
             TAG, "RF-switch pins do not support hold, so they lose their levels in deep sleep"
@@ -436,65 +578,18 @@ result<void> setup_rf_switch_pins(sx126x::state& s) {
 }
 
 result<gpio::unique_isr_handle> setup_dio1_isr(sx126x::state& s) {
-    if (!s.cfg.dio1->is_connected()) {
-        return error(errc::invalid_arg);
-    }
     auto dio1 = s.cfg.dio1.get();
-    if (auto e = dio1.try_set_direction(gpio::mode::input); !e) {
+    if (auto e = s.route_dio1(); !e) {
         return error(e.error());
     }
-    dio1.set_intr_type(gpio::intr_type::posedge);
+    // The chip holds DIO1 high until its IRQs are cleared, so the interrupt is
+    // level-triggered. A GPIO wake from light sleep uses the same type.
+    dio1.set_intr_type(gpio::intr_type::high_level);
     auto h = dio1.try_isr_handler_add(&sx126x_dio1_isr_thunk, &s);
     if (!h) {
         return error(h.error());
     }
     return gpio::unique_isr_handle{*h};
-}
-
-// Stages a payload and starts a transmission. It returns as soon as SetTx is
-// issued. It claims the data path (idle -> tx_in_flight), arms the operation
-// latch, re-issues the cached packet params with this payload's length,
-// stages the buffer, sets the RF switch to TX, and issues SetTx with no chip
-// timeout. It unwinds to idle/standby on any post-claim error. The worker's
-// tx_done path completes the returned latch, resets the driver state, and
-// posts the event.
-result<std::shared_ptr<internal::op_latch>> begin_transmit(sx126x::state& s, byte_view data) {
-    // The payload has already been validated (non-empty, <= 255 bytes) by the
-    // lora_transceiver base-class wrappers.
-
-    auto latch = claim_data_path(s, internal::driver_activity::tx_in_flight, chip_mode::tx);
-    if (!latch) {
-        return latch;
-    }
-
-    // Re-issue the cached packet params (SetPacketParams, §13.4.6) with this
-    // payload's length, preserving the caller's header/CRC/IQ. Write directly
-    // so that the cache itself is unchanged.
-    lora_packet_params params = s.last_packet_params;
-    params.payload_length = static_cast<uint8_t>(data.size());
-    auto packed = internal::pack_packet_params(params);
-    if (auto e = s.write_command(internal::op_set_packet_params, packed); !e) {
-        reset_idle(s);
-        return error(e.error());
-    }
-
-    // Stage the payload directly from the caller's buffer into the chip data
-    // buffer (WriteBuffer, §13.2.3). The write completes before this returns, so
-    // no internal copy is needed.
-    if (auto e = s.write_buffer(0, data); !e) {
-        reset_idle(s);
-        return error(e.error());
-    }
-
-    // Point the RF switch at the PA and start the transmission (SetTx, §13.1.4).
-    // There is no chip timeout, because the timeout is software-managed.
-    sx126x_set_rf_switch(s, chip_mode::tx);
-    std::array<uint8_t, 3> tx_params{0x00, 0x00, 0x00};
-    if (auto e = s.write_command(internal::op_set_tx, tx_params); !e) {
-        reset_idle(s);
-        return error(e.error());
-    }
-    return *latch;
 }
 
 // Builds the caller-facing future for an armed operation latch. The waiter
@@ -533,11 +628,6 @@ idfxx::future<T> make_op_future(std::shared_ptr<internal::op_latch> latch, Extra
 
 } // namespace
 
-// External-linkage RF-switch helper declared in sx126x_internal.hpp. The worker
-// in sx126x_isr.cpp calls it too. Drives the configured external RF-switch pins
-// to match the chip mode, and holds or releases them, as
-// internal::rf_switch_for() describes. A no-op on any pin left unconnected
-// (nc()).
 void sx126x_set_rf_switch(sx126x::state& s, chip_mode mode) noexcept {
     const auto sw = internal::rf_switch_for(mode);
     auto drive = [&](gpio pin, bool on) {
@@ -556,6 +646,65 @@ void sx126x_set_rf_switch(sx126x::state& s, chip_mode mode) noexcept {
     };
     drive(s.cfg.rxen, sw.rxen);
     drive(s.cfg.txen, sw.txen);
+}
+
+result<void> sx126x::state::route_dio1() {
+    auto dio1 = cfg.dio1.get();
+#if SOC_RTCIO_PIN_COUNT > 0
+    const auto num = static_cast<gpio_num_t>(dio1.num());
+    if (rtc_gpio_is_valid_gpio(num)) {
+#if SOC_RTCIO_HOLD_SUPPORTED
+        rtc_gpio_hold_dis(num);
+#endif
+        // rtc_gpio_deinit() also disables the pulls of the pad on some targets.
+        // Keep the pulls that the application has set.
+        const auto pad = dio1.get_state();
+        const bool wake_armed = GPIO.pin[num].wakeup_enable;
+        if (auto e = wrap(rtc_gpio_deinit(num)); !e) {
+            return e;
+        }
+        // It also turns off a clock that a GPIO wake uses on some targets. Keep
+        // a wake that the application has armed.
+        if (wake_armed) {
+            if (auto e = dio1.try_wakeup_enable(gpio::intr_type::high_level); !e) {
+                return e;
+            }
+        }
+        const auto pull = pad.pullup_enabled && pad.pulldown_enabled
+            ? gpio::pull_mode::pullup_pulldown
+            : pad.pullup_enabled   ? gpio::pull_mode::pullup
+            : pad.pulldown_enabled ? gpio::pull_mode::pulldown
+                                   : gpio::pull_mode::floating;
+        if (auto e = dio1.try_set_pull_mode(pull); !e) {
+            return e;
+        }
+    }
+#endif
+    return dio1.try_set_direction(gpio::mode::input);
+}
+
+bool sx126x::state::enable_dio1_interrupt() {
+    if (leave_pending || closing) {
+        return true;
+    }
+    if (cfg.dio1->get_level() == gpio::level::high) {
+        return false;
+    }
+    cfg.dio1->intr_enable();
+    return true;
+}
+
+void sx126x::state::resume_servicing() {
+    if (!leave_pending.exchange(false)) {
+        return;
+    }
+    {
+        std::lock_guard service(service_mu);
+        // While DIO1 is high, the worker enables the interrupt after it has
+        // cleared the IRQs.
+        std::ignore = enable_dio1_interrupt();
+    }
+    worker->try_notify();
 }
 
 // =============================================================================
@@ -581,7 +730,9 @@ bool busy_clears_within(const gpio& busy, std::chrono::microseconds limit) {
     while (busy.get_level() == gpio::level::high) {
         auto now = std::chrono::steady_clock::now();
         if (now > deadline) {
-            return false;
+            // Another task can run between the read of BUSY and the deadline
+            // check, so a short pulse can have ended since. Read BUSY again.
+            return busy.get_level() == gpio::level::low;
         }
         if (now - start < spin_limit) {
             idfxx::yield();
@@ -595,9 +746,6 @@ bool busy_clears_within(const gpio& busy, std::chrono::microseconds limit) {
 } // namespace
 
 result<void> sx126x::state::wait_busy() {
-    if (!cfg.busy->is_connected()) {
-        return {};
-    }
     if (!busy_clears_within(cfg.busy.get(), cfg.busy_timeout)) {
         ESP_LOGW(TAG, "BUSY timeout");
         return error(errc::timeout);
@@ -628,9 +776,6 @@ std::chrono::microseconds sx126x::state::awake_busy_limit() const noexcept {
 }
 
 result<void> sx126x::state::wait_busy_waking() {
-    if (!cfg.busy->is_connected()) {
-        return {};
-    }
     std::chrono::microseconds probe = awake_busy_limit();
     // Waking the chip mid-way through a duty-cycle sleep window ends the
     // autonomous listen. When this driver armed the duty cycle, wait instead
@@ -653,6 +798,7 @@ result<void> sx126x::state::wait_busy_waking() {
     ESP_LOGD(TAG, "BUSY held high — waking chip with an NSS edge");
     const std::array<uint8_t, 2> get_status{internal::op_get_status, 0x00};
     std::ignore = device.try_polling_transmit(get_status);
+    woke_chip = true;
     return wait_busy();
 }
 
@@ -825,26 +971,38 @@ result<uint16_t> read_irq_ready(sx126x::state& s) {
     if (auto e = s.read_command_ready(internal::op_get_irq_status, r); !e) {
         return error(e.error());
     }
-    return static_cast<uint16_t>((static_cast<uint16_t>(r[0]) << 8) | r[1]);
+    return internal::decode_irq_status(r);
 }
 
-// read_irq_ready() that checks BUSY again once it holds the bus, and sends no
-// frame if BUSY is high: the chip went to sleep or started to process an IRQ
-// after the caller's wait. The wait for the bus is the longest part of the
-// time between the caller's check of BUSY and the frame. Requires `spi_mu`
-// held.
-result<std::optional<uint16_t>> read_irq_if_awake(sx126x::state& s) {
-    std::lock_guard bus(s.device);
-    if (s.cfg.busy->is_connected() && s.cfg.busy->get_level() == gpio::level::high) {
-        return std::optional<uint16_t>{};
+// read_command_held() that never wakes the chip. Returns the status byte, or
+// std::nullopt if the chip is busy or asleep. Requires `spi_mu` held, and a wait
+// for BUSY low before the call.
+result<std::optional<uint8_t>>
+read_command_if_awake(sx126x::state& s, uint8_t opcode, byte_span response) {
+    result<uint8_t> status = 0;
+    {
+        std::lock_guard bus(s.device);
+        // Check BUSY again once the bus is held, and send no frame if it is
+        // high: the chip went to sleep or started to process an IRQ after the
+        // caller's wait. The wait for the bus is the longest part of the time
+        // between that wait and the frame.
+        if (s.cfg.busy->get_level() == gpio::level::high) {
+            return std::optional<uint8_t>{};
+        }
+        status = s.read_command_held(opcode, response);
     }
-    std::array<uint8_t, 2> r{};
-    if (auto status = s.read_command_held(internal::op_get_irq_status, r); !status) {
+    if (!status) {
         return error(status.error());
     }
-    return std::optional<uint16_t>{
-        static_cast<uint16_t>((static_cast<uint16_t>(r[0]) << 8) | r[1])
-    };
+    // A duty-cycled chip goes to sleep at the end of a receive window without
+    // an IRQ. When it does so between the check of BUSY and the frame, the
+    // frame reaches a sleeping chip, and the reply holds no valid bits: often
+    // 0x0000, sometimes 0xFFFF. BUSY stays high after such a frame, and an
+    // awake chip has no long BUSY pulse after a read. Discard the reply.
+    if (!s.wait_awake(internal::sleeping_reply_limit)) {
+        return std::optional<uint8_t>{};
+    }
+    return std::optional<uint8_t>{*status};
 }
 
 // ClearIrqStatus (§13.3.4). Requires `spi_mu` held and BUSY low. A clear of
@@ -854,36 +1012,27 @@ result<void> clear_irq_ready(sx126x::state& s, uint16_t mask) {
         internal::op_clear_irq_status, static_cast<uint8_t>(mask >> 8), static_cast<uint8_t>(mask)
     };
     auto r = s.device.try_polling_transmit(frame);
-    if (r && (mask & s.dio1_mask()) != 0) {
-        s.forget_dio1_edge();
+    if (r) {
+        s.uncleared &= ~mask;
+        if ((mask & s.dio1_mask()) != 0) {
+            s.forget_dio1_edge();
+        }
     }
     return r;
 }
 
 } // namespace
 
-result<uint16_t> sx126x::state::read_irq_status() {
-    std::lock_guard guard(spi_mu);
-    if (auto e = wait_busy_waking(); !e) {
-        return error(e.error());
-    }
-    return read_irq_ready(*this);
-}
-
 result<void> sx126x::state::clear_irq_status(uint16_t mask) {
     std::lock_guard guard(spi_mu);
     if (auto e = wait_busy_waking(); !e) {
         return e;
     }
-    if (auto e = clear_irq_ready(*this, mask); !e) {
-        return e;
-    }
-    uncleared &= ~mask;
-    return {};
+    return clear_irq_ready(*this, mask);
 }
 
 bool sx126x::state::wait_awake(std::chrono::microseconds limit) {
-    return !cfg.busy->is_connected() || busy_clears_within(cfg.busy.get(), limit);
+    return busy_clears_within(cfg.busy.get(), limit);
 }
 
 result<std::optional<sx126x::state::irq_observation>>
@@ -895,30 +1044,25 @@ sx126x::state::observe_irqs(uint16_t clear_mask, std::chrono::microseconds limit
     // Load the edge before the read, so that an IRQ that the read holds raised
     // it. Every reset of the edge holds `spi_mu`, so none comes between.
     const int64_t edge_us = dio1_edge_us.load();
-    auto first = read_irq_if_awake(*this);
-    if (!first) {
-        return error(first.error());
+    std::array<uint8_t, 2> reply{};
+    auto read = read_command_if_awake(*this, internal::op_get_irq_status, reply);
+    if (!read) {
+        return error(read.error());
     }
-    if (!*first) {
+    if (!*read) {
+        // Nothing is cleared. The chip keeps its IRQs, and a later read in a
+        // receive window finds them.
         return std::optional<irq_observation>{};
     }
-    irq_observation seen{.bits = **first, .edge_us = edge_us};
-
-    // A duty-cycled chip goes to sleep at the end of a receive window without
-    // an IRQ. When it does so between the check of BUSY and the frame, the
-    // frame reaches a sleeping chip, and the reply holds no valid bits: often
-    // 0x0000, sometimes 0xFFFF. BUSY stays high after such a frame, and an
-    // awake chip has no long BUSY pulse after a read. Discard the bits and
-    // clear nothing. The chip keeps its IRQs, and a later read in a receive
-    // window finds them.
-    if (!wait_awake(internal::sleeping_reply_limit)) {
-        return std::optional<irq_observation>{};
+    const uint16_t bits = internal::decode_irq_status(reply);
+    irq_observation seen{.fresh = static_cast<uint16_t>(bits & ~uncleared)};
+    if (internal::edge_ends_packet(edge_us, bits, dio1_mask())) {
+        seen.rx_edge_us = edge_us;
     }
 
     // Clear in the same hold of `spi_mu`, so that no other command comes
     // between the read and the clear.
-    seen.fresh = seen.bits & ~uncleared;
-    const uint16_t handled = seen.bits & clear_mask;
+    const uint16_t handled = bits & clear_mask;
     uint16_t cleared = 0;
     if (handled != 0) {
         if (!wait_awake(internal::observe_busy_limit)) {
@@ -932,22 +1076,24 @@ sx126x::state::observe_irqs(uint16_t clear_mask, std::chrono::microseconds limit
     // A bit that an earlier caller handled stays in `uncleared` while it is
     // still set. A bit that this caller handled goes in if its clear did not
     // happen.
-    uncleared = (uncleared & seen.bits & ~clear_mask) | (handled & ~cleared);
+    uncleared = (uncleared & bits & ~clear_mask) | (handled & ~cleared);
     seen.clear_pending = uncleared != 0;
     spi.unlock();
-    advance_reception(seen.bits, cleared);
+    advance_reception(bits, cleared);
     return std::optional<irq_observation>{seen};
 }
 
-void sx126x::state::update_preamble_window() {
+void sx126x::state::advance_reception(uint16_t bits, uint16_t cleared) {
+    // Until the driver sets the modulation, a preamble stage does not expire.
     std::optional<std::chrono::microseconds> window;
     if (last_modulation) {
         window = internal::preamble_window(
             *last_modulation, last_packet_params, cfg.longest_preamble.value_or(0)
         );
     }
-    std::lock_guard g(mu);
-    preamble_window = window;
+    rx_progress = internal::next_reception_progress(
+        rx_progress, bits, cleared, std::chrono::steady_clock::now(), window
+    );
 }
 
 bool sx126x::state::chip_listening() {
@@ -955,16 +1101,8 @@ bool sx126x::state::chip_listening() {
     if (!wait_awake(internal::observe_busy_limit)) {
         return true;
     }
-    std::lock_guard bus(device);
-    if (cfg.busy->is_connected() && cfg.busy->get_level() == gpio::level::high) {
-        return true;
-    }
-    auto status = read_command_held(internal::op_get_status, {});
-    // A reply from a chip that went to sleep before the frame is not valid.
-    if (!status || !wait_awake(internal::sleeping_reply_limit)) {
-        return true;
-    }
-    return internal::status_is_rx(*status);
+    auto status = read_command_if_awake(*this, internal::op_get_status, {});
+    return !status || !*status || internal::status_is_rx(**status);
 }
 
 // =============================================================================
@@ -977,6 +1115,10 @@ sx126x::state::~state() {
     // to sleep. This code runs here rather than in ~sx126x, so move-assignment,
     // which destroys the replaced state via unique_ptr, also tears down
     // cleanly.
+    {
+        std::lock_guard service(service_mu);
+        closing = true;
+    }
     dio1_isr = gpio::unique_isr_handle{};
     worker.reset();
     // With the worker joined, nothing can complete an in-flight operation any
@@ -986,10 +1128,35 @@ sx126x::state::~state() {
         std::lock_guard g(mu);
         cancel_active_op(*this);
     }
+    // A command can have woken a chip that was asleep, for example a probe after
+    // a warm start. If that chip neither listens nor holds a packet, it needs no
+    // host, so put it to sleep again. chip_listening() comes first, because the
+    // chip raises DIO1 when a packet ends its listen.
+    const auto still_in_use = [this] {
+        std::lock_guard g(mu);
+        return chip_listening() || cfg.dio1->get_level() == gpio::level::high;
+    };
+    if (leave_pending && (!woke_chip || still_in_use())) {
+        // The chip keeps listening for a host that sleeps, and the RF-switch
+        // pins stay held. The SPI driver stops driving CS when `device` is
+        // destroyed, and a falling edge on CS could wake the chip in a sleep
+        // window. CS is high here, so hold it, also through a deep sleep.
+        // make() releases it.
+        if (cfg.cs->try_hold_enable()) {
+            enable_deep_sleep_hold();
+        } else {
+            cfg.cs->try_set_pull_mode(gpio::pull_mode::pullup);
+        }
+        return;
+    }
     // SetSleep (§13.1.1) is valid only in standby. The chip can still transmit
-    // or receive here, so stop it first.
-    std::ignore = command1(internal::op_set_standby, internal::stdby_rc);
-    std::ignore = command1(internal::op_set_sleep, internal::sleep_warm_start);
+    // or receive here, so stop it first. Do not wake a chip that already sleeps:
+    // it would lose the lower current of a cold sleep.
+    if (mode != chip_mode::sleep || woke_chip) {
+        duty_sleep_us = 0; // as in stop_chip()
+        std::ignore = command1(internal::op_set_standby, internal::stdby_rc);
+        std::ignore = command1(internal::op_set_sleep, internal::sleep_warm_start);
+    }
     // Park the RF switch and release the pins. The driver no longer controls
     // them, so it must not leave them held.
     sx126x_set_rf_switch(*this, chip_mode::sleep);
@@ -1010,7 +1177,7 @@ sx126x::sx126x(std::unique_ptr<state> s) noexcept
     : _state(std::move(s)) {}
 
 result<sx126x> sx126x::make(spi::master_bus& bus, config cfg) {
-    // Validate required pins.
+    // Validate required pins. The driver relies on them being connected.
     if (!cfg.cs->is_connected() || !cfg.busy->is_connected() || !cfg.dio1->is_connected()) {
         ESP_LOGE(TAG, "cs/busy/dio1 must all be set");
         return error(errc::invalid_arg);
@@ -1028,11 +1195,23 @@ result<sx126x> sx126x::make(spi::master_bus& bus, config cfg) {
         return error(dev.error());
     }
 
+    // A previous driver can have left CS held high (see ~state). The SPI driver
+    // now drives it high, so the release causes no edge. It fails only on a pin
+    // that has no hold, and then nothing holds the pin.
+    cfg.cs->try_hold_disable();
+
     // Allocate state on the heap.
     auto s = std::make_unique<state>(std::move(*dev), std::move(cfg));
 
+    // By default, ESP-IDF turns off every pad in a light sleep on most targets. Keep
+    // the outputs driven. A falling edge on a floating CS would wake a chip that
+    // sleeps, and would end a duty-cycled listen.
+    for (auto pin : {s->cfg.cs.get(), s->cfg.nreset, s->cfg.rxen, s->cfg.txen}) {
+        pin.sleep_sel_disable();
+    }
+
     // BUSY input pin direction (no pull, because the chip drives it).
-    if (auto e = setup_busy_pin(*s); !e) {
+    if (auto e = s->cfg.busy->try_set_direction(gpio::mode::input); !e) {
         return error(e.error());
     }
 
@@ -1068,7 +1247,11 @@ result<sx126x> sx126x::make(spi::master_bus& bus, config cfg) {
         }
     }
 
-    s->mode = chip_mode::stdby;
+    // The chip can hold a packet, or still listen for a host that sleeps again.
+    // Leave it alone until the application uses it.
+    s->leave_pending = s->cfg.warm_start;
+    // The previous driver can have left only rx_done on DIO1.
+    s->dio1_rx_done_only = s->cfg.warm_start;
 
     // Spawn the worker task. The task body is in sx126x_isr.cpp.
     task::config tcfg{
@@ -1079,7 +1262,7 @@ result<sx126x> sx126x::make(spi::master_bus& bus, config cfg) {
     };
     state* state_ptr = s.get();
     auto worker =
-        task::make(tcfg, [state_ptr](task::self& self) { sx126x_worker_fn(self, state_ptr); });
+        task::make(tcfg, [state_ptr](task::self& self) { sx126x_worker_fn(self, *state_ptr); });
     if (!worker) {
         return error(worker.error());
     }
@@ -1091,9 +1274,12 @@ result<sx126x> sx126x::make(spi::master_bus& bus, config cfg) {
         return error(isr.error());
     }
     s->dio1_isr = std::move(*isr);
-    // Setting up the pin can latch an edge while DIO1 is already high, for
-    // example for a packet that the chip received before a warm start. Forget
-    // it, so that such an edge gives no receive time.
+    if (s->leave_pending) {
+        s->cfg.dio1->intr_disable(); // resume_servicing() enables it
+    }
+    // The ISR runs at once if DIO1 is already high, for example for a packet that
+    // the chip received before a warm start. Forget that time, because it is not
+    // the receive time.
     {
         std::lock_guard spi(s->spi_mu);
         s->forget_dio1_edge();
@@ -1140,12 +1326,19 @@ namespace {
 // stops a transmit, receive or scan that is in progress. Requires `mode_mu`
 // held. The caller resets the driver-side state.
 result<void> stop_chip(sx126x::state& s, uint8_t clock) {
+    {
+        // The duty cycle ends here. Wake the chip at once rather than wait for
+        // its next receive window.
+        std::lock_guard g(s.mu);
+        s.duty_sleep_us = 0;
+    }
     auto cmd = s.command1(internal::op_set_standby, clock);
     if (cmd) {
         // Clear all chip IRQs (ClearIrqStatus, §13.3.4) so that an operation
         // canceled while in flight can't leave a stale DIO1 edge for the next
         // operation to misread.
         std::ignore = s.clear_irq_status(0xFFFF);
+        cmd = restore_dio1_mask(s);
     }
     return cmd;
 }
@@ -1188,6 +1381,9 @@ result<void> sx126x::try_sleep(sleep_mode mode) {
     auto stopped = stop_chip(*_state, internal::stdby_rc);
     uint8_t cfg = mode == sleep_mode::warm ? internal::sleep_warm_start : 0x00;
     auto cmd = _state->command1(internal::op_set_sleep, cfg);
+    // After a failure, the chip can be awake, so the destructor must not skip
+    // its SetSleep.
+    _state->woke_chip = !cmd.has_value();
     // The chip can lose its IRQs in a sleep, without ClearIrqStatus. Forget
     // the DIO1 edge, as a clear does, so that it gives no receive time to a
     // later packet.
@@ -1223,9 +1419,14 @@ result<void> sx126x::do_start_listening(
     if (!_state) {
         return error(errc::invalid_state);
     }
-    // SetRxDutyCycle (§13.1.7): the chip alternates receive and sleep windows.
-    auto params = internal::pack_rx_duty_cycle(rx_period, sleep_period);
-    return arm_stream_receive(*_state, internal::op_set_rx_duty_cycle, params, sleep_period);
+    return arm_duty_cycle(*_state, rx_period, sleep_period, /*leave_pending=*/false);
+}
+
+result<void> sx126x::try_start_listening(rx_duty_cycle cycle, leave_pending_t) {
+    if (!_state) {
+        return error(errc::invalid_state);
+    }
+    return arm_duty_cycle(*_state, cycle.rx_period, cycle.sleep_period, /*leave_pending=*/true);
 }
 
 std::chrono::microseconds sx126x::do_rx_duty_cycle_min_sleep() const noexcept {
@@ -1257,7 +1458,7 @@ result<idfxx::future<cad_info>> sx126x::do_start_channel_scan() {
     // set_cad_params). They persist across scans.
     sx126x_set_rf_switch(s, chip_mode::cad);
     if (auto e = s.command(internal::op_set_cad); !e) {
-        reset_idle(s);
+        abandon_op(s, *latch);
         return error(e.error());
     }
 
@@ -1319,10 +1520,7 @@ result<void> sx126x::do_set_output_power(quanta::electro::dbm power, ramp_time r
     // (§13.4.4).
     auto txp =
         internal::tx_power_config_for(_state->cfg.variant, static_cast<int8_t>(power.count()));
-    std::array<uint8_t, 4> pa_params{
-        txp.pa.pa_duty_cycle, txp.pa.hp_max, txp.pa.device_sel, txp.pa.pa_lut
-    };
-    if (auto e = _state->write_command(internal::op_set_pa_config, pa_params); !e) {
+    if (auto e = write_pa_config(*_state, txp.pa); !e) {
         return e;
     }
     std::array<uint8_t, 2> params{
@@ -1352,7 +1550,6 @@ result<void> sx126x::do_set_modulation(lora_modulation mod) {
         std::lock_guard g(_state->mu);
         _state->last_modulation = mod;
     }
-    _state->update_preamble_window();
     // Errata §15.1: bit 2 of reg_tx_modulation must be cleared for 500 kHz LoRa
     // bandwidth and set for every other bandwidth to meet the modulation-quality
     // spec. Applies to all SX126x variants.
@@ -1380,8 +1577,10 @@ result<void> sx126x::do_set_packet_params(lora_packet_params params) {
     // Cache the params so that transmit can re-issue them with an updated
     // payload length without overwriting the caller's header/CRC/IQ choices.
     // The chip uses them from here on, even if the errata step below fails.
-    _state->last_packet_params = params;
-    _state->update_preamble_window();
+    {
+        std::lock_guard g(_state->mu);
+        _state->last_packet_params = params;
+    }
     // Errata §15.4: bit 2 of reg_iq_polarity must be cleared for inverted IQ
     // and set for standard IQ, or longer inverted-IQ packets suffer losses.
     // (The chip's reset value has it set, so standard IQ is correct by default.)
@@ -1420,12 +1619,43 @@ result<idfxx::future<void>> sx126x::do_start_transmit(byte_view data) {
     if (!_state) {
         return error(errc::invalid_state);
     }
-    // Stage and start the transmission, then return immediately. The worker's
+    auto& s = *_state;
+
+    // Claim the data path (idle -> tx_in_flight) and arm the latch. The worker's
     // tx_done path completes the latch, resets the driver state, and posts the
     // tx_done event.
-    auto latch = begin_transmit(*_state, data);
+    auto latch = claim_data_path(s, internal::driver_activity::tx_in_flight, chip_mode::tx);
     if (!latch) {
         return error(latch.error());
+    }
+
+    auto start = [&]() -> result<void> {
+        // Re-issue the cached packet params (SetPacketParams, §13.4.6) with this
+        // payload's length, preserving the caller's header/CRC/IQ. Write directly
+        // so that the cache itself is unchanged. The base class has checked that
+        // the payload has 1 to 255 bytes.
+        lora_packet_params params = s.last_packet_params;
+        params.payload_length = static_cast<uint8_t>(data.size());
+        auto packed = internal::pack_packet_params(params);
+        if (auto e = s.write_command(internal::op_set_packet_params, packed); !e) {
+            return e;
+        }
+        // Stage the payload directly from the caller's buffer into the chip data
+        // buffer (WriteBuffer, §13.2.3). The write completes before this
+        // returns, so no internal copy is needed.
+        if (auto e = s.write_buffer(0, data); !e) {
+            return e;
+        }
+        // Point the RF switch at the PA and start the transmission (SetTx,
+        // §13.1.4). There is no chip timeout, because the timeout is
+        // software-managed.
+        sx126x_set_rf_switch(s, chip_mode::tx);
+        std::array<uint8_t, 3> tx_params{0x00, 0x00, 0x00};
+        return s.write_command(internal::op_set_tx, tx_params);
+    };
+    if (auto e = start(); !e) {
+        abandon_op(s, *latch);
+        return error(e.error());
     }
     return make_op_future<void>(std::move(*latch), [](internal::op_latch&) -> result<void> {
         return {};
@@ -1447,26 +1677,25 @@ result<idfxx::future<rx_info>> sx126x::do_start_receive(byte_span buffer) {
         return error(latch.error());
     }
 
-    if (auto e = apply_rx_boost(s); !e) {
-        reset_idle(s);
-        return error(e.error());
-    }
-    if (auto e = write_rx_packet_params(s); !e) {
-        reset_idle(s);
-        return error(e.error());
-    }
-    if (auto e = reset_reception(s); !e) {
-        reset_idle(s);
-        return error(e.error());
-    }
-
-    // Start a single-shot receive (SetRx, §13.1.5) with no chip timeout. The
-    // chip's RX timeout has an RTC-counter errata (§15.3), so timeouts are
-    // managed in software by waiting on the future.
-    sx126x_set_rf_switch(s, chip_mode::rx);
-    std::array<uint8_t, 3> rx_params{0x00, 0x00, 0x00};
-    if (auto e = s.write_command(internal::op_set_rx, rx_params); !e) {
-        reset_idle(s);
+    auto start = [&]() -> result<void> {
+        if (auto e = apply_rx_boost(s); !e) {
+            return e;
+        }
+        if (auto e = write_rx_packet_params(s); !e) {
+            return e;
+        }
+        if (auto e = reset_reception(s); !e) {
+            return e;
+        }
+        // Start a single-shot receive (SetRx, §13.1.5) with no chip timeout. The
+        // chip's RX timeout has an RTC-counter errata (§15.3), so timeouts are
+        // managed in software by waiting on the future.
+        sx126x_set_rf_switch(s, chip_mode::rx);
+        std::array<uint8_t, 3> rx_params{0x00, 0x00, 0x00};
+        return s.write_command(internal::op_set_rx, rx_params);
+    };
+    if (auto e = start(); !e) {
+        abandon_op(s, *latch);
         return error(e.error());
     }
 
@@ -1587,8 +1816,9 @@ result<reception> sx126x::do_reception_state() {
     // detected, and a caller could then interrupt that packet. If BUSY is high
     // again once the call holds `mu`, the chip is processing a command from
     // another task, and the call returns the state that it already tracks.
-    const uint16_t stale =
-        (internal::irq_bit_preamble_detected | internal::irq_bit_header_valid) & ~s.dio1_mask();
+    // In a leave_pending listen, the worker clears no IRQ and only rx_done is on
+    // DIO1.
+    const uint16_t stale = reception_irqs & ~s.routed_dio1_mask();
     if (auto r = s.observe_irqs(stale, internal::observe_busy_limit); !r) {
         return error(r.error());
     }
@@ -1605,13 +1835,28 @@ result<std::optional<rx_info>> sx126x::try_adopt_pending() {
     }
     auto& s = *_state;
 
-    // Read and clear the IRQs as the worker does, so that the worker does not
-    // handle them as well. A chip that holds a received packet is in standby,
-    // so a chip that stays busy has nothing to adopt.
+    // Without `leave_pending`, the worker services the chip, and the IRQs are the
+    // worker's: they can end an operation that is in progress. Check before the
+    // lock. The worker skips the end of a duty-cycled listen while another task
+    // holds `mode_mu`.
+    if (!s.leave_pending) {
+        return std::optional<rx_info>{};
+    }
+
+    // Held until the packet is handled, so that no other listen starts before.
+    std::lock_guard mode_lock(s.mode_mu);
+
+    // Another task can have ended the listen before this call got the lock.
+    if (!s.leave_pending) {
+        return std::optional<rx_info>{};
+    }
+
+    // Read and clear the IRQs as the worker does. A chip that holds a received
+    // packet is in standby, so a chip that stays busy has nothing to adopt.
     uint16_t mask = 0;
     {
         std::lock_guard g(s.mu);
-        auto seen = s.observe_irqs(0xFFFF, s.awake_busy_limit());
+        auto seen = s.observe_irqs(0xFFFF, internal::observe_busy_limit);
         if (!seen) {
             return error(seen.error());
         }
@@ -1627,7 +1872,7 @@ result<std::optional<rx_info>> sx126x::try_adopt_pending() {
 
     if (irqs.contains(irq_flag::rx_done)) {
         // After a latched rx_done, the chip has already returned to standby
-        // on its own (single-shot and duty-cycled receive both stop there).
+        // on its own: a duty-cycled listen stops there.
         // Update the driver's bookkeeping to match before returning.
         {
             std::lock_guard g(s.mu);
@@ -1636,7 +1881,14 @@ result<std::optional<rx_info>> sx126x::try_adopt_pending() {
         }
         const bool crc_failed = irqs.contains(irq_flag::crc_err);
         // The packet may have arrived before this boot, so its time is unknown.
-        auto drained = sx126x_drain_received(s, crc_failed, internal::no_edge);
+        auto drained = sx126x_drain_received(s, crc_failed, internal::no_edge, /*mode_held=*/true);
+        // The listen ended with this packet, so nothing is left to keep pending.
+        // A failed restore does not lose the packet: standby and the next listen
+        // try again.
+        if (auto e = restore_dio1_mask(s); !e) {
+            ESP_LOGW(TAG, "DIO1 mask not restored: %s", e.error().message().c_str());
+        }
+        s.resume_servicing();
         if (!drained) {
             return error(drained.error());
         }
@@ -1666,11 +1918,11 @@ result<flags<sx126x::irq_flag>> sx126x::try_irq_status() {
     if (!_state) {
         return error(errc::invalid_state);
     }
-    auto raw = _state->read_irq_status();
-    if (!raw) {
-        return error(raw.error());
+    std::array<uint8_t, 2> r{};
+    if (auto e = _state->read_command(internal::op_get_irq_status, r); !e) {
+        return error(e.error());
     }
-    return flags<irq_flag>{static_cast<irq_flag>(*raw)};
+    return flags<irq_flag>{static_cast<irq_flag>(internal::decode_irq_status(r))};
 }
 
 result<void> sx126x::try_clear_irq_status(flags<irq_flag> mask) {
@@ -1698,7 +1950,6 @@ result<void> sx126x::try_clear_irq_status(flags<irq_flag> mask) {
         if (auto e = clear_irq_ready(s, bits); !e) {
             return e;
         }
-        s.uncleared &= ~bits;
         read_bits = *read;
     }
     // The call takes the IRQs that it clears from the worker and from
