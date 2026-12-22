@@ -129,8 +129,8 @@ led->try_set_duty(0.5f);
 Timer and output operations return `idfxx::result<T>` or throw `std::system_error`:
 
 - `invalid_arg` — Invalid frequency, duty resolution, GPIO, or duty value
-- `invalid_state` — Timer not configured, or a timer needs a different clock source than the timers
-  that are already configured
+- `invalid_state` — Timer not configured, a timer needs a different clock source than the timers
+  that are already configured, or an output no longer drives its channel
 - `fail` — Requested frequency cannot be achieved, or a fade operation was called before the fade
   service was installed
 
@@ -150,8 +150,18 @@ Timer and output operations return `idfxx::result<T>` or throw `std::system_erro
   bits then fails because it needs `pll_div`.
 - **Light sleep**: `sleep_mode::keep_alive` needs a timer that uses `clk_source::rc_fast` or
   `clk_source::xtal`. The other clock sources stop in light sleep. The ESP32 only has `rc_fast`.
-- **Output cleanup**: `output` destructor stops PWM and sets the GPIO low
-- **Fade service**: Call `output::install_fade_service()` once before using any fade operations
+- **Automatic allocation keeps its timer**: A timer that `start(gpio, config)` configured stays
+  configured after the output is destroyed. Another start with the same configuration uses it again.
+  Call `output.timer().deconfigure()` after the output is gone if another timer needs a different
+  clock source.
+- **Setting a duty ends a fade**: `set_duty()` stops a fade in progress. The ESP32 cannot stop a
+  fade, so `set_duty()` waits there until the fade ends.
+- **Output cleanup**: `output` destructor stops PWM, and the GPIO keeps driving an idle level. This
+  is the level that `stop()` set, if the output is stopped. Otherwise it is low, or high if the
+  output is inverted. Before another device drives the same line, make the GPIO an input with
+  `gpio.set_direction(idfxx::gpio::mode::input)`
+- **Fade service**: Call `output::install_fade_service()` once before using any fade operations, and
+  after a timer was configured
 - **Exceptions in callbacks**: Fade-end callbacks run in ISR context and must not throw, as throwing
   is not permitted there
 - **Thread safety**: `set_duty()` and fade operations use thread-safe ESP-IDF APIs

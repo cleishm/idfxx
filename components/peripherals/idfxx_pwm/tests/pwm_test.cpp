@@ -13,6 +13,7 @@
 #include <limits>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 using namespace idfxx::pwm;
 using namespace quanta::frequency_literals;
@@ -756,6 +757,433 @@ TEST_CASE("auto try_start that fails does not keep a timer", "[idfxx][pwm][auto]
         TEST_ASSERT_FALSE(tmr.is_configured());
     }
 }
+
+// =============================================================================
+// Channel ownership tests
+// =============================================================================
+
+static void assert_inactive(output& out) {
+    TEST_ASSERT_FALSE(out.is_active());
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, out.duty());
+    TEST_ASSERT_EQUAL(0u, out.duty_ticks());
+    assert_error(idfxx::errc::invalid_state, out.try_set_duty(0.5f));
+    assert_error(idfxx::errc::invalid_state, out.try_set_duty_ticks(1));
+    assert_error(idfxx::errc::invalid_state, out.try_set_duty_ticks(1, 0));
+    assert_error(idfxx::errc::invalid_state, out.try_fade_to_duty_ticks(1, std::chrono::milliseconds(1)));
+    assert_error(idfxx::errc::invalid_state, out.try_fade_with_step(1, 1, 1));
+    assert_error(idfxx::errc::invalid_state, out.try_register_fade_end_callback([] { return false; }));
+    assert_error(idfxx::errc::invalid_state, out.try_register_fade_end_callback(nullptr));
+    assert_error(idfxx::errc::invalid_state, out.try_stop());
+}
+
+TEST_CASE("output that lost its channel cannot control it", "[idfxx][pwm][output]") {
+    auto tmr = timer_0;
+    TEST_ASSERT_TRUE(tmr.try_configure(5000_Hz, 13).has_value());
+
+    auto first = try_start(idfxx::gpio_18, tmr, channel::ch_0);
+    TEST_ASSERT_TRUE(first.has_value());
+    TEST_ASSERT_TRUE(idfxx::pwm::try_stop(channel::ch_0).has_value());
+    assert_inactive(*first);
+
+    auto second = try_start(idfxx::gpio_18, tmr, channel::ch_0);
+    TEST_ASSERT_TRUE(second.has_value());
+    assert_inactive(*first);
+    TEST_ASSERT_TRUE(second->is_active());
+}
+
+TEST_CASE("output try_set_duty_ticks with an out-of-range duty returns error", "[idfxx][pwm][output]") {
+    auto tmr = timer_0;
+    TEST_ASSERT_TRUE(tmr.try_configure(5000_Hz, 13).has_value());
+    auto out = try_start(idfxx::gpio_18, tmr, channel::ch_0);
+    TEST_ASSERT_TRUE(out.has_value());
+
+    TEST_ASSERT_TRUE(out->try_set_duty_ticks(1u << 13).has_value());
+    assert_error(idfxx::errc::invalid_arg, out->try_set_duty_ticks((1u << 13) + 1));
+    assert_error(idfxx::errc::invalid_arg, out->try_set_duty_ticks((1u << 13) + 1, 0));
+    TEST_ASSERT_EQUAL(1u << 13, out->duty_ticks());
+}
+
+TEST_CASE("channel functions reject an invalid channel", "[idfxx][pwm][output]") {
+    auto tmr = timer_0;
+    TEST_ASSERT_TRUE(tmr.try_configure(5000_Hz, 13).has_value());
+    for (int number : {-1, SOC_LEDC_CHANNEL_NUM}) {
+        auto ch = static_cast<channel>(number);
+        auto out = try_start(idfxx::gpio_18, tmr, ch);
+        TEST_ASSERT_FALSE(out.has_value());
+        TEST_ASSERT_EQUAL(std::to_underlying(idfxx::errc::invalid_arg), out.error().value());
+        assert_error(idfxx::errc::invalid_arg, idfxx::pwm::try_stop(ch));
+        TEST_ASSERT_FALSE(is_active(ch));
+        TEST_ASSERT_FALSE(get_timer(ch).has_value());
+    }
+}
+
+TEST_CASE("timer try_set_period rejects a period that whole hertz cannot express", "[idfxx][pwm][timer]") {
+    using namespace std::chrono_literals;
+    auto tmr = timer_0;
+    TEST_ASSERT_TRUE(tmr.try_configure(1000_Hz, 10).has_value());
+    assert_error(idfxx::errc::fail, tmr.try_set_period(1500ms));
+    assert_error(idfxx::errc::fail, tmr.try_set_period(std::chrono::hours::max()));
+    assert_error(idfxx::errc::invalid_arg, tmr.try_set_period(0ms));
+}
+
+TEST_CASE("auto try_start does not use a paused timer", "[idfxx][pwm][auto]") {
+    deconfigure_all_timers();
+    auto tmr = timer_0;
+    TEST_ASSERT_TRUE(tmr.try_configure(1000_Hz, 10).has_value());
+    TEST_ASSERT_TRUE(tmr.try_pause().has_value());
+    {
+        auto out = try_start(idfxx::gpio_18, {.frequency = 1000_Hz, .resolution_bits = 10});
+        TEST_ASSERT_TRUE(out.has_value());
+        TEST_ASSERT_FALSE(out->timer() == tmr);
+    }
+    TEST_ASSERT_TRUE(tmr.try_resume().has_value());
+    {
+        auto out = try_start(idfxx::gpio_18, {.frequency = 1000_Hz, .resolution_bits = 10});
+        TEST_ASSERT_TRUE(out.has_value());
+        TEST_ASSERT_TRUE(out->timer() == tmr);
+    }
+    deconfigure_all_timers();
+}
+
+#if CONFIG_IDF_TARGET_ESP32S3 // the pins are free on this target
+TEST_CASE("auto try_start replaces the output on its pin if every channel is in use", "[idfxx][pwm][auto]") {
+    deconfigure_all_timers();
+    auto tmr = timer_0;
+    TEST_ASSERT_TRUE(tmr.try_configure(1000_Hz, 10).has_value());
+    const idfxx::gpio pins[] = {
+        idfxx::gpio_4, idfxx::gpio_5, idfxx::gpio_6, idfxx::gpio_7,
+        idfxx::gpio_15, idfxx::gpio_16, idfxx::gpio_17, idfxx::gpio_18,
+    };
+    std::vector<output> outputs;
+    for (int c = 0; c < SOC_LEDC_CHANNEL_NUM; ++c) {
+        auto out = try_start(pins[c], tmr, static_cast<channel>(c));
+        TEST_ASSERT_TRUE(out.has_value());
+        outputs.push_back(std::move(*out));
+    }
+    auto none = try_start(idfxx::gpio_21, {.frequency = 1000_Hz, .resolution_bits = 10});
+    TEST_ASSERT_FALSE(none.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(idfxx::errc::not_found), none.error().value());
+
+    auto replaced = try_start(pins[2], {.frequency = 1000_Hz, .resolution_bits = 10});
+    TEST_ASSERT_TRUE(replaced.has_value());
+    TEST_ASSERT_EQUAL(2, std::to_underlying(replaced->channel()));
+    TEST_ASSERT_FALSE(outputs[2].is_active());
+
+    outputs.clear();
+    TEST_ASSERT_TRUE(replaced->is_active());
+    replaced = idfxx::error(idfxx::errc::fail);
+    deconfigure_all_timers();
+}
+#endif
+
+TEST_CASE("output on a pin that is in use replaces the old output", "[idfxx][pwm][auto]") {
+    const timer::config slow{.frequency = 1000_Hz, .resolution_bits = 10};
+    const timer::config fast{.frequency = 2000_Hz, .resolution_bits = 10};
+    auto pin = idfxx::gpio_18;
+    deconfigure_all_timers();
+    {
+        auto first = try_start(pin, slow);
+        TEST_ASSERT_TRUE(first.has_value());
+        auto second = try_start(pin, fast);
+        TEST_ASSERT_TRUE(second.has_value());
+        assert_inactive(*first);
+        TEST_ASSERT_TRUE(second->is_active());
+
+        // The assignment destroys the old output after the new one starts.
+        output out = std::move(*second);
+        auto third = try_start(pin, slow);
+        TEST_ASSERT_TRUE(third.has_value());
+        out = std::move(*third);
+        TEST_ASSERT_TRUE(out.is_active());
+    }
+    deconfigure_all_timers();
+}
+
+// QEMU does not report whether a pin is an output.
+TEST_CASE("output keeps its pin when the old output is destroyed", "[idfxx][pwm][auto][hw]") {
+    auto pin = idfxx::gpio_18;
+    deconfigure_all_timers();
+    {
+        auto out = try_start(pin, {.frequency = 1000_Hz, .resolution_bits = 10});
+        TEST_ASSERT_TRUE(out.has_value());
+        out = try_start(pin, {.frequency = 2000_Hz, .resolution_bits = 10});
+        TEST_ASSERT_TRUE(out.has_value());
+        TEST_ASSERT_TRUE(out->is_active());
+        TEST_ASSERT_TRUE(pin.get_state().output_enabled);
+    }
+    deconfigure_all_timers();
+}
+
+#if !SOC_LEDC_SUPPORT_SLEEP_RETENTION
+TEST_CASE("try_start that fails in the driver leaves the channel inactive", "[idfxx][pwm][output]") {
+    auto tmr = timer_0;
+    TEST_ASSERT_TRUE(tmr.try_configure(5000_Hz, 13).has_value());
+    auto first = try_start(idfxx::gpio_18, tmr, channel::ch_0);
+    TEST_ASSERT_TRUE(first.has_value());
+
+    // The driver does not support this sleep mode on these targets.
+    auto second = try_start(idfxx::gpio_18, tmr, channel::ch_0, {.sleep_mode = sleep_mode::no_alive_allow_pd});
+    TEST_ASSERT_FALSE(second.has_value());
+    TEST_ASSERT_FALSE(first->is_active());
+    TEST_ASSERT_FALSE(is_active(channel::ch_0));
+}
+#endif
+
+// Pulls the pin away from the expected level, so that the level only reads back if the pin is driven.
+static void assert_driven(idfxx::gpio pin, idfxx::gpio::level expected) {
+    using idfxx::gpio;
+    TEST_ASSERT_TRUE(pin.get_state().output_enabled);
+    auto pull = expected == gpio::level::high ? gpio::pull_mode::pulldown : gpio::pull_mode::pullup;
+    TEST_ASSERT_TRUE(pin.try_set_pull_mode(pull).has_value());
+    pin.input_enable();
+    vTaskDelay(1);
+    TEST_ASSERT_EQUAL(std::to_underlying(expected), std::to_underlying(pin.get_level()));
+    pin.reset();
+}
+
+TEST_CASE("stopped output drives the idle level", "[idfxx][pwm][output][hw]") {
+    using level = idfxx::gpio::level;
+    auto tmr = timer_0;
+    TEST_ASSERT_TRUE(tmr.try_configure(5000_Hz, 13).has_value());
+    auto pin = idfxx::gpio_18;
+
+    TEST_ASSERT_TRUE(try_start(pin, tmr, channel::ch_0).has_value());
+    assert_driven(pin, level::low);
+
+    TEST_ASSERT_TRUE(try_start(pin, tmr, channel::ch_0, {.output_invert = true}).has_value());
+    assert_driven(pin, level::high);
+
+    auto out = try_start(pin, tmr, channel::ch_0);
+    TEST_ASSERT_TRUE(out.has_value());
+    TEST_ASSERT_TRUE(idfxx::pwm::try_stop(channel::ch_0, speed_mode::low_speed, level::high).has_value());
+    assert_driven(pin, level::high);
+
+    // A new output on the channel leaves the old pin at its idle level.
+    {
+        auto old = try_start(pin, tmr, channel::ch_0, {.duty = 1.0f});
+        TEST_ASSERT_TRUE(old.has_value());
+        auto next = try_start(idfxx::gpio_4, tmr, channel::ch_0);
+        TEST_ASSERT_TRUE(next.has_value());
+        assert_driven(pin, level::low);
+    }
+
+    // The destructor keeps the level that stop() set, also after a move.
+    {
+        auto stopped = try_start(pin, tmr, channel::ch_0);
+        TEST_ASSERT_TRUE(stopped.has_value());
+        TEST_ASSERT_TRUE(stopped->try_stop(level::high).has_value());
+        output moved = std::move(*stopped);
+    }
+    assert_driven(pin, level::high);
+
+    // A new duty starts the output again, so the level no longer applies.
+    {
+        auto restarted = try_start(pin, tmr, channel::ch_0);
+        TEST_ASSERT_TRUE(restarted.has_value());
+        TEST_ASSERT_TRUE(restarted->try_stop(level::high).has_value());
+        TEST_ASSERT_TRUE(restarted->try_set_duty(0.5f).has_value());
+    }
+    assert_driven(pin, level::low);
+}
+
+#if !SOC_LEDC_SUPPORT_SLEEP_RETENTION
+TEST_CASE("pin keeps the idle level of the old output if a start fails", "[idfxx][pwm][output][hw]") {
+    using level = idfxx::gpio::level;
+    auto tmr = timer_0;
+    TEST_ASSERT_TRUE(tmr.try_configure(5000_Hz, 13).has_value());
+    auto pin = idfxx::gpio_18;
+
+    // The driver does not support this sleep mode on these targets. The new output uses the channel
+    // of the old one, and then another channel.
+    for (auto ch : {channel::ch_0, channel::ch_1}) {
+        auto old = try_start(pin, tmr, channel::ch_0);
+        TEST_ASSERT_TRUE(old.has_value());
+        TEST_ASSERT_TRUE(old->try_stop(level::high).has_value());
+        TEST_ASSERT_FALSE(try_start(pin, tmr, ch, {.sleep_mode = sleep_mode::no_alive_allow_pd}).has_value());
+        TEST_ASSERT_FALSE(old->is_active());
+        assert_driven(pin, level::high);
+    }
+}
+#endif
+
+TEST_CASE("output pulse width conversions are accurate", "[idfxx][pwm][output][hw]") {
+    using namespace std::chrono_literals;
+    auto tmr = timer_0;
+    TEST_ASSERT_TRUE(tmr.try_configure(5000_Hz, 13).has_value());
+    auto out = try_start(idfxx::gpio_18, tmr, channel::ch_0);
+    TEST_ASSERT_TRUE(out.has_value());
+
+    TEST_ASSERT_TRUE(out->try_set_pulse_width(100us).has_value());
+    TEST_ASSERT_INT_WITHIN(4, 4096, static_cast<int>(out->duty_ticks()));
+    TEST_ASSERT_INT_WITHIN(100, 100000, static_cast<int>(out->pulse_width().count()));
+
+    // A width outside the period is clamped.
+    TEST_ASSERT_TRUE(out->try_set_pulse_width(1h).has_value());
+    TEST_ASSERT_EQUAL(1u << 13, out->duty_ticks());
+    TEST_ASSERT_TRUE(out->try_set_pulse_width(-1us).has_value());
+    TEST_ASSERT_EQUAL(0u, out->duty_ticks());
+}
+
+TEST_CASE("output at the widest resolution can be set to full duty", "[idfxx][pwm][output]") {
+    deconfigure_all_timers();
+    auto tmr = timer_0;
+    TEST_ASSERT_TRUE(tmr.try_configure(10_Hz, SOC_LEDC_TIMER_BIT_WIDTH).has_value());
+    {
+        auto out = try_start(idfxx::gpio_18, tmr, channel::ch_0, {.duty = 1.0f});
+        TEST_ASSERT_TRUE(out.has_value());
+        TEST_ASSERT_EQUAL(tmr.max_ticks(), out->duty_ticks());
+        TEST_ASSERT_TRUE(out->try_set_duty(1.0f).has_value());
+        TEST_ASSERT_EQUAL(tmr.max_ticks(), out->duty_ticks());
+    }
+    deconfigure_all_timers();
+}
+
+TEST_CASE("fade-end callback is not called after release", "[idfxx][pwm][output][hw]") {
+    using namespace std::chrono_literals;
+    auto tmr = timer_0;
+    TEST_ASSERT_TRUE(tmr.try_configure(5000_Hz, 13).has_value());
+    static volatile int calls;
+    calls = 0;
+    {
+        auto released = try_start(idfxx::gpio_18, tmr, channel::ch_0);
+        TEST_ASSERT_TRUE(released.has_value());
+        TEST_ASSERT_TRUE(output::try_install_fade_service().has_value());
+        auto registered = released->try_register_fade_end_callback([] {
+            calls = calls + 1;
+            return false;
+        });
+        TEST_ASSERT_TRUE(registered.has_value());
+        TEST_ASSERT_TRUE(released->try_fade_to(0.5f, 20ms, fade_mode::wait_done).has_value());
+        TEST_ASSERT_EQUAL(1, calls);
+        released->release();
+    }
+    auto out = try_start(idfxx::gpio_18, tmr, channel::ch_0);
+    TEST_ASSERT_TRUE(out.has_value());
+    TEST_ASSERT_TRUE(out->try_fade_to(0.5f, 20ms, fade_mode::wait_done).has_value());
+    output::uninstall_fade_service();
+    TEST_ASSERT_EQUAL(1, calls);
+}
+
+#if SOC_LEDC_SUPPORT_FADE_STOP
+TEST_CASE("output duty after a stopped fade is the actual duty", "[idfxx][pwm][output][hw]") {
+    using namespace std::chrono_literals;
+    auto tmr = timer_0;
+    TEST_ASSERT_TRUE(tmr.try_configure(5000_Hz, 13).has_value());
+    auto out = try_start(idfxx::gpio_18, tmr, channel::ch_0);
+    TEST_ASSERT_TRUE(out.has_value());
+    TEST_ASSERT_TRUE(output::try_install_fade_service().has_value());
+
+    TEST_ASSERT_TRUE(out->try_fade_to(1.0f, 2s).has_value());
+    vTaskDelay(pdMS_TO_TICKS(200));
+    auto stopped = out->try_fade_stop();
+    auto ticks = out->duty_ticks();
+    output::uninstall_fade_service();
+
+    TEST_ASSERT_TRUE(stopped.has_value());
+    TEST_ASSERT_TRUE(ticks > 0 && ticks < (1u << 12));
+}
+#endif
+
+#if SOC_LEDC_SUPPORT_FADE_STOP
+TEST_CASE("output set_duty and stop end a fade in progress", "[idfxx][pwm][output][hw]") {
+    using namespace std::chrono_literals;
+    auto tmr = timer_0;
+    TEST_ASSERT_TRUE(tmr.try_configure(5000_Hz, 13).has_value());
+    auto out = try_start(idfxx::gpio_18, tmr, channel::ch_0);
+    TEST_ASSERT_TRUE(out.has_value());
+    TEST_ASSERT_TRUE(output::try_install_fade_service().has_value());
+
+    TEST_ASSERT_TRUE(out->try_fade_to(1.0f, 2s).has_value());
+    const auto start = std::chrono::steady_clock::now();
+    TEST_ASSERT_TRUE(out->try_set_duty(0.25f).has_value());
+    TEST_ASSERT_TRUE(std::chrono::steady_clock::now() - start < 200ms);
+    TEST_ASSERT_EQUAL_FLOAT(0.25f, out->duty());
+
+    // fade_stop() must not start a stopped output again.
+    TEST_ASSERT_TRUE(out->try_fade_to(1.0f, 2s).has_value());
+    TEST_ASSERT_TRUE(out->try_stop(idfxx::gpio::level::high).has_value());
+    TEST_ASSERT_TRUE(out->try_fade_stop().has_value());
+    output::uninstall_fade_service();
+    out = idfxx::error(idfxx::errc::fail);
+    assert_driven(idfxx::gpio_18, idfxx::gpio::level::high);
+}
+#endif
+
+TEST_CASE("channel can be used again after its output is destroyed during a fade", "[idfxx][pwm][output][hw]") {
+    using namespace std::chrono_literals;
+    deconfigure_all_timers();
+    auto first = timer_0;
+    auto second = timer_1;
+    TEST_ASSERT_TRUE(output::try_install_fade_service().has_value());
+    // A paused timer does not advance the fade.
+    for (bool paused : {false, true}) {
+        TEST_ASSERT_TRUE(first.try_configure(5000_Hz, 13).has_value());
+        {
+            auto out = try_start(idfxx::gpio_18, first, channel::ch_0);
+            TEST_ASSERT_TRUE(out.has_value());
+            TEST_ASSERT_TRUE(out->try_fade_to(1.0f, 500ms).has_value());
+            // The driver rejects this fade, and the first one goes on.
+            TEST_ASSERT_FALSE(out->try_fade_with_step(100, 0, 1).has_value());
+            if (paused) {
+                TEST_ASSERT_TRUE(first.try_pause().has_value());
+            }
+        }
+        TEST_ASSERT_TRUE(first.try_deconfigure().has_value());
+        TEST_ASSERT_TRUE(second.try_configure(5000_Hz, 13).has_value());
+        // This blocks forever if the driver still waits for the fade.
+        TEST_ASSERT_TRUE(try_start(idfxx::gpio_18, second, channel::ch_0).has_value());
+        TEST_ASSERT_TRUE(second.try_deconfigure().has_value());
+    }
+    output::uninstall_fade_service();
+    deconfigure_all_timers();
+}
+
+#if SOC_LEDC_GAMMA_CURVE_FADE_SUPPORTED
+TEST_CASE("output try_multi_fade with an out-of-range step returns error", "[idfxx][pwm][output]") {
+    auto tmr = timer_0;
+    TEST_ASSERT_TRUE(tmr.try_configure(5000_Hz, 13).has_value());
+    auto out = try_start(idfxx::gpio_18, tmr, channel::ch_0);
+    TEST_ASSERT_TRUE(out.has_value());
+    const fade_param steps[] = {{.increasing = true, .cycle_num = 1, .scale = 1, .step_num = 1024}};
+    assert_error(idfxx::errc::invalid_arg, out->try_multi_fade(0, steps));
+}
+
+TEST_CASE("filled multi-fade steps reach the end duty", "[idfxx][pwm][output][hw]") {
+    using namespace std::chrono_literals;
+    auto tmr = timer_0;
+    TEST_ASSERT_TRUE(tmr.try_configure(5000_Hz, 13).has_value());
+    auto out = try_start(idfxx::gpio_18, tmr, channel::ch_0);
+    TEST_ASSERT_TRUE(out.has_value());
+
+    // 8000 ticks in 300 cycles is not a whole number of ticks per cycle.
+    auto steps = out->try_fill_multi_fade_params(0, 8000, 1, 60ms, [](uint32_t duty) { return duty; });
+    TEST_ASSERT_TRUE(steps.has_value());
+    uint32_t duty = 0;
+    for (const auto& step : *steps) {
+        TEST_ASSERT_TRUE(step.step_num > 0);
+        duty += step.scale * step.step_num;
+    }
+    TEST_ASSERT_EQUAL(8000u, duty);
+}
+
+TEST_CASE("output duty after a multi-fade is the final duty", "[idfxx][pwm][output][hw]") {
+    auto tmr = timer_0;
+    TEST_ASSERT_TRUE(tmr.try_configure(5000_Hz, 13).has_value());
+    auto out = try_start(idfxx::gpio_18, tmr, channel::ch_0);
+    TEST_ASSERT_TRUE(out.has_value());
+    TEST_ASSERT_TRUE(output::try_install_fade_service().has_value());
+
+    const fade_param steps[] = {
+        {.increasing = true, .cycle_num = 1, .scale = 10, .step_num = 100},
+        {.increasing = false, .cycle_num = 1, .scale = 5, .step_num = 40},
+    };
+    auto faded = out->try_multi_fade(0, steps, fade_mode::wait_done);
+    output::uninstall_fade_service();
+
+    TEST_ASSERT_TRUE(faded.has_value());
+    TEST_ASSERT_EQUAL(800u, out->duty_ticks());
+}
+#endif
 
 // =============================================================================
 // to_string tests
