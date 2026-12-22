@@ -119,8 +119,17 @@ read_exactly(idfxx::detail::byte_source_ref source, std::span<uint8_t> into) {
     return {};
 }
 
+// Packs the even-numbered bits into a byte, in the same order.
+[[nodiscard]] constexpr uint8_t even_bits(uint32_t bits) noexcept {
+    bits &= 0x5555;
+    bits = (bits | (bits >> 1)) & 0x3333;
+    bits = (bits | (bits >> 2)) & 0x0F0F;
+    return static_cast<uint8_t>(bits | (bits >> 4));
+}
+
 // A gray4 band keeps its levels in two planes. The input's code 0 is the darkest and a level's 0 is
-// white, so a level is 3 - code. Padding bits stay white.
+// white, so a level is the inverse of its code. Two bytes of the input hold the pixels of one byte
+// of each plane. Padding bits stay white.
 [[nodiscard]] result<void> read_band(
     gray4_framebuffer& band,
     size_t rows,
@@ -128,26 +137,23 @@ read_exactly(idfxx::detail::byte_source_ref source, std::span<uint8_t> into) {
     std::span<uint8_t> packed_row
 ) {
     const size_t stride = band.stride_bytes();
-    const size_t width = band.width();
+    const auto last_mask = static_cast<uint8_t>(0xFF << (stride * 8 - band.width()));
     for (size_t y = 0; y < rows; ++y) {
         if (auto r = read_exactly(source, packed_row); !r) {
             return r;
         }
         const auto plane0 = band.plane(0).subspan(y * stride, stride);
         const auto plane1 = band.plane(1).subspan(y * stride, stride);
-        std::ranges::fill(plane0, uint8_t{0});
-        std::ranges::fill(plane1, uint8_t{0});
-        for (size_t x = 0; x < width; ++x) {
-            const auto code = static_cast<uint8_t>((packed_row[x / 4] >> (6 - 2 * (x % 4))) & 0x03);
-            const auto level = static_cast<uint8_t>(3 - code);
-            const auto mask = static_cast<uint8_t>(0x80u >> (x % 8));
-            if ((level & 0x01) != 0) {
-                plane0[x / 8] |= mask;
-            }
-            if ((level & 0x02) != 0) {
-                plane1[x / 8] |= mask;
-            }
+        for (size_t i = 0; i < stride; ++i) {
+            // The input has no second byte if the last 4 pixels are padding.
+            const uint32_t left = packed_row[2 * i];
+            const uint32_t right = 2 * i + 1 < packed_row.size() ? packed_row[2 * i + 1] : 0;
+            const uint32_t levels = ~((left << 8) | right);
+            plane0[i] = even_bits(levels);
+            plane1[i] = even_bits(levels >> 1);
         }
+        plane0.back() &= last_mask;
+        plane1.back() &= last_mask;
     }
     return {};
 }
