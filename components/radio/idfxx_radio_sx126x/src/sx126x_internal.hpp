@@ -26,6 +26,7 @@
 #include <optional>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 namespace idfxx::radio::sx126x_internal {
 
@@ -244,6 +245,14 @@ inline constexpr bool idfxx::enable_flags_operators<idfxx::radio::sx126x_interna
 
 namespace idfxx::radio::sx126x_internal {
 
+/// The IRQs that one read found, and the packet that they delivered.
+struct handled_irqs {
+    uint16_t mask = 0;
+    uint16_t on_dio1 = 0;              ///< The IRQs that raised DIO1 when the chip recorded `mask`.
+    std::optional<rx_info> received{}; ///< Empty if no packet was read, or if its CRC failed.
+    std::error_code drain_error{};     ///< Set if a received packet could not be read.
+};
+
 /// Completion latch for one async data-path operation (transmit, single-shot
 /// receive, or channel scan). It is heap-allocated per operation. The driver
 /// state holds it while the operation is in flight, and every future given to
@@ -307,10 +316,36 @@ struct sx126x::state {
     // waits for it: it only tries to take it.
     std::mutex mode_mu;
 
+    // Held by the worker from its read of the IRQs until it has handled them,
+    // but not while it posts their events. A post can wait for the task that
+    // waits for this mutex. Taken after `mode_mu` and before `mu`.
+    std::mutex service_mu;
+
+    // Whether the worker leaves the chip alone, so that a received packet
+    // stays pending in the chip with DIO1 high. Set under `service_mu` by
+    // sx126x_stop_servicing(). Cleared by resume_servicing().
+    std::atomic<bool> leave_pending{false};
+
+    // Whether the chip raises DIO1 only for rx_done, as in a leave_pending
+    // listen, rather than for the IRQs in dio1_mask(). Written under `mode_mu`.
+    // The start of an operation reads it without the mutex.
+    std::atomic<bool> dio1_rx_done_only{false};
+
+    // IRQs that a caller's task handled and whose events the worker has not
+    // posted yet, oldest first. sx126x_defer_irq_events() adds them. Guarded by
+    // `mu`.
+    static constexpr size_t max_deferred = 4;
+    std::vector<sx126x_internal::handled_irqs> deferred;
+
     /// Makes DIO1 a digital input. A wake from sleep can leave the pad routed
     /// to the RTC controller, and held. Its level and edges then do not reach
     /// the digital GPIO.
     [[nodiscard]] result<void> route_dio1();
+
+    /// Lets the worker service the chip again after sx126x_stop_servicing().
+    /// No-op if servicing has not stopped. Notifies the worker, because an IRQ
+    /// that is already on DIO1 raises no new edge.
+    void resume_servicing();
 
     // Read lock-free by current_mode(). Written under `mu` with driver_state.
     std::atomic<chip_mode> mode{chip_mode::stdby};
@@ -333,6 +368,12 @@ struct sx126x::state {
     [[nodiscard]] uint16_t dio1_mask() const noexcept {
         return cfg.dio1_mask ? idfxx::to_underlying(*cfg.dio1_mask)
                              : sx126x_internal::default_irq_mask;
+    }
+
+    /// IRQs that raise DIO1 now: only rx_done in a leave_pending listen, and
+    /// otherwise the IRQs in dio1_mask().
+    [[nodiscard]] uint16_t routed_dio1_mask() const noexcept {
+        return dio1_rx_done_only ? sx126x_internal::irq_bit_rx_done : dio1_mask();
     }
 
     // Time of the latest DIO1 rising edge since the IRQs on DIO1 were last
@@ -540,5 +581,19 @@ struct sx126x::state {
 // holds or releases them. Defined once in sx126x.cpp. No-op on unconnected
 // pins.
 void sx126x_set_rf_switch(sx126x::state& s, chip_mode mode) noexcept;
+
+// Stops the worker's servicing of the chip, until state::resume_servicing().
+// Waits for the worker to handle the IRQs that it has read, then handles the
+// IRQs that are still set. Requires the chip in standby, and `mode_mu` held.
+// The caller passes `handled` to sx126x_defer_irq_events(), also when the call
+// fails. When it fails, servicing has stopped, and the caller resumes it.
+// Defined in sx126x_isr.cpp.
+[[nodiscard]] result<void>
+sx126x_stop_servicing(sx126x::state& s, sx126x_internal::handled_irqs& handled);
+
+// Lets the worker post the events for IRQs that the caller's task has handled.
+// A post waits while the event queue is full, and the caller can be the task
+// that empties the queue. Call it without `mu` held. Defined in sx126x_isr.cpp.
+void sx126x_defer_irq_events(sx126x::state& s, const sx126x_internal::handled_irqs& handled);
 
 } // namespace idfxx::radio
