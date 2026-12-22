@@ -555,6 +555,23 @@ TEST_CASE("master_device::make with zero scl_speed fails", "[idfxx][i2c][master_
     TEST_ASSERT_TRUE_MESSAGE(ec == idfxx::errc::invalid_arg, ec.message().c_str());
 }
 
+TEST_CASE("master_device::make with an scl_speed that does not fit in 32 bits fails", "[idfxx][i2c][master_device]") {
+    bool bus_created = false;
+    std::error_code ec;
+    {
+        auto& bus_result = make_test_bus();
+        if (bus_result.has_value()) {
+            bus_created = true;
+            // Without the check, the driver receives 100 kHz
+            ec = error_of(master_device::make(*bus_result, 0x50, {
+                .scl_speed = quanta::frequency::hertz((int64_t{1} << 32) + 100'000),
+            }));
+        }
+    }
+    TEST_ASSERT_TRUE_MESSAGE(bus_created, "Failed to create I2C bus");
+    TEST_ASSERT_TRUE_MESSAGE(ec == idfxx::errc::invalid_arg, ec.message().c_str());
+}
+
 TEST_CASE("master_device::make with zero scl_wait fails", "[idfxx][i2c][master_device]") {
     bool bus_created = false;
     std::error_code ec;

@@ -75,6 +75,11 @@ not yet released are under Unreleased.
 - `master_device::config::scl_wait_us` is replaced by `scl_wait`, a
   `std::optional<std::chrono::microseconds>`. A time of 0 or less fails with
   `idfxx::errc::invalid_arg`. In 3.x, only 0 failed.
+- A `master_bus::config::glitch_ignore_cnt` above the target's maximum fails with
+  `idfxx::errc::invalid_arg`. The maximum is 7 on the ESP32 and 15 on other targets. In 3.x, the
+  hardware dropped the bits that did not fit, and the filter was weaker than requested.
+- A bus frequency that is negative, and a bus frequency or `scl_speed` that does not fit in 32 bits,
+  fail with `idfxx::errc::invalid_arg`. In 3.x, they were converted to a different frequency.
 
 ### idfxx_image 1.0.2 → 2.0.0
 

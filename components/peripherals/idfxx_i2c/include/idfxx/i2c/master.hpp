@@ -189,7 +189,7 @@ public:
      *     .sda = idfxx::gpio_21,
      *     .scl = idfxx::gpio_22,
      *     .frequency = 400_kHz,
-     *     .glitch_ignore_cnt = 10,
+     *     .glitch_ignore_cnt = 5,
      *     .enable_internal_pullup = false,
      * });
      * @endcode
@@ -207,7 +207,9 @@ public:
         /// Clock source for LP I2C bus.
         enum lp_clk_source lp_source_clk = lp_clk_source::default_source;
 #endif
-        /// Glitch filter count (0-7). Higher values filter more noise.
+        /// Glitch filter count, in cycles of the I2C module clock. The bus ignores pulses that are
+        /// shorter than this. Higher values filter more noise, and 0 turns the filter off. The
+        /// maximum is 7 on the ESP32 and 15 on other targets.
         uint8_t glitch_ignore_cnt = 7;
         /// Interrupt priority level, or empty for automatic.
         std::optional<idfxx::intr_level> intr_level = {};
@@ -269,8 +271,11 @@ public:
      * @param cfg Bus configuration.
      *
      * @return The new master_bus, or an error.
-     * @retval idfxx::errc::invalid_arg @p cfg has an unconnected SDA or SCL pin or a zero
-     * frequency, or the driver rejected the pins or the interrupt level.
+     * @retval idfxx::errc::invalid_arg @p cfg is invalid. One of these is true:
+     *         - config::sda or config::scl is not connected, or the driver rejected the pins
+     *           or the interrupt level.
+     *         - config::frequency is 0 Hz or less, or does not fit in 32 bits.
+     *         - config::glitch_ignore_cnt is higher than the target's maximum.
      * @retval idfxx::errc::invalid_state @p port is already in use.
      * @retval idfxx::errc::not_supported @p cfg has a setting that the target or port doesn't
      * support, such as config::allow_pd on a target that can't keep the bus powered down during
@@ -680,8 +685,8 @@ public:
      * @param cfg     Device configuration.
      *
      * @return The new master_device, or an error.
-     * @retval idfxx::errc::invalid_arg config::scl_speed is 0 Hz or less, config::scl_wait is 0
-     * or less, or the driver rejected the configuration.
+     * @retval idfxx::errc::invalid_arg config::scl_speed is 0 Hz or less or does not fit in 32
+     * bits, config::scl_wait is 0 or less, or the driver rejected the configuration.
      *
      * @code
      * auto device = idfxx::i2c::master_device::make(bus, 0x3C, {

@@ -21,6 +21,14 @@ const char* TAG = "idfxx::i2c::master_bus";
 
 using namespace idfxx::i2c;
 
+// The largest value that fits the filter's register field. The driver does not check the value, and
+// the register drops the bits that do not fit.
+#if CONFIG_IDF_TARGET_ESP32
+constexpr uint8_t max_glitch_ignore_cnt = 7;
+#else
+constexpr uint8_t max_glitch_ignore_cnt = 15;
+#endif
+
 i2c_clock_source_t to_idf(clk_source src) {
     switch (src) {
 #if SOC_I2C_SUPPORT_APB
@@ -70,8 +78,13 @@ static result<i2c_master_bus_handle_t> make_bus(enum port port, const master_bus
         ESP_LOGD(TAG, "Field 'scl' has an invalid value");
         return error(errc::invalid_arg);
     }
-    if (cfg.frequency->count() == 0) {
+    if (cfg.frequency->count() <= 0 ||
+        cfg.frequency->count() > std::numeric_limits<uint32_t>::max()) {
         ESP_LOGD(TAG, "Field 'frequency' has an invalid value");
+        return error(errc::invalid_arg);
+    }
+    if (cfg.glitch_ignore_cnt > max_glitch_ignore_cnt) {
+        ESP_LOGD(TAG, "Field 'glitch_ignore_cnt' has an invalid value");
         return error(errc::invalid_arg);
     }
 

@@ -162,6 +162,33 @@ TEST_CASE("master_bus::make with config and zero frequency returns error", "[idf
     TEST_ASSERT_EQUAL(std::to_underlying(idfxx::errc::invalid_arg), ec.value());
 }
 
+TEST_CASE("master_bus::make rejects a frequency that is negative or too large", "[idfxx][i2c][master_bus]") {
+    for (auto frequency : {quanta::frequency::hertz{-1}, quanta::frequency::hertz{int64_t{1} << 32}}) {
+        auto ec = error_of(master_bus::make(port::i2c0, TEST_SDA, TEST_SCL, frequency));
+        TEST_ASSERT_TRUE_MESSAGE(ec == idfxx::errc::invalid_arg, ec.message().c_str());
+    }
+}
+
+TEST_CASE("master_bus::make checks the range of glitch_ignore_cnt", "[idfxx][i2c][master_bus]") {
+#if CONFIG_IDF_TARGET_ESP32
+    constexpr uint8_t max = 7;
+#else
+    constexpr uint8_t max = 15;
+#endif
+    auto make_with = [](uint8_t count) {
+        return error_of(master_bus::make(port::i2c0, {
+            .sda = TEST_SDA,
+            .scl = TEST_SCL,
+            .frequency = 100_kHz,
+            .glitch_ignore_cnt = count,
+        }));
+    };
+    auto accepted = make_with(max);
+    TEST_ASSERT_FALSE_MESSAGE(static_cast<bool>(accepted), accepted.message().c_str());
+    auto rejected = make_with(max + 1);
+    TEST_ASSERT_TRUE_MESSAGE(rejected == idfxx::errc::invalid_arg, rejected.message().c_str());
+}
+
 TEST_CASE("master_bus::make with config succeeds", "[idfxx][i2c][master_bus]") {
     bool created = false;
     quanta::frequency::hertz frequency{0};
