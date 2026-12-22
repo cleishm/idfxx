@@ -629,7 +629,9 @@ bool busy_clears_within(const gpio& busy, std::chrono::microseconds limit) {
     while (busy.get_level() == gpio::level::high) {
         auto now = std::chrono::steady_clock::now();
         if (now > deadline) {
-            return false;
+            // Another task can run between the read of BUSY and the deadline
+            // check, so a short pulse can have ended since. Read BUSY again.
+            return busy.get_level() == gpio::level::low;
         }
         if (now - start < spin_limit) {
             idfxx::yield();
