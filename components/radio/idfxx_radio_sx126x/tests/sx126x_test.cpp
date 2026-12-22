@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <driver/gpio.h>
 #include <optional>
 #include <system_error>
 #include <type_traits>
@@ -1104,6 +1105,13 @@ TEST_CASE("sx126x services the chip again after a leave_pending listen", "[idfxx
     idfxx::delay(past_poll);
     TEST_ASSERT_TRUE(radio->current_mode() == chip_mode::stdby);
     lower_dio1();
+}
+
+TEST_CASE("sx126x keeps its output pins driven in light sleep", "[idfxx][radio][sx126x][hw]") {
+    make_warm_radio();
+    gpio_io_config_t cs{};
+    TEST_ASSERT_EQUAL(ESP_OK, gpio_get_io_config(GPIO_NUM_10, &cs));
+    TEST_ASSERT_FALSE(cs.slp_sel);
 }
 
 TEST_CASE("sx126x rejects a duty-cycle window of no length", "[idfxx][radio][sx126x][hw]") {

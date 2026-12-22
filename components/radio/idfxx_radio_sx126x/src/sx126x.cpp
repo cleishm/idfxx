@@ -1175,6 +1175,13 @@ result<sx126x> sx126x::make(spi::master_bus& bus, config cfg) {
     // Allocate state on the heap.
     auto s = std::make_unique<state>(std::move(*dev), std::move(cfg));
 
+    // By default, ESP-IDF turns off every pad in a light sleep on most targets. Keep
+    // the outputs driven. A falling edge on a floating CS would wake a chip that
+    // sleeps, and would end a duty-cycled listen.
+    for (auto pin : {s->cfg.cs.get(), s->cfg.nreset, s->cfg.rxen, s->cfg.txen}) {
+        pin.sleep_sel_disable();
+    }
+
     // BUSY input pin direction (no pull, because the chip drives it).
     if (auto e = s->cfg.busy->try_set_direction(gpio::mode::input); !e) {
         return error(e.error());
