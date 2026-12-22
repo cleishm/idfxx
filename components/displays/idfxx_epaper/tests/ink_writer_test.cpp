@@ -683,6 +683,14 @@ void check_asleep() {
     const auto f = make_frame<Framebuffer>(64, 16);
     test_source frame_source(f.packed);
     TEST_ASSERT_TRUE(try_write_inks(display, frame_source).has_value());
+
+    // A color-mode change that failed is also reported before anything is read.
+    display.color_mode_error = errc::timeout;
+    const auto other = std::same_as<Framebuffer, mono_framebuffer> ? color_mode::gray4 : color_mode::mono;
+    TEST_ASSERT_FALSE(display.try_set_color_mode(other).has_value());
+    test_source unread(f.packed);
+    assert_error(errc::invalid_state, try_write_inks(display, unread));
+    TEST_ASSERT_EQUAL(0, unread.reads);
 }
 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS

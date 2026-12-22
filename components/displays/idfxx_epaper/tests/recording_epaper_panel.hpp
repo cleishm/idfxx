@@ -32,8 +32,9 @@ public:
     )
         : idfxx::epaper::panel(width, height, busy_gpio, busy_level, busy_timeout, reset_gpio) {}
 
-    // Exposes the protected hardware_reset and wait_busy helpers.
+    // Exposes the protected hardware_reset, shut_down and wait_busy helpers.
     using idfxx::epaper::panel::hardware_reset;
+    using idfxx::epaper::panel::shut_down;
     using idfxx::epaper::panel::wait_busy;
 
 #ifdef CONFIG_ESP_EVENT_POST_FROM_ISR
@@ -57,6 +58,10 @@ public:
     size_t sleeps = 0;
     size_t wakes = 0;
     size_t color_mode_changes = 0;
+    size_t finishes = 0;
+    // When set, do_refresh records that an update is outstanding, as a driver
+    // does whose do_finish_refresh must run even if do_refresh fails later.
+    bool update_starts_early = false;
     // Pixel formats reported by do_supports (mono is always supported).
     bool supports_gray4 = true;
     bool supports_color6 = true;
@@ -70,6 +75,12 @@ public:
     // without support), or fail with the given error.
     bool restore_unsupported = false;
     std::optional<idfxx::errc> restore_error;
+    // The errors that the other hooks fail with, after they record the call.
+    std::optional<idfxx::errc> clear_error;
+    std::optional<idfxx::errc> refresh_error;
+    std::optional<idfxx::errc> finish_error;
+    std::optional<idfxx::errc> color_mode_error;
+    std::optional<idfxx::errc> wake_error;
     // do_wait invocations (the base settles before every controller hook
     // and at the end of a blocking refresh), plus the hook count at the
     // time of the last one, for ordering assertions.
@@ -94,6 +105,13 @@ public:
     [[nodiscard]] bool busy() const noexcept { return is_busy(); }
 
 private:
+    [[nodiscard]] static idfxx::result<void> _outcome(const std::optional<idfxx::errc>& failure) {
+        if (failure) {
+            return idfxx::error(*failure);
+        }
+        return {};
+    }
+
     [[nodiscard]] idfxx::result<void>
     do_write(const idfxx::epaper::mono_framebuffer&, size_t row_start, size_t row_end, size_t x, size_t y) override {
         mono_writes.push_back({x, y, row_start, row_end});
@@ -114,7 +132,7 @@ private:
 
     [[nodiscard]] idfxx::result<void> do_clear() override {
         ++clears;
-        return {};
+        return _outcome(clear_error);
     }
 
     [[nodiscard]] idfxx::result<void> do_restore_baseline(const idfxx::epaper::mono_framebuffer& fb) override {
@@ -122,18 +140,23 @@ private:
         if (restore_unsupported) {
             return idfxx::epaper::panel::do_restore_baseline(fb);
         }
-        if (restore_error) {
-            return idfxx::error(*restore_error);
-        }
-        return {};
+        return _outcome(restore_error);
     }
 
     [[nodiscard]] idfxx::result<void> do_refresh(idfxx::epaper::refresh_mode mode) override {
         refreshes.push_back(mode);
+        if (update_starts_early) {
+            update_started();
+        }
         if (busy_driver.is_connected()) {
             busy_driver.set_level(idfxx::gpio::level::high);
         }
-        return {};
+        return _outcome(refresh_error);
+    }
+
+    [[nodiscard]] idfxx::result<void> do_finish_refresh() override {
+        ++finishes;
+        return _outcome(finish_error);
     }
 
     [[nodiscard]] bool do_supports(enum idfxx::epaper::color_mode mode) const noexcept override {
@@ -164,7 +187,7 @@ private:
 
     [[nodiscard]] idfxx::result<void> do_set_color_mode(enum idfxx::epaper::color_mode) override {
         ++color_mode_changes;
-        return {};
+        return _outcome(color_mode_error);
     }
 
     [[nodiscard]] idfxx::result<void> do_sleep() override {
@@ -174,7 +197,7 @@ private:
 
     [[nodiscard]] idfxx::result<void> do_wake() override {
         ++wakes;
-        return {};
+        return _outcome(wake_error);
     }
 
     // With no BUSY line configured, the base default returns success

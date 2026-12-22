@@ -99,6 +99,8 @@ private:
 // kept with all of plane 0 first, as in a framebuffer.
 class capture_panel : public epaper::panel {
 public:
+    bool fail_color_mode = false;
+
     capture_panel(size_t width, size_t height, enum epaper::color_mode mode)
         : epaper::panel(width, height) {
         TEST_ASSERT_TRUE(try_set_color_mode(mode).has_value());
@@ -180,7 +182,12 @@ private:
 
     [[nodiscard]] bool do_supports(enum epaper::border) const noexcept override { return false; }
 
-    [[nodiscard]] result<void> do_set_color_mode(enum epaper::color_mode) override { return {}; }
+    [[nodiscard]] result<void> do_set_color_mode(enum epaper::color_mode) override {
+        if (fail_color_mode) {
+            return error(errc::timeout);
+        }
+        return {};
+    }
 
     [[nodiscard]] result<void> do_sleep() override { return {}; }
 
@@ -1635,6 +1642,21 @@ TEST_CASE("epaper write_image propagates panel and decoder errors", "[epaper_ima
         again.fail_at_row = 30;
         TEST_ASSERT_EQUAL_UINT32(std::to_underlying(errc::timeout), error_value(epaper::try_write_image(fb, *kind.cal, again)));
     }
+}
+
+TEST_CASE("epaper write_image rejects a panel after a failed color-mode change, before decoding", "[epaper_image]") {
+    const auto kind = gray4_panel();
+    auto display = full_size_panel(kind);
+    display.fail_color_mode = true;
+    TEST_ASSERT_FALSE(display.try_set_color_mode(epaper::color_mode::mono).has_value());
+
+    fake_decoder decoder(source());
+    const image::placement where{.target = image::rect{.x = 0, .y = 0, .width = 32, .height = 24}};
+    TEST_ASSERT_EQUAL_UINT32(
+        std::to_underlying(errc::invalid_state), error_value(epaper::try_write_image(display, *kind.cal, decoder, where))
+    );
+    TEST_ASSERT_EQUAL_UINT32(0, decoder.decodes);
+    TEST_ASSERT_EQUAL_UINT32(0, display.writes.size());
 }
 
 TEST_CASE("epaper write_image rejects a panel that is asleep, before decoding", "[epaper_image]") {

@@ -259,7 +259,7 @@ template<typename Framebuffer>
 
 result<void>
 try_write_inks(panel& display, idfxx::detail::byte_source_ref source, const ink_options& options) {
-    if (display.asleep()) {
+    if (!display.usable()) {
         return error(errc::invalid_state);
     }
     switch (display.color_mode()) {

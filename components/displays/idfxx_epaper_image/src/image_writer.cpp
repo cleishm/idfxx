@@ -223,7 +223,7 @@ image_stream::plan(const destination& to, const calibration& cal, const write_op
         if (to.display->width() != cal.width() || to.display->height() != cal.height()) {
             return error(errc::invalid_arg);
         }
-        if (to.display->color_mode() != mode || to.display->asleep()) {
+        if (to.display->color_mode() != mode || !to.display->usable()) {
             return error(errc::invalid_state);
         }
         render.screen_width = to.display->display_width();

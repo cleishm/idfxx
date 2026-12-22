@@ -160,7 +160,7 @@ The decoder is anything that models `idfxx::image::decoder`. The placement (`tar
 | `idfxx::errc::not_found` | `preset` or `try_preset` was given a name that the panel has no preset for. |
 | `idfxx::image::errc::too_large` | `memory_limit` is too small for the band, the conversion and the rendering. Reported before anything is allocated. |
 | `idfxx::errc::invalid_size` | The image is too large to render, or the surface is over 65535 pixels a side. |
-| `idfxx::errc::invalid_state` | The panel's color mode isn't the calibration's, or the panel is asleep. Reported before anything is decoded. |
+| `idfxx::errc::invalid_state` | The panel's color mode isn't the calibration's, or the panel is not `usable()`, for example because it is asleep. Reported before anything is decoded. |
 | Decoder, placement or panel error | Returned unchanged: the decoder's error (such as `jpeg::errc::truncated`), the placement's (such as `invalid_arg` for a crop outside the image), or the panel's. |
 
 Running out of memory is not an error code: as everywhere in idfxx, `std::bad_alloc` is thrown when

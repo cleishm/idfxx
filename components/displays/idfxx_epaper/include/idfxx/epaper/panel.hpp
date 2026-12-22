@@ -51,6 +51,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 
 /**
@@ -223,12 +224,25 @@ public:
      * @brief Returns whether the panel is in deep sleep.
      *
      * True after a successful @ref sleep and until the next successful
-     * @ref wake. While asleep, writes and refreshes report
+     * @ref wake. Also true after a @ref wake that failed after it reset an
+     * awake panel. While asleep, writes and refreshes report
      * `errc::invalid_state`.
      *
      * @return true if the panel is in deep sleep.
      */
     [[nodiscard]] bool asleep() const noexcept { return _asleep; }
+
+    /**
+     * @brief Returns whether the panel can take writes and refreshes.
+     *
+     * False while the panel is @ref asleep, and after a color-mode change that
+     * failed, until a color-mode change or a @ref wake succeeds. Writes and
+     * refreshes then report `errc::invalid_state`. A refresh that is still
+     * running does not change the result.
+     *
+     * @return true if the panel can take writes and refreshes.
+     */
+    [[nodiscard]] bool usable() const noexcept { return !_asleep && !_mode_change_failed; }
 
     // =========================================================================
     // RAM upload
@@ -616,19 +630,15 @@ public:
      * @retval invalid_state The panel is asleep.
      */
     [[nodiscard]] result<void> try_clear() {
-        if (_asleep) {
+        if (!usable()) {
             return error(errc::invalid_state);
         }
-        if (!do_has_shadow_frame()) {
-            if (auto r = do_wait(std::nullopt); !r) {
-                return r;
-            }
-        }
-        if (auto r = do_clear(); !r) {
+        if (auto r = _prepare_write(); !r) {
             return r;
         }
+        // A clear that fails can leave part of the RAM white.
         _has_baseline = false;
-        return {};
+        return do_clear();
     }
 
     // =========================================================================
@@ -905,6 +915,11 @@ public:
      * baseline: the next refresh is promoted to @ref refresh_mode::full. A
      * no-op if the panel is already in the requested mode.
      *
+     * If the change fails, @ref color_mode() still reports the previous mode,
+     * but the controller can be configured for neither. Writes and refreshes
+     * then report `errc::invalid_state` until a color-mode change or a
+     * @ref wake succeeds.
+     *
      * @param mode The pixel format to operate in.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error on failure, including `errc::invalid_state`
@@ -922,6 +937,11 @@ public:
      * baseline: the next refresh is promoted to @ref refresh_mode::full. A
      * no-op if the panel is already in the requested mode.
      *
+     * If the change fails, @ref color_mode() still reports the previous mode,
+     * but the controller can be configured for neither. Writes and refreshes
+     * then report `errc::invalid_state` until a color-mode change or a
+     * @ref wake succeeds.
+     *
      * @param mode The pixel format to operate in.
      * @return Success, or an error.
      * @retval invalid_state The panel is asleep.
@@ -934,17 +954,20 @@ public:
         if (!supports(mode)) {
             return error(errc::not_supported);
         }
-        if (mode == _color_mode) {
+        if (mode == _color_mode && !_mode_change_failed) {
             return {};
         }
         if (auto r = do_wait(std::nullopt); !r) {
             return r;
         }
+        _has_baseline = false;
         if (auto r = do_set_color_mode(mode); !r) {
+            // The controller can be configured for neither mode.
+            _mode_change_failed = true;
             return r;
         }
         _color_mode = mode;
-        _has_baseline = false;
+        _mode_change_failed = false;
         return {};
     }
 
@@ -1046,14 +1069,21 @@ public:
      * partial-refresh baseline is lost: the next refresh is promoted to
      * @ref refresh_mode::full unless @ref restore_baseline re-establishes it.
      *
-     * If the panel is awake, an outstanding update (see @ref start_refresh)
-     * completes first, so the reset does not interrupt the glass mid-update.
+     * If the panel is awake, an outstanding update (see
+     * @ref start_refresh) completes first, so the reset does not
+     * interrupt the glass mid-update. If the BUSY line does not release
+     * within the driver's configured timeout, the reset follows anyway. This
+     * recovers a controller that hangs. The timeout must therefore be longer
+     * than the slowest refresh of the panel.
+     *
+     * If the wake fails after the reset, the panel counts as asleep, and
+     * only another wake can make it usable. @ref sleep then still puts the
+     * controller into deep sleep.
      *
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error on failure, including `errc::invalid_state`
-     *         if no reset line is configured, and `errc::timeout` if an
-     *         outstanding update or the reset does not release the BUSY line
-     *         in time.
+     *         if no reset line is configured, and `errc::timeout` if the
+     *         BUSY line does not release in time after the reset.
      */
     void wake() { unwrap(try_wake()); }
 #endif
@@ -1071,18 +1101,22 @@ public:
      * @return Success, or an error.
      */
     result<void> try_sleep() {
-        if (_asleep) {
+        if (_asleep && !_wake_failed) {
             return {};
         }
         // Cutting power mid-waveform stresses the glass: let a running
-        // update finish first.
-        if (auto r = do_wait(std::nullopt); !r) {
-            return r;
+        // update finish first. After a wake that failed, no update runs, and
+        // BUSY can be stuck.
+        if (!_wake_failed) {
+            if (auto r = do_wait(std::nullopt); !r) {
+                return r;
+            }
         }
         if (auto r = do_sleep(); !r) {
             return r;
         }
         _asleep = true;
+        _wake_failed = false;
         return {};
     }
 
@@ -1098,25 +1132,41 @@ public:
      *
      * If the panel is awake, an outstanding update (see
      * @ref try_start_refresh) completes first, so the reset does not
-     * interrupt the glass mid-update.
+     * interrupt the glass mid-update. If the BUSY line does not release
+     * within the driver's configured timeout, the reset follows anyway. This
+     * recovers a controller that hangs. The timeout must therefore be longer
+     * than the slowest refresh of the panel.
+     *
+     * If the wake fails after the reset, the panel counts as asleep, and
+     * only another wake can make it usable. @ref try_sleep then still puts the
+     * controller into deep sleep.
      *
      * @return Success, or an error.
      * @retval invalid_state No reset line is configured.
-     * @retval timeout An outstanding update, or the reset, did not release
-     *         the BUSY line in time.
+     * @retval timeout The BUSY line did not release in time after the reset.
      */
     [[nodiscard]] result<void> try_wake() {
         // Resetting mid-waveform stresses the glass: let a running update
-        // finish first.
+        // finish first. If the wait fails, the controller does not respond
+        // correctly, and only the reset can recover it.
         if (!_asleep) {
-            if (auto r = do_wait(std::nullopt); !r) {
-                return r;
-            }
+            std::ignore = do_wait(std::nullopt);
         }
         if (auto r = do_wake(); !r) {
+            if (_reset_gpio.is_connected()) {
+                // The controller was reset but is not initialized. Only
+                // another wake can make it usable. Its drive rails can be up,
+                // so it still needs a sleep.
+                _asleep = true;
+                _wake_failed = true;
+                _update_pending = false;
+            }
             return r;
         }
         _asleep = false;
+        _wake_failed = false;
+        _update_pending = false;
+        _mode_change_failed = false;
         _has_baseline = false;
         return {};
     }
@@ -1191,8 +1241,8 @@ protected:
     // do_clear, do_restore_baseline, do_refresh, do_set_color_mode,
     // do_sleep, and do_wake on an awake panel) is preceded by a do_wait()
     // that completes any update that a previous do_refresh left running.
-    // When do_has_shadow_frame() reports true, do_write and do_clear are
-    // called without that wait.
+    // When do_has_shadow_frame() reports true, do_write and do_clear do not
+    // wait for an update that is still running.
     // =========================================================================
 
     /// Hook for @ref try_write / @ref try_write_rows (monochrome). Uploads
@@ -1269,10 +1319,19 @@ protected:
     /// @ref do_has_shadow_frame reports true, it does not wait before
     /// @ref do_write and @ref do_clear. The BUSY line must
     /// already be asserted on return, so that a @ref try_start_refresh
-    /// future cannot read a stale idle level. A driver with post-update work
-    /// (for example re-arming an old-image plane) defers it to its
-    /// @ref do_wait override.
+    /// future cannot read a stale idle level. A driver with work to do after
+    /// the update (for example, re-arming an old-image plane) does it in
+    /// @ref do_finish_refresh. If that work is also needed when a later step
+    /// of this hook fails, call @ref update_started before that step.
     [[nodiscard]] virtual result<void> do_refresh(refresh_mode mode) = 0;
+
+    /// Hook for the work that is left when an update has finished, such as
+    /// powering off the drive rails. The default @ref do_wait calls it once
+    /// for each update, after BUSY has released. If it fails, the work stays
+    /// outstanding, and the next @ref do_wait calls it again. A reset by
+    /// @ref try_wake discards the update and this work. The default does
+    /// nothing.
+    [[nodiscard]] virtual result<void> do_finish_refresh() { return {}; }
 
     /// Hook for @ref supports. Reports whether the driver can operate in
     /// @p mode, which is never @ref color_mode::mono (always supported).
@@ -1312,7 +1371,9 @@ protected:
 
     /// Hook for @ref try_set_color_mode. Called only for an actual mode
     /// change, to a mode that @ref do_supports accepts (or back to
-    /// @ref color_mode::mono), while the panel is awake. The default returns
+    /// @ref color_mode::mono), while the panel is awake. After a change that
+    /// failed, it can also be called for the mode that @ref color_mode()
+    /// reports. It must then configure the controller again. The default returns
     /// `errc::not_supported`. Drivers that support a mode other than
     /// @ref color_mode::mono override it.
     [[nodiscard]] virtual result<void> do_set_color_mode(enum color_mode mode) {
@@ -1330,11 +1391,18 @@ protected:
     /// and for the completion of @ref try_refresh. A `std::nullopt` timeout
     /// selects the driver's configured default. The default implementation
     /// waits for the BUSY line configured at construction (see @ref wait_busy).
-    /// A driver that defers post-update work from @ref do_refresh overrides
-    /// this to wait for BUSY and then finish that work. If the wait times
-    /// out, the override leaves that work outstanding, to be retried.
+    /// It then calls @ref do_finish_refresh if an update is outstanding.
     [[nodiscard]] virtual result<void> do_wait(std::optional<std::chrono::milliseconds> timeout) {
-        return wait_busy(timeout);
+        if (auto r = wait_busy(timeout); !r) {
+            return r;
+        }
+        if (_update_pending) {
+            if (auto r = do_finish_refresh(); !r) {
+                return r;
+            }
+            _update_pending = false;
+        }
+        return {};
     }
 
     /// Hook that reports whether the driver keeps a shadow frame: a copy of
@@ -1344,13 +1412,33 @@ protected:
     /// controller before it starts the update, and nothing else reads the
     /// shadow frame while the glass updates. When this hook
     /// reports true, the base calls @ref do_write and @ref do_clear without
-    /// first calling @ref do_wait. A write or clear then does not block
-    /// while the glass updates. Work that @ref do_wait finishes after an
-    /// update stays outstanding until the next hook that the base waits
-    /// before, unless the driver finishes it itself (see @ref is_busy). The
-    /// other hooks are still preceded by @ref do_wait. The default reports
-    /// false.
+    /// first waiting for a running update. A write or clear then does not
+    /// block while the glass updates. If an outstanding update has already
+    /// finished, the base still calls @ref do_wait first, so that
+    /// @ref do_finish_refresh does not stay outstanding. The other hooks are
+    /// always preceded by @ref do_wait. The default reports false.
     [[nodiscard]] virtual bool do_has_shadow_frame() const noexcept { return false; }
+
+    /**
+     * @brief Records that an update is outstanding.
+     *
+     * The base records this itself when @ref do_refresh succeeds. Call this
+     * from @ref do_refresh only if @ref do_finish_refresh must also run when
+     * a later step of @ref do_refresh fails.
+     */
+    void update_started() noexcept { _update_pending = true; }
+
+    /**
+     * @brief Puts the controller into deep sleep when the driver is done
+     *        with it.
+     *
+     * An active controller degrades the glass. Call this from the driver's
+     * destructor, and from its move assignment before the panel is replaced.
+     * Do not call it on a moved-from panel. An outstanding update finishes
+     * first, because deep sleep during a waveform also stresses the glass.
+     * Errors are ignored. Does nothing if the controller is in deep sleep.
+     */
+    void shut_down() noexcept;
 
 #ifdef CONFIG_ESP_EVENT_POST_FROM_ISR
     /**
@@ -1460,6 +1548,9 @@ protected:
     hardware_reset(std::chrono::milliseconds pulse = std::chrono::milliseconds{10});
 
 private:
+    // Waits before a write or a clear, if the driver needs it.
+    [[nodiscard]] result<void> _prepare_write();
+
     template<typename FB>
     [[nodiscard]] result<void> _try_write_rows(
         const FB& fb,
@@ -1523,10 +1614,20 @@ private:
     enum color_mode _color_mode = color_mode::mono;
     enum border _border = border::white;
     bool _asleep = false;
+    // Whether a wake failed after the reset, so that the controller can be
+    // active although _asleep is true.
+    bool _wake_failed = false;
     // Whether the controller holds a refreshed image that a partial update
     // can diff against. Set by refreshes and restore_baseline. Cleared by
-    // wake, clears, color-mode changes, and a failed restore_baseline.
+    // wake, clears, color-mode changes, and a failed refresh or
+    // restore_baseline.
     bool _has_baseline = false;
+    // Set by a color-mode change that failed. Cleared by one that succeeds,
+    // and by a wake.
+    bool _mode_change_failed = false;
+    // Whether an update was started and do_finish_refresh has not succeeded
+    // since.
+    bool _update_pending = false;
 };
 
 } // namespace idfxx::epaper

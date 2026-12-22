@@ -335,7 +335,7 @@ if (checked.crc() == read_expected_crc(connection)) {
 
 ### `idfxx::epaper::panel` (abstract)
 
-**Accessors:** `width`, `height`, `color_mode`, `asleep`.
+**Accessors:** `width`, `height`, `color_mode`, `asleep`, `usable`.
 
 **RAM upload:** `write(fb, x = 0, y = 0)` (overloaded for `mono_framebuffer`, `gray4_framebuffer`,
 and `color6_framebuffer`) uploads at a pixel offset.
@@ -370,7 +370,9 @@ and fast refreshes (`border()` reports the current setting). `supports(border)` 
 the driver accepts.
 
 **Power:** `sleep` enters deep sleep (a no-op when already asleep). `wake` hardware-resets and
-re-initializes the controller.
+re-initializes the controller. If an update is still running after the driver's `busy_timeout`,
+`wake` resets the controller anyway, which recovers one that hangs. Set `busy_timeout` longer than
+the slowest refresh. If `wake` fails after the reset, the panel counts as asleep.
 
 Every method has a result-returning `try_*` form. The exception-throwing forms above are inline
 wrappers guarded by `CONFIG_COMPILER_CXX_EXCEPTIONS`.
@@ -420,14 +422,15 @@ The interface uses `idfxx::result<T>` and `idfxx::errc` from `idfxx_core`:
   invalid framebuffer dimensions, or a `restore_baseline` framebuffer that isn't panel-sized.
 - `errc::invalid_state` — writing or refreshing while asleep, writing a framebuffer that doesn't
   match the panel's color mode, restoring a baseline while asleep or outside `color_mode::mono`, or
-  waking a driver with no reset line configured.
+  waking a driver with no reset line configured. Also writing or refreshing after a color-mode
+  change that failed, until a color-mode change or `wake` succeeds.
 - `errc::not_supported` — `fast`/`partial` refresh in gray4 mode, `partial` in color6, a color mode
   the concrete driver doesn't support (`supports` returns false), or another capability it lacks.
 - `errc::timeout` — the panel's BUSY line did not release in time.
 
 `write_inks` checks everything it can before reading any byte from the source:
 
-- `errc::invalid_state` — the panel is asleep.
+- `errc::invalid_state` — the panel is not `usable()`, for example because it is asleep.
 - `errc::invalid_arg` — `band_rows` is zero, the rectangle's size is zero, or the rectangle goes
   past the destination's edge. A frame has a fixed number of bytes, so it is never clipped. The same
   error is returned for a left edge that isn't a multiple of the mode's `x_alignment`, or for a

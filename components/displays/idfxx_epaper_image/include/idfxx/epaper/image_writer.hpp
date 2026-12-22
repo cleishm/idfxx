@@ -646,7 +646,7 @@ template<image::decoder Decoder>
  *         intent is out of range or the placement isn't aligned;
  *         `idfxx::image::errc::too_large` when `memory_limit` is too small;
  *         `errc::invalid_state` when the panel's color mode isn't the calibration's or
- *         the panel is asleep, before anything is decoded; and any error from the
+ *         the panel is not usable, before anything is decoded; and any error from the
  *         decoder, the placement or the panel.
  */
 template<image::decoder Decoder>
@@ -701,7 +701,7 @@ void write_image(
  *         panel's size isn't the calibration's or @p Framebuffer doesn't match the
  *         calibration's color mode; `idfxx::image::errc::too_large` when `memory_limit`
  *         is too small; `errc::invalid_state` when the panel's color mode isn't the
- *         calibration's or the panel is asleep, before anything is decoded; and any
+ *         calibration's or the panel is not usable, before anything is decoded; and any
  *         error from the decoder, the placement or the panel.
  */
 template<typename Framebuffer, image::decoder Decoder, typename Overlay>
@@ -762,7 +762,7 @@ void write_image(panel& display, const calibration& cal, Decoder& decoder, Overl
  *         calibration's color mode or the placement isn't aligned;
  *         `idfxx::image::errc::too_large` when `memory_limit` is too small;
  *         `errc::invalid_state` when the panel's color mode isn't the calibration's or
- *         the panel is asleep, before anything is decoded; and any error from the
+ *         the panel is not usable, before anything is decoded; and any error from the
  *         decoder, the placement or the panel.
  */
 template<typename Framebuffer, image::decoder Decoder, typename Overlay>
@@ -833,7 +833,7 @@ void write_image(
  *         calibration's color mode, `band_rows` is zero, the rendering intent is out
  *         of range or the placement isn't aligned; `idfxx::image::errc::too_large` when
  *         `memory_limit` is too small; `errc::invalid_state` when the panel's color mode
- *         isn't the calibration's or the panel is asleep, before anything is decoded;
+ *         isn't the calibration's or the panel is not usable, before anything is decoded;
  *         and any error from the decoder, the placement or the panel.
  */
 template<typename Framebuffer, image::decoder Decoder, typename Overlay>
@@ -926,7 +926,7 @@ void write_image(
  * @retval idfxx::image::errc::too_large `memory_limit` is too small.
  * @retval idfxx::errc::invalid_size The image is too large to render.
  * @retval idfxx::errc::invalid_state The panel's color mode isn't the calibration's,
- *         or the panel is asleep. Nothing has been decoded.
+ *         or the panel is not usable. Nothing has been decoded.
  * @retval other An error from the decoder, the placement or the panel, unchanged.
  */
 template<image::decoder Decoder>
@@ -967,7 +967,7 @@ template<image::decoder Decoder>
  * @retval idfxx::image::errc::too_large `memory_limit` is too small.
  * @retval idfxx::errc::invalid_size The image is too large to render.
  * @retval idfxx::errc::invalid_state The panel's color mode isn't the calibration's,
- *         or the panel is asleep. Nothing has been decoded.
+ *         or the panel is not usable. Nothing has been decoded.
  * @retval other An error from the decoder, the placement or the panel, unchanged.
  */
 template<typename Framebuffer, image::decoder Decoder, typename Overlay>
@@ -1014,7 +1014,7 @@ try_write_image(panel& display, const calibration& cal, Decoder& decoder, Overla
  * @retval idfxx::image::errc::too_large `memory_limit` is too small.
  * @retval idfxx::errc::invalid_size The image is too large to render.
  * @retval idfxx::errc::invalid_state The panel's color mode isn't the calibration's,
- *         or the panel is asleep. Nothing has been decoded.
+ *         or the panel is not usable. Nothing has been decoded.
  * @retval other An error from the decoder, the placement or the panel, unchanged.
  */
 template<typename Framebuffer, image::decoder Decoder, typename Overlay>
@@ -1065,7 +1065,7 @@ template<typename Framebuffer, image::decoder Decoder, typename Overlay>
  * @retval idfxx::image::errc::too_large `memory_limit` is too small.
  * @retval idfxx::errc::invalid_size The image is too large to render.
  * @retval idfxx::errc::invalid_state The panel's color mode isn't the calibration's,
- *         or the panel is asleep. Nothing has been decoded.
+ *         or the panel is not usable. Nothing has been decoded.
  * @retval other An error from the decoder, the placement or the panel, unchanged.
  */
 template<typename Framebuffer, image::decoder Decoder, typename Overlay>

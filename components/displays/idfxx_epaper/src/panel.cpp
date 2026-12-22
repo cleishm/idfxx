@@ -20,6 +20,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <optional>
+#include <tuple>
 
 namespace idfxx::epaper {
 
@@ -262,6 +263,27 @@ panel::busy_signal_owner::~busy_signal_owner() {
     }
 }
 
+void panel::shut_down() noexcept {
+    if (_asleep && !_wake_failed) {
+        return;
+    }
+    if (_update_pending) {
+        std::ignore = do_wait(std::nullopt);
+    }
+    std::ignore = do_sleep();
+    _asleep = true;
+    _wake_failed = false;
+}
+
+result<void> panel::_prepare_write() {
+    // A driver with a shadow frame does not wait for a running update. If the
+    // update has finished, the wait does not block, and completes it.
+    if (!do_has_shadow_frame() || (_update_pending && !is_busy())) {
+        return do_wait(std::nullopt);
+    }
+    return {};
+}
+
 // Shared body of the write family. The panel must be awake and in the
 // framebuffer's color mode. The destination column must satisfy the
 // framebuffer's packing alignment (a RAM byte boundary for the 1-bpp
@@ -277,7 +299,7 @@ result<void> panel::_try_write_rows(
     size_t x,
     size_t y
 ) {
-    if (_asleep || _color_mode != expected) {
+    if (!usable() || _color_mode != expected) {
         return error(errc::invalid_state);
     }
     if (x % FB::x_alignment != 0 || row_start >= row_end || row_end > fb.height()) {
@@ -288,10 +310,8 @@ result<void> panel::_try_write_rows(
         y > _height - row_end) {
         return error(errc::invalid_arg);
     }
-    if (!do_has_shadow_frame()) {
-        if (auto r = do_wait(std::nullopt); !r) {
-            return r;
-        }
+    if (auto r = _prepare_write(); !r) {
+        return r;
     }
     return do_write(fb, row_start, row_end, x, y);
 }
@@ -339,7 +359,7 @@ result<void> panel::try_write_rows(
 }
 
 result<void> panel::try_restore_baseline(const mono_framebuffer& fb) {
-    if (_asleep || _color_mode != color_mode::mono) {
+    if (!usable() || _color_mode != color_mode::mono) {
         return error(errc::invalid_state);
     }
     if (fb.width() != _width || fb.height() != _height) {
@@ -422,7 +442,7 @@ result<void> panel::_wait_busy(
 }
 
 result<void> panel::_start_refresh(refresh_mode mode) {
-    if (_asleep) {
+    if (!usable()) {
         return error(errc::invalid_state);
     }
     // An unsupported mode is rejected even when it would be promoted below,
@@ -437,9 +457,13 @@ result<void> panel::_start_refresh(refresh_mode mode) {
         return r;
     }
     if (auto r = do_refresh(mode); !r) {
+        // The controller's RAM can already hold an image that is not on the
+        // glass.
+        _has_baseline = false;
         return r;
     }
     _has_baseline = true;
+    _update_pending = true;
     if (_busy_signal.signal) {
         _busy_signal.signal->arm();
     }

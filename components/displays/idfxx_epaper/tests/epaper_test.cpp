@@ -1221,6 +1221,28 @@ TEST_CASE("epaper panel posts refresh_done if the interrupt missed the release o
     TEST_ASSERT_EQUAL(0, counts.timeout.load());
 }
 
+TEST_CASE("epaper panel posts refresh_done with another handler on the BUSY pin", "[idfxx][epaper][hw]") {
+    install_isr_service();
+    auto pin = busy_test_gpio();
+    // The interrupt of the pin is already enabled. If the panel changed the trigger to the idle
+    // level first, the interrupt would run without end.
+    pin.set_intr_type(idfxx::gpio::intr_type::anyedge);
+    auto other = pin.try_isr_handler_add([]() {});
+    TEST_ASSERT_TRUE(other.has_value());
+    idfxx::gpio::unique_isr_handle other_handle{*other};
+    event_counts counts;
+    recording_epaper_panel display(122, 250, pin, 1s);
+    display.busy_driver = pin;
+    TEST_ASSERT_TRUE(display.enable_refresh_events(counts.loop).has_value());
+
+    TEST_ASSERT_TRUE(display.try_start_refresh().has_value());
+    idfxx::delay(20ms);
+    TEST_ASSERT_EQUAL(0, counts.done.load());
+    pin.set_level(idfxx::gpio::level::low);
+    idfxx::delay(50ms);
+    TEST_ASSERT_EQUAL(1, counts.done.load());
+}
+
 TEST_CASE("epaper panel future waits until BUSY releases", "[idfxx][epaper][hw]") {
     install_isr_service();
     auto pin = busy_test_gpio();
@@ -1428,6 +1450,228 @@ TEST_CASE("epaper panel restore_baseline failure invalidates the baseline", "[id
     TEST_ASSERT_TRUE(display.try_restore_baseline(fb).has_value());
     TEST_ASSERT_TRUE(display.try_refresh(refresh_mode::partial).has_value());
     TEST_ASSERT_EQUAL(std::to_underlying(refresh_mode::partial), std::to_underlying(display.refreshes.back()));
+}
+
+TEST_CASE("epaper panel partial refresh is promoted to full after a failed refresh or clear", "[idfxx][epaper]") {
+    recording_epaper_panel display(128, 64);
+    TEST_ASSERT_TRUE(display.try_refresh().has_value());
+
+    display.refresh_error = idfxx::errc::timeout;
+    TEST_ASSERT_FALSE(display.try_refresh().has_value());
+    display.refresh_error.reset();
+    TEST_ASSERT_TRUE(display.try_refresh(refresh_mode::partial).has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(refresh_mode::full), std::to_underlying(display.refreshes.back()));
+
+    display.clear_error = idfxx::errc::timeout;
+    TEST_ASSERT_FALSE(display.try_clear().has_value());
+    TEST_ASSERT_TRUE(display.try_refresh(refresh_mode::partial).has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(refresh_mode::full), std::to_underlying(display.refreshes.back()));
+}
+
+TEST_CASE("epaper panel is unusable after a failed color-mode change", "[idfxx][epaper]") {
+    recording_epaper_panel display(128, 64);
+    auto fb = mono_framebuffer::make(128, 64).value();
+    const auto fail_change = [&] {
+        display.color_mode_error = idfxx::errc::timeout;
+        TEST_ASSERT_FALSE(display.try_set_color_mode(color_mode::gray4).has_value());
+        display.color_mode_error.reset();
+        TEST_ASSERT_EQUAL(std::to_underlying(color_mode::mono), std::to_underlying(display.color_mode()));
+    };
+    const auto check_unusable = [&] {
+        const auto hooks = display.hooks();
+        const auto invalid_state = std::to_underlying(idfxx::errc::invalid_state);
+        auto write = display.try_write(fb);
+        auto clear = display.try_clear();
+        auto restore = display.try_restore_baseline(fb);
+        auto refresh = display.try_refresh();
+        TEST_ASSERT_FALSE(write.has_value() || clear.has_value() || restore.has_value() || refresh.has_value());
+        TEST_ASSERT_EQUAL(invalid_state, write.error().value());
+        TEST_ASSERT_EQUAL(invalid_state, clear.error().value());
+        TEST_ASSERT_EQUAL(invalid_state, restore.error().value());
+        TEST_ASSERT_EQUAL(invalid_state, refresh.error().value());
+        TEST_ASSERT_EQUAL(hooks, display.hooks());
+        TEST_ASSERT_FALSE(display.usable());
+    };
+    TEST_ASSERT_TRUE(display.usable());
+    TEST_ASSERT_TRUE(display.try_refresh().has_value());
+
+    // A change to the mode that the panel still reports configures the controller again.
+    fail_change();
+    check_unusable();
+    TEST_ASSERT_TRUE(display.try_set_color_mode(color_mode::mono).has_value());
+    TEST_ASSERT_EQUAL(2, display.color_mode_changes);
+    TEST_ASSERT_TRUE(display.try_write(fb).has_value());
+    TEST_ASSERT_TRUE(display.try_refresh(refresh_mode::partial).has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(refresh_mode::full), std::to_underlying(display.refreshes.back()));
+
+    // A wake does too, also after a sleep.
+    fail_change();
+    TEST_ASSERT_TRUE(display.try_sleep().has_value());
+    TEST_ASSERT_TRUE(display.try_wake().has_value());
+    TEST_ASSERT_TRUE(display.try_write(fb).has_value());
+    TEST_ASSERT_TRUE(display.try_set_color_mode(color_mode::mono).has_value());
+    TEST_ASSERT_EQUAL(3, display.color_mode_changes);
+}
+
+TEST_CASE("epaper panel counts as asleep after a wake that failed after the reset", "[idfxx][epaper]") {
+    // Without a reset line, the wake changes nothing.
+    recording_epaper_panel no_reset(128, 64);
+    no_reset.wake_error = idfxx::errc::invalid_state;
+    TEST_ASSERT_TRUE(no_reset.try_refresh().has_value());
+    TEST_ASSERT_FALSE(no_reset.try_wake().has_value());
+    TEST_ASSERT_FALSE(no_reset.asleep());
+    TEST_ASSERT_TRUE(no_reset.try_refresh(refresh_mode::partial).has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(refresh_mode::partial), std::to_underlying(no_reset.refreshes.back()));
+
+    // The stub does not drive the reset line.
+    auto reset = idfxx::gpio::make(5).value();
+    recording_epaper_panel display(128, 64, idfxx::gpio::nc(), 1s, idfxx::gpio::level::high, reset);
+    display.wake_error = idfxx::errc::timeout;
+    TEST_ASSERT_TRUE(display.try_refresh().has_value());
+    TEST_ASSERT_FALSE(display.try_wake().has_value());
+    TEST_ASSERT_TRUE(display.asleep());
+    TEST_ASSERT_FALSE(display.usable());
+    TEST_ASSERT_FALSE(display.try_refresh().has_value());
+
+    // The controller can still be active, so a sleep reaches the driver, once.
+    TEST_ASSERT_TRUE(display.try_sleep().has_value());
+    TEST_ASSERT_TRUE(display.try_sleep().has_value());
+    TEST_ASSERT_EQUAL(1, display.sleeps);
+    TEST_ASSERT_FALSE(display.try_wake().has_value());
+    display.shut_down();
+    display.shut_down();
+    TEST_ASSERT_EQUAL(2, display.sleeps);
+
+    display.wake_error.reset();
+    TEST_ASSERT_TRUE(display.try_wake().has_value());
+    TEST_ASSERT_FALSE(display.asleep());
+    TEST_ASSERT_TRUE(display.try_refresh(refresh_mode::partial).has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(refresh_mode::full), std::to_underlying(display.refreshes.back()));
+}
+
+TEST_CASE("epaper panel wake resets a controller that never releases BUSY", "[idfxx][epaper]") {
+    using namespace std::chrono_literals;
+    auto pin = idfxx::gpio::make(4).value();
+    TEST_ASSERT_TRUE(pin.try_set_direction(idfxx::gpio::mode::input_output).has_value());
+    pin.set_level(idfxx::gpio::level::low);
+    // The line reads low, the busy level of this panel.
+    recording_epaper_panel display(128, 64, pin, 100ms, idfxx::gpio::level::low, idfxx::gpio::make(5).value());
+
+    const auto start = std::chrono::steady_clock::now();
+    TEST_ASSERT_TRUE(display.try_wake().has_value());
+    const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
+    TEST_ASSERT_GREATER_OR_EQUAL_INT32(100, static_cast<int32_t>(waited.count()));
+    TEST_ASSERT_EQUAL(1, display.wakes);
+    TEST_ASSERT_TRUE(display.usable());
+
+    // After a wake that failed, a sleep reaches the driver without a wait for the line.
+    display.wake_error = idfxx::errc::timeout;
+    TEST_ASSERT_FALSE(display.try_wake().has_value());
+    const size_t waits = display.waits;
+    TEST_ASSERT_TRUE(display.try_sleep().has_value());
+    TEST_ASSERT_EQUAL(1, display.sleeps);
+    TEST_ASSERT_EQUAL(waits, display.waits);
+}
+
+TEST_CASE("epaper panel finishes each update once, before the next operation", "[idfxx][epaper]") {
+    recording_epaper_panel display(128, 64);
+    auto fb = mono_framebuffer::make(128, 64).value();
+    TEST_ASSERT_TRUE(display.try_write(fb).has_value());
+    TEST_ASSERT_EQUAL(0, display.finishes);
+
+    TEST_ASSERT_TRUE(display.try_refresh().has_value());
+    TEST_ASSERT_EQUAL(1, display.finishes);
+    TEST_ASSERT_TRUE(display.try_start_refresh().has_value());
+    TEST_ASSERT_EQUAL(1, display.finishes);
+    TEST_ASSERT_TRUE(display.try_write(fb).has_value());
+    TEST_ASSERT_TRUE(display.try_write(fb).has_value());
+    TEST_ASSERT_EQUAL(2, display.finishes);
+
+    // Work that fails stays outstanding. The operation does not reach the driver.
+    TEST_ASSERT_TRUE(display.try_start_refresh().has_value());
+    display.finish_error = idfxx::errc::timeout;
+    auto write = display.try_write(fb);
+    TEST_ASSERT_FALSE(write.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(idfxx::errc::timeout), write.error().value());
+    TEST_ASSERT_EQUAL(3, display.mono_writes.size());
+    display.finish_error.reset();
+    TEST_ASSERT_TRUE(display.try_write(fb).has_value());
+    TEST_ASSERT_EQUAL(4, display.finishes);
+    TEST_ASSERT_EQUAL(4, display.mono_writes.size());
+
+    // A wake discards an update that is still outstanding after the wait.
+    TEST_ASSERT_TRUE(display.try_start_refresh().has_value());
+    display.skip_busy_wait = true;
+    TEST_ASSERT_TRUE(display.try_wake().has_value());
+    display.skip_busy_wait = false;
+    TEST_ASSERT_TRUE(display.try_write(fb).has_value());
+    TEST_ASSERT_EQUAL(4, display.finishes);
+}
+
+TEST_CASE("epaper panel finishes a failed refresh only if its update had started", "[idfxx][epaper]") {
+    recording_epaper_panel display(128, 64);
+    display.refresh_error = idfxx::errc::timeout;
+    TEST_ASSERT_FALSE(display.try_refresh().has_value());
+    TEST_ASSERT_TRUE(display.try_clear().has_value());
+    TEST_ASSERT_EQUAL(0, display.finishes);
+
+    display.update_starts_early = true;
+    TEST_ASSERT_FALSE(display.try_refresh().has_value());
+    TEST_ASSERT_EQUAL(0, display.finishes);
+    TEST_ASSERT_TRUE(display.try_clear().has_value());
+    TEST_ASSERT_EQUAL(1, display.finishes);
+}
+
+TEST_CASE("epaper panel with a shadow frame finishes only an update that is done", "[idfxx][epaper]") {
+    using namespace std::chrono_literals;
+    auto pin = idfxx::gpio::make(4).value();
+    TEST_ASSERT_TRUE(pin.try_set_direction(idfxx::gpio::mode::input_output).has_value());
+    pin.set_level(idfxx::gpio::level::low);
+    auto fb = mono_framebuffer::make(128, 64).value();
+
+    // The line reads low, the busy level of this panel. The update is still running.
+    recording_epaper_panel running(128, 64, pin, 100ms, idfxx::gpio::level::low);
+    running.has_shadow_frame = true;
+    running.skip_busy_wait = true;
+    TEST_ASSERT_TRUE(running.try_start_refresh().has_value());
+    running.skip_busy_wait = false;
+    TEST_ASSERT_EQUAL(1, running.waits);
+    TEST_ASSERT_TRUE(running.try_write(fb).has_value());
+    TEST_ASSERT_TRUE(running.try_clear().has_value());
+    TEST_ASSERT_EQUAL(1, running.waits);
+    TEST_ASSERT_EQUAL(0, running.finishes);
+
+    // The line reads idle. The update is done.
+    recording_epaper_panel done(128, 64, pin, 100ms, idfxx::gpio::level::high);
+    done.has_shadow_frame = true;
+    TEST_ASSERT_TRUE(done.try_start_refresh().has_value());
+    TEST_ASSERT_TRUE(done.try_write(fb).has_value());
+    TEST_ASSERT_TRUE(done.try_clear().has_value());
+    TEST_ASSERT_EQUAL(1, done.finishes);
+}
+
+TEST_CASE("epaper panel shut_down finishes the update and puts the panel to sleep once", "[idfxx][epaper]") {
+    recording_epaper_panel display(128, 64);
+    TEST_ASSERT_TRUE(display.try_start_refresh().has_value());
+    display.shut_down();
+    display.shut_down();
+    TEST_ASSERT_EQUAL(1, display.finishes);
+    TEST_ASSERT_EQUAL(1, display.sleeps);
+    TEST_ASSERT_TRUE(display.asleep());
+
+    // Without an update, it does not wait. A controller that never answered can hold BUSY.
+    recording_epaper_panel idle(128, 64);
+    idle.shut_down();
+    TEST_ASSERT_EQUAL(0, idle.waits);
+    TEST_ASSERT_EQUAL(1, idle.sleeps);
+
+    // An error does not keep the panel awake.
+    recording_epaper_panel failing(128, 64);
+    TEST_ASSERT_TRUE(failing.try_start_refresh().has_value());
+    failing.finish_error = idfxx::errc::timeout;
+    failing.shut_down();
+    TEST_ASSERT_EQUAL(1, failing.sleeps);
+    TEST_ASSERT_TRUE(failing.asleep());
 }
 
 TEST_CASE("epaper framebuffers reject a size that overflows", "[idfxx][epaper]") {

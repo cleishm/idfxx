@@ -179,7 +179,7 @@ try_write_inks(panel& display, idfxx::detail::byte_source_ref source, const ink_
  * @param source  The source of the frame. Any bytes after the frame stay unread.
  * @param options The rectangle to fill, by default the whole panel, and the band size.
  * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
- * @throws std::system_error on error: `errc::invalid_state` if the panel is asleep;
+ * @throws std::system_error on error: `errc::invalid_state` if the panel is not usable;
  *         `errc::invalid_arg` if `band_rows` or the rectangle's size is zero, the
  *         rectangle doesn't fit or isn't aligned (see @ref ink_options), or a
  *         six-color band holds an invalid value; `errc::invalid_size` if the stream
@@ -301,7 +301,8 @@ void write_inks(color6_framebuffer& framebuffer, Source& source, const ink_optio
  * @param source  The source of the frame. Any bytes after the frame stay unread.
  * @param options The rectangle to fill, by default the whole panel, and the band size.
  * @return Success, or an error.
- * @retval idfxx::errc::invalid_state The panel is asleep. Nothing has been read.
+ * @retval idfxx::errc::invalid_state The panel is not usable (see @ref panel::usable).
+ *         Nothing has been read.
  * @retval idfxx::errc::invalid_arg `band_rows` or the rectangle's size is zero, or the
  *         rectangle doesn't fit or isn't aligned (see @ref ink_options), and nothing
  *         has been read; or a six-color band holds an invalid value, and no part of
