@@ -155,7 +155,10 @@ public:
     /**
      * @brief Destroys the button.
      *
-     * Stops monitoring and releases resources.
+     * Stops monitoring and releases resources. If the event callback is running,
+     * waits for it to return. The event callback can destroy its own button. In
+     * that case, the destructor does not wait, and the callback and its captures
+     * stay valid until the callback returns.
      */
     ~button();
 

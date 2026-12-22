@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <esp_log.h>
+#include <memory>
 #include <optional>
 #include <utility>
 
@@ -18,13 +19,15 @@ namespace {
 // Gray code validation lookup table
 constexpr uint8_t valid_states[] = {0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 1, 0};
 
+// The timer's callback owns the context. As a result, the context stays valid until a running
+// callback returns, also when the callback destroys the encoder.
 struct encoder_context {
     explicit encoder_context(rotary_encoder::config c)
         : cfg(std::move(c)) {}
 
     rotary_encoder::config cfg;
 
-    // Resources. Destruction order matters (reverse of declaration).
+    // rotary_encoder::_delete() takes the timer out of the context
     std::optional<timer> tmr;
 
     // Gray code decoder state
@@ -82,11 +85,6 @@ void poll_encoder(encoder_context* ctx) {
     invoke_guarded(TAG, "Rotary encoder callback", [&] { (*ctx->cfg.callback)(diff); });
 }
 
-void timer_callback(void* arg) {
-    auto* ctx = static_cast<encoder_context*>(arg);
-    poll_encoder(ctx);
-}
-
 } // namespace
 
 result<rotary_encoder> rotary_encoder::make(config cfg) {
@@ -133,26 +131,30 @@ result<rotary_encoder> rotary_encoder::make(config cfg) {
         }
     }
 
-    auto* ctx = new encoder_context(std::move(cfg));
+    auto owned = std::make_unique<encoder_context>(std::move(cfg));
+    auto* ctx = owned.get();
 
-    auto t = timer::make({.name = "rotary_encoder"}, &timer_callback, ctx);
+    // Use a std::move_only_function callback. Before ESP-IDF 6.1, the timer's destructor does not
+    // wait for a raw callback.
+    auto t = timer::make({.name = "rotary_encoder"}, [owned = std::move(owned)] {
+        poll_encoder(owned.get());
+    });
     if (!t) {
         auto msg = t.error().message();
         ESP_LOGD(TAG, "Failed to create timer: %s", msg.c_str());
-        delete ctx;
         return error(t.error());
     }
     ctx->tmr.emplace(std::move(*t));
+    rotary_encoder encoder(ctx);
 
     auto sr = ctx->tmr->try_start_periodic(ctx->cfg.polling_interval);
     if (!sr) {
         auto msg = sr.error().message();
         ESP_LOGD(TAG, "Failed to start timer: %s", msg.c_str());
-        delete ctx;
         return error(sr.error());
     }
 
-    return rotary_encoder(ctx);
+    return encoder;
 }
 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
@@ -179,11 +181,12 @@ rotary_encoder::~rotary_encoder() {
 }
 
 void rotary_encoder::_delete() noexcept {
-    auto* ctx = static_cast<encoder_context*>(_context);
-    if (ctx) {
-        delete ctx;
+    auto* ctx = static_cast<encoder_context*>(std::exchange(_context, nullptr));
+    if (ctx != nullptr) {
+        // Destroy the timer. This waits for a running callback, unless this is that callback. The
+        // context is deleted with the callback, so do not use it after this.
+        auto tmr = std::move(ctx->tmr);
     }
-    _context = nullptr;
 }
 
 void rotary_encoder::enable_acceleration(uint16_t coeff) {

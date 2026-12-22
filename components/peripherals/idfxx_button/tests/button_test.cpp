@@ -14,6 +14,8 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <memory>
+#include <optional>
 #include <type_traits>
 
 using namespace idfxx;
@@ -248,6 +250,79 @@ TEST_CASE("button in interrupt mode reports nothing for a released pin", "[idfxx
     event_log log;
     record_events_on_low_pin(button::mode::interrupt, gpio::level::high, log);
     TEST_ASSERT_EQUAL(0, log.count.load());
+}
+
+TEST_CASE("button destruction waits for a running callback", "[idfxx][button]") {
+    gpio pin = gpio_4;
+    TEST_ASSERT_TRUE(pin.try_set_direction(gpio::mode::input).has_value());
+    TEST_ASSERT_TRUE(pin.try_set_pull_mode(gpio::pull_mode::pulldown).has_value());
+    vTaskDelay(pdMS_TO_TICKS(10));
+
+    std::atomic<bool> started{false};
+    std::atomic<bool> completed{false};
+    {
+        auto btn = button::make({
+            .pin = pin,
+            .mode = button::mode::poll,
+            .pressed_level = gpio::level::low,
+            .enable_pull = false,
+            .callback =
+                [&](button::event_type) {
+                    started.store(true);
+                    vTaskDelay(pdMS_TO_TICKS(100));
+                    completed.store(true);
+                },
+        });
+        TEST_ASSERT_TRUE(btn.has_value());
+        for (int i = 0; i < 500 && !started.load(); ++i) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+    }
+    bool completed_first = completed.load();
+    // Do not let the callback use the test's variables after they are gone
+    vTaskDelay(pdMS_TO_TICKS(150));
+    TEST_ASSERT_TRUE(started.load());
+    TEST_ASSERT_TRUE(completed_first);
+}
+
+TEST_CASE("button can be destroyed from its own callback", "[idfxx][button]") {
+    install_isr_service();
+    gpio pin = gpio_4;
+    TEST_ASSERT_TRUE(pin.try_set_direction(gpio::mode::input).has_value());
+    TEST_ASSERT_TRUE(pin.try_set_pull_mode(gpio::pull_mode::pulldown).has_value());
+    vTaskDelay(pdMS_TO_TICKS(10));
+
+    for (auto mode : {button::mode::poll, button::mode::interrupt}) {
+        auto count = std::make_shared<std::atomic<int>>(0);
+        std::optional<button> btn;
+        std::atomic<bool> ready{false};
+        auto made = button::make({
+            .pin = pin,
+            .mode = mode,
+            .pressed_level = gpio::level::low,
+            .enable_pull = false,
+            .long_press_time = std::chrono::milliseconds{50},
+            .callback =
+                [&, count](button::event_type) {
+                    // The callback can run before the test has stored the button
+                    while (!ready.load()) {
+                        vTaskDelay(1);
+                    }
+                    btn.reset();
+                    // The captures are still valid
+                    count->fetch_add(1);
+                },
+        });
+        TEST_ASSERT_TRUE(made.has_value());
+        btn.emplace(std::move(*made));
+        ready.store(true);
+        vTaskDelay(pdMS_TO_TICKS(300));
+
+        // The callback is released after it returns, and receives no more events
+        TEST_ASSERT_FALSE(btn.has_value());
+        TEST_ASSERT_EQUAL(1, count->load());
+        TEST_ASSERT_EQUAL(1, count.use_count());
+    }
 }
 
 // QEMU does not read back the level that a pin drives, so this test needs hardware.

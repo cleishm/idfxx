@@ -7,7 +7,14 @@
 #include <idfxx/rotary_encoder>
 #include <unity.h>
 
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+
+#include <atomic>
+#include <memory>
+#include <optional>
 #include <type_traits>
+#include <utility>
 
 using namespace idfxx;
 
@@ -152,6 +159,80 @@ TEST_CASE("rotary_encoder destructor cleanup", "[idfxx][rotary_encoder][hw]") {
         // Encoder goes out of scope here and should be cleaned up
     }
     // If the destructor didn't work properly, we'd likely see issues in subsequent tests
+}
+
+namespace {
+
+// Turns an encoder on gpio_4 and gpio_5 by one full step. The pull resistors set the levels. Nothing
+// must be connected to the pins. QEMU reads a pulled-up pin as low, so this needs hardware.
+void turn_one_step() {
+    auto set_levels = [](bool a, bool b) {
+        auto pull = [](bool high) {
+            return high ? gpio::pull_mode::pullup : gpio::pull_mode::pulldown;
+        };
+        gpio pin_a = gpio_4;
+        gpio pin_b = gpio_5;
+        TEST_ASSERT_TRUE(pin_a.try_set_pull_mode(pull(a)).has_value());
+        TEST_ASSERT_TRUE(pin_b.try_set_pull_mode(pull(b)).has_value());
+        vTaskDelay(pdMS_TO_TICKS(30));
+    };
+    set_levels(true, true);
+    set_levels(true, false);
+    set_levels(false, false);
+    set_levels(false, true);
+    set_levels(true, true);
+}
+
+} // namespace
+
+TEST_CASE("rotary_encoder destruction waits for a running callback", "[idfxx][rotary_encoder][hw]") {
+    std::atomic<bool> started{false};
+    std::atomic<bool> completed{false};
+    {
+        auto encoder = rotary_encoder::make({
+            .pin_a = gpio_4,
+            .pin_b = gpio_5,
+            .encoder_pins_pull_mode = std::nullopt,
+            .callback =
+                [&](int32_t) {
+                    started.store(true);
+                    vTaskDelay(pdMS_TO_TICKS(200));
+                    completed.store(true);
+                },
+        });
+        TEST_ASSERT_TRUE(encoder.has_value());
+        turn_one_step();
+    }
+    bool completed_first = completed.load();
+    // Do not let the callback use the test's variables after they are gone
+    vTaskDelay(pdMS_TO_TICKS(250));
+    TEST_ASSERT_TRUE(started.load());
+    TEST_ASSERT_TRUE(completed_first);
+}
+
+TEST_CASE("rotary_encoder can be destroyed from its own callback", "[idfxx][rotary_encoder][hw]") {
+    auto count = std::make_shared<std::atomic<int>>(0);
+    std::optional<rotary_encoder> encoder;
+    auto made = rotary_encoder::make({
+        .pin_a = gpio_4,
+        .pin_b = gpio_5,
+        .encoder_pins_pull_mode = std::nullopt,
+        .callback =
+            [&encoder, count](int32_t) {
+                encoder.reset();
+                // The captures are still valid
+                count->fetch_add(1);
+            },
+    });
+    TEST_ASSERT_TRUE(made.has_value());
+    encoder.emplace(std::move(*made));
+    turn_one_step();
+    turn_one_step();
+
+    // The callback is released after it returns, and does not run again
+    TEST_ASSERT_FALSE(encoder.has_value());
+    TEST_ASSERT_EQUAL(1, count->load());
+    TEST_ASSERT_EQUAL(1, count.use_count());
 }
 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
