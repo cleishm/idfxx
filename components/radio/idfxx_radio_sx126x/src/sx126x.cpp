@@ -11,6 +11,8 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <driver/gpio.h>
+#include <driver/rtc_io.h>
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <memory>
@@ -457,7 +459,7 @@ result<gpio::unique_isr_handle> setup_dio1_isr(sx126x::state& s) {
         return error(errc::invalid_arg);
     }
     auto dio1 = s.cfg.dio1.get();
-    if (auto e = dio1.try_set_direction(gpio::mode::input); !e) {
+    if (auto e = s.route_dio1(); !e) {
         return error(e.error());
     }
     dio1.set_intr_type(gpio::intr_type::posedge);
@@ -573,6 +575,35 @@ void sx126x_set_rf_switch(sx126x::state& s, chip_mode mode) noexcept {
     };
     drive(s.cfg.rxen, sw.rxen);
     drive(s.cfg.txen, sw.txen);
+}
+
+result<void> sx126x::state::route_dio1() {
+    auto dio1 = cfg.dio1.get();
+#if SOC_RTCIO_PIN_COUNT > 0
+    const auto num = static_cast<gpio_num_t>(dio1.num());
+    if (rtc_gpio_is_valid_gpio(num)) {
+#if SOC_RTCIO_HOLD_SUPPORTED
+        rtc_gpio_hold_dis(num);
+#endif
+        // rtc_gpio_deinit() also disables the pulls of the pad on some targets.
+        // Keep the pulls that the application has set.
+        gpio_io_config_t io{};
+        if (auto e = wrap(gpio_get_io_config(num, &io)); !e) {
+            return e;
+        }
+        if (auto e = wrap(rtc_gpio_deinit(num)); !e) {
+            return e;
+        }
+        const auto pull = io.pu && io.pd ? gpio::pull_mode::pullup_pulldown
+            : io.pu                      ? gpio::pull_mode::pullup
+            : io.pd                      ? gpio::pull_mode::pulldown
+                                         : gpio::pull_mode::floating;
+        if (auto e = dio1.try_set_pull_mode(pull); !e) {
+            return e;
+        }
+    }
+#endif
+    return dio1.try_set_direction(gpio::mode::input);
 }
 
 // =============================================================================

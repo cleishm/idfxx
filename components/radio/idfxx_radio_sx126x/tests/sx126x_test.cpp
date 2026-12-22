@@ -947,3 +947,16 @@ TEST_CASE("sx126x with IRQs that never clear can be destroyed", "[idfxx][radio][
     held_radio().reset();
     lower_dio1();
 }
+
+TEST_CASE("sx126x keeps the pull that is set on DIO1", "[idfxx][radio][sx126x][hw]") {
+    isr_service_guard isr;
+    auto& bus = make_unpopulated_bus();
+    auto cfg = no_chip_config();
+    cfg.warm_start = true;
+    idfxx::gpio dio1 = idfxx::gpio_5;
+    TEST_ASSERT_TRUE(dio1.try_set_pull_mode(idfxx::gpio::pull_mode::pullup).has_value());
+    auto& radio = held_radio().emplace(sx126x::make(bus, cfg));
+    TEST_ASSERT_TRUE(radio.has_value());
+    TEST_ASSERT_TRUE(dio1.get_level() == idfxx::gpio::level::high);
+    lower_dio1();
+}

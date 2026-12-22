@@ -307,6 +307,11 @@ struct sx126x::state {
     // waits for it: it only tries to take it.
     std::mutex mode_mu;
 
+    /// Makes DIO1 a digital input. A wake from sleep can leave the pad routed
+    /// to the RTC controller, and held. Its level and edges then do not reach
+    /// the digital GPIO.
+    [[nodiscard]] result<void> route_dio1();
+
     // Read lock-free by current_mode(). Written under `mu` with driver_state.
     std::atomic<chip_mode> mode{chip_mode::stdby};
     sx126x_internal::driver_activity driver_state = sx126x_internal::driver_activity::idle;
