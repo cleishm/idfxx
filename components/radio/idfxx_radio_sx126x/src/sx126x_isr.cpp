@@ -358,6 +358,11 @@ void sx126x_worker_fn(task::self& self, sx126x::state* sp) {
                 } else if (drained) {
                     post_event(loop, rx_done, *drained);
                 }
+                if (!drained) {
+                    ESP_LOGW(
+                        TAG, "a received packet was lost: %s", drained.error().message().c_str()
+                    );
+                }
             } else if ((mask & s.dio1_mask() &
                         (internal::irq_bit_crc_err | internal::irq_bit_header_err)) != 0) {
                 // CRC or header error without rx_done: post it as an event. A
