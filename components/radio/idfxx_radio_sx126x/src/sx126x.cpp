@@ -1228,9 +1228,12 @@ sx126x::state::~state() {
         return;
     }
     // SetSleep (§13.1.1) is valid only in standby. The chip can still transmit
-    // or receive here, so stop it first.
-    std::ignore = command1(internal::op_set_standby, internal::stdby_rc);
-    std::ignore = command1(internal::op_set_sleep, internal::sleep_warm_start);
+    // or receive here, so stop it first. Do not wake a chip that already sleeps:
+    // it would lose the lower current of a cold sleep.
+    if (mode != chip_mode::sleep || woke_chip) {
+        std::ignore = command1(internal::op_set_standby, internal::stdby_rc);
+        std::ignore = command1(internal::op_set_sleep, internal::sleep_warm_start);
+    }
     // Park the RF switch and release the pins. The driver no longer controls
     // them, so it must not leave them held.
     sx126x_set_rf_switch(*this, chip_mode::sleep);
@@ -1443,6 +1446,9 @@ result<void> sx126x::try_sleep(sleep_mode mode) {
     auto stopped = stop_chip(*_state, internal::stdby_rc);
     uint8_t cfg = mode == sleep_mode::warm ? internal::sleep_warm_start : 0x00;
     auto cmd = _state->command1(internal::op_set_sleep, cfg);
+    // After a failure, the chip can be awake, so the destructor must not skip
+    // its SetSleep.
+    _state->woke_chip = !cmd.has_value();
     // The chip can lose its IRQs in a sleep, without ClearIrqStatus. Forget
     // the DIO1 edge, as a clear does, so that it gives no receive time to a
     // later packet.

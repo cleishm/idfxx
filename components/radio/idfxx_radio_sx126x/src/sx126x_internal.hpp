@@ -332,9 +332,10 @@ struct sx126x::state {
     // The start of an operation reads it without the mutex.
     std::atomic<bool> dio1_rx_done_only{false};
 
-    // Whether wait_busy_waking() has woken the chip since the warm start, or
-    // since the leave_pending listen started. The destructor then checks
-    // whether the chip still listens.
+    // Whether wait_busy_waking() has woken the chip since the warm start, since
+    // the leave_pending listen started, or since the last SetSleep. The
+    // destructor then checks whether the chip still listens, or puts it to
+    // sleep again.
     std::atomic<bool> woke_chip{false};
 
     // IRQs that a caller's task handled and whose events the worker has not

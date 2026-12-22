@@ -1067,6 +1067,24 @@ TEST_CASE("sx126x adopts no packet while it services the chip", "[idfxx][radio][
     TEST_ASSERT_TRUE(sent.has_value());
 }
 
+TEST_CASE("sx126x does not wake a sleeping chip when destroyed", "[idfxx][radio][sx126x][hw]") {
+    isr_service_guard isr;
+    auto& bus = make_unpopulated_bus();
+    auto cfg = no_chip_config();
+    cfg.warm_start = true;
+    auto& radio = held_radio().emplace(sx126x::make(bus, cfg));
+    TEST_ASSERT_TRUE(radio.has_value());
+    TEST_ASSERT_TRUE(radio->try_sleep(sx126x::sleep_mode::cold).has_value());
+
+    // BUSY is high in a chip that sleeps. A command would wait for the BUSY timeout of 100 ms.
+    idfxx::gpio busy = idfxx::gpio_4;
+    TEST_ASSERT_TRUE(busy.try_set_pull_mode(idfxx::gpio::pull_mode::pullup).has_value());
+    const auto start = std::chrono::steady_clock::now();
+    held_radio().reset();
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    TEST_ASSERT_TRUE(elapsed < std::chrono::milliseconds{50});
+}
+
 TEST_CASE("sx126x keeps the pull that is set on DIO1", "[idfxx][radio][sx126x][hw]") {
     isr_service_guard isr;
     auto& bus = make_unpopulated_bus();
