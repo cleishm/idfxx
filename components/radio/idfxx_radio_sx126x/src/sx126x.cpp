@@ -1231,6 +1231,7 @@ sx126x::state::~state() {
     // or receive here, so stop it first. Do not wake a chip that already sleeps:
     // it would lose the lower current of a cold sleep.
     if (mode != chip_mode::sleep || woke_chip) {
+        duty_sleep_us = 0; // as in stop_chip()
         std::ignore = command1(internal::op_set_standby, internal::stdby_rc);
         std::ignore = command1(internal::op_set_sleep, internal::sleep_warm_start);
     }
@@ -1397,6 +1398,12 @@ namespace {
 // stops a transmit, receive or scan that is in progress. Requires `mode_mu`
 // held. The caller resets the driver-side state.
 result<void> stop_chip(sx126x::state& s, uint8_t clock) {
+    {
+        // The duty cycle ends here. Wake the chip at once rather than wait for
+        // its next receive window.
+        std::lock_guard g(s.mu);
+        s.duty_sleep_us = 0;
+    }
     auto cmd = s.command1(internal::op_set_standby, clock);
     if (cmd) {
         // Clear all chip IRQs (ClearIrqStatus, §13.3.4) so that an operation
