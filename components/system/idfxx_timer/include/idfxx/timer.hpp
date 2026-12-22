@@ -28,6 +28,7 @@
 #include <esp_idf_version.h>
 #include <esp_timer.h>
 #include <functional>
+#include <memory>
 #include <string>
 
 namespace idfxx {
@@ -699,7 +700,7 @@ public:
      * @brief Returns the timer name.
      * @return The timer name.
      */
-    [[nodiscard]] const std::string& name() const noexcept { return _name; }
+    [[nodiscard]] const std::string& name() const noexcept;
 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
     /**
@@ -1344,7 +1345,7 @@ private:
     struct context;
     /// @endcond
 
-    timer(esp_timer_handle_t handle, std::string name, context* ctx);
+    timer(esp_timer_handle_t handle, std::unique_ptr<const std::string> name, context* ctx);
 
     void _stop_and_delete() noexcept;
 
@@ -1365,7 +1366,7 @@ private:
     static void trampoline(void* arg);
 
     esp_timer_handle_t _handle = nullptr;
-    std::string _name;
+    std::unique_ptr<const std::string> _name; // null if the timer has no name
     context* _context = nullptr;
 };
 

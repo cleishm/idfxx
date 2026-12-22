@@ -7,8 +7,11 @@
 #include <idfxx/timer>
 #include <unity.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <cstring>
 #include <esp_heap_caps.h>
 #include <esp_idf_version.h>
 #include <esp_rom_sys.h>
@@ -88,6 +91,19 @@ struct slow_callback {
         completed.store(true);
     }
 };
+
+#if CONFIG_ESP_TIMER_PROFILING
+// Whether esp_timer_dump() lists a timer with the given name.
+bool dump_contains(const char* name) {
+    std::array<char, 4096> buffer{};
+    auto* stream = fmemopen(buffer.data(), buffer.size() - 1, "w");
+    TEST_ASSERT_NOT_NULL(stream);
+    auto err = esp_timer_dump(stream);
+    fclose(stream);
+    TEST_ASSERT_EQUAL(ESP_OK, err);
+    return std::strstr(buffer.data(), name) != nullptr;
+}
+#endif
 
 // Detect the ESP-IDF 6.1 additions, which must not exist on earlier versions.
 template<typename T>
@@ -534,6 +550,37 @@ TEST_CASE("timer name returns empty string when unnamed", "[idfxx][timer]") {
     TEST_ASSERT_TRUE(result.has_value());
     TEST_ASSERT_EQUAL_STRING("", result->name().c_str());
 }
+
+TEST_CASE("timer name is kept when the timer is moved", "[idfxx][timer]") {
+    auto result = timer::make({.name = "moved_name"}, []() {});
+    TEST_ASSERT_TRUE(result.has_value());
+
+    timer constructed = std::move(*result);
+    TEST_ASSERT_EQUAL_STRING("moved_name", constructed.name().c_str());
+
+    auto assigned = timer::make({.name = "replaced"}, []() {});
+    TEST_ASSERT_TRUE(assigned.has_value());
+    *assigned = std::move(constructed);
+    TEST_ASSERT_EQUAL_STRING("moved_name", assigned->name().c_str());
+}
+
+#if CONFIG_ESP_TIMER_PROFILING
+TEST_CASE("timer name in esp_timer_dump is valid after a move", "[idfxx][timer]") {
+    auto functional = timer::make({.name = "dump_func"}, []() {});
+    TEST_ASSERT_TRUE(functional.has_value());
+    auto raw = timer::make({.name = "dump_raw"}, [](void*) {}, nullptr);
+    TEST_ASSERT_TRUE(raw.has_value());
+
+    timer moved_functional = std::move(*functional);
+    timer moved_raw = std::move(*raw);
+    // Reuse the storage that the timers were moved from
+    functional = timer::make({.name = "other_1"}, []() {});
+    raw = timer::make({.name = "other_2"}, [](void*) {}, nullptr);
+
+    TEST_ASSERT_TRUE(dump_contains("dump_func"));
+    TEST_ASSERT_TRUE(dump_contains("dump_raw"));
+}
+#endif
 
 // =============================================================================
 // Static factory+start method tests
@@ -1107,6 +1154,10 @@ TEST_CASE("timer can be destroyed from its own callback", "[idfxx][timer]") {
 
     TEST_ASSERT_TRUE(t->try_start_periodic(10ms).has_value());
     wait_for(destroyed);
+#if CONFIG_ESP_TIMER_PROFILING
+    // ESP-IDF keeps the timer until the callback returns
+    bool listed = dump_contains("func_self_destroyed");
+#endif
     finish.store(true);
     idfxx::delay(100ms);
     TEST_ASSERT_TRUE(destroyed.load());
@@ -1114,6 +1165,10 @@ TEST_CASE("timer can be destroyed from its own callback", "[idfxx][timer]") {
     // The callback is released after it returns, and does not run again
     TEST_ASSERT_EQUAL(1, count->load());
     TEST_ASSERT_EQUAL(1, count.use_count());
+#if CONFIG_ESP_TIMER_PROFILING
+    TEST_ASSERT_TRUE(listed);
+    TEST_ASSERT_FALSE(dump_contains("func_self_destroyed"));
+#endif
 }
 
 TEST_CASE("timer can be destroyed from the callback of another timer", "[idfxx][timer]") {
@@ -1248,10 +1303,18 @@ TEST_CASE("timer with a raw callback can be destroyed from its own callback", "[
     state.t.emplace(std::move(*result));
     TEST_ASSERT_TRUE(state.t->try_start_periodic(10ms).has_value());
     wait_for(state.destroyed);
+#if CONFIG_ESP_TIMER_PROFILING
+    // ESP-IDF keeps the timer until the callback returns
+    bool listed = dump_contains("raw_self_destroyed");
+#endif
     state.finish.store(true);
     idfxx::delay(100ms);
     TEST_ASSERT_TRUE(state.destroyed.load());
     TEST_ASSERT_EQUAL(1, state.count.load());
+#if CONFIG_ESP_TIMER_PROFILING
+    TEST_ASSERT_TRUE(listed);
+    TEST_ASSERT_FALSE(dump_contains("raw_self_destroyed"));
+#endif
 }
 
 namespace {
@@ -1274,6 +1337,23 @@ struct rearming_state {
 };
 
 } // namespace
+
+#if CONFIG_ESP_TIMER_PROFILING
+TEST_CASE("timer destruction deletes a timer that its callback started again", "[idfxx][timer]") {
+    rearming_state state{.rearm_us = 60'000'000};
+    {
+        auto result =
+            timer::make({.name = "rearm_func"}, [&]() { rearming_state::callback(&state); });
+        TEST_ASSERT_TRUE(result.has_value());
+        state.handle = result->idf_handle();
+        TEST_ASSERT_TRUE(result->try_start_once(1ms).has_value());
+        wait_for(state.started);
+    }
+    idfxx::delay(50ms);
+    TEST_ASSERT_EQUAL(1, state.count.load());
+    TEST_ASSERT_FALSE(dump_contains("rearm_func"));
+}
+#endif
 
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)
 TEST_CASE("timer destruction stops a raw callback that starts its timer again", "[idfxx][timer]") {

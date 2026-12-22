@@ -10,7 +10,10 @@
 #include <freertos/semphr.h>
 #include <freertos/task.h>
 #include <memory>
+#include <new>
 #include <string>
+#include <string_view>
+#include <tuple>
 #include <utility>
 
 #if CONFIG_ESP_TIMER_IN_IRAM
@@ -20,8 +23,57 @@
 #endif
 
 namespace {
+
 const char* TAG = "idfxx::timer";
+
+// ESP-IDF does not copy the name of a timer. It keeps the pointer if CONFIG_ESP_TIMER_PROFILING is
+// enabled. The name is allocated separately, so that its address stays the same when the
+// idfxx::timer is moved.
+std::unique_ptr<const std::string> allocate_name(std::string_view name) {
+    return name.empty() ? nullptr : std::make_unique<const std::string>(name);
 }
+
+const char* name_or_null(const std::unique_ptr<const std::string>& name) {
+    return name ? name->c_str() : nullptr;
+}
+
+// Frees the name of a timer that was passed to esp_timer_delete(). ESP-IDF frees the timer later,
+// on the esp_timer task. If CONFIG_ESP_TIMER_PROFILING is enabled, esp_timer_dump() can read the
+// name until then.
+void release_name(std::unique_ptr<const std::string> name) noexcept {
+#if CONFIG_ESP_TIMER_PROFILING
+    if (name == nullptr) {
+        return;
+    }
+    // The esp_timer task handles its events in the order of their times. Free the name from a timer
+    // that expires now, because the deletion was due earlier.
+    struct release {
+        std::unique_ptr<const std::string> name;
+        esp_timer_handle_t handle = nullptr;
+    };
+    std::unique_ptr<release> ctx{new (std::nothrow) release{}};
+    esp_timer_create_args_t args{
+        .callback =
+            [](void* arg) {
+                std::unique_ptr<release> ctx{static_cast<release*>(arg)};
+                esp_timer_delete(ctx->handle);
+            },
+        .arg = ctx.get(),
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = nullptr,
+        .skip_unhandled_events = false,
+    };
+    if (ctx != nullptr && esp_timer_create(&args, &ctx->handle) == ESP_OK) {
+        ctx->name = std::move(name);
+        esp_timer_start_once(ctx.release()->handle, 0);
+        return;
+    }
+    // Out of memory. Leak the name, because ESP-IDF can still read it.
+    std::ignore = name.release();
+#endif
+}
+
+} // namespace
 
 namespace idfxx {
 
@@ -34,6 +86,7 @@ struct timer::context {
     // Guards callback and retired. The trampoline holds it while the callback runs.
     SemaphoreHandle_t mutex = xSemaphoreCreateMutexStatic(&mutex_storage);
     esp_timer_handle_t handle = nullptr;
+    std::unique_ptr<const std::string> name; // set when retired, ESP-IDF can still use it
     bool retired = false; // the timer is destroyed, and the trampoline must clean up
 
     ~context() { vSemaphoreDelete(mutex); }
@@ -55,6 +108,7 @@ void timer::trampoline(void* arg) {
         // the timer, so that there is no later call.
         esp_timer_stop(ctx->handle);
         esp_timer_delete(ctx->handle);
+        release_name(std::move(ctx->name));
         delete ctx;
     }
 }
@@ -66,7 +120,7 @@ result<timer> timer::make(const config& cfg, std::move_only_function<void()> cal
     }
 #endif
 
-    std::string name{cfg.name};
+    auto name = allocate_name(cfg.name);
     auto ctx = std::make_unique<context>();
     ctx->callback = std::move(callback);
 
@@ -74,7 +128,7 @@ result<timer> timer::make(const config& cfg, std::move_only_function<void()> cal
         .callback = &trampoline,
         .arg = ctx.get(),
         .dispatch_method = static_cast<esp_timer_dispatch_t>(cfg.dispatch),
-        .name = name.empty() ? nullptr : name.c_str(),
+        .name = name_or_null(name),
         .skip_unhandled_events = cfg.skip_unhandled_events,
     };
 
@@ -89,13 +143,13 @@ result<timer> timer::make(const config& cfg, std::move_only_function<void()> cal
 }
 
 result<timer> timer::make(const config& cfg, void (*callback)(void*), void* arg) {
-    std::string name{cfg.name};
+    auto name = allocate_name(cfg.name);
 
     esp_timer_create_args_t args{
         .callback = callback,
         .arg = arg,
         .dispatch_method = static_cast<esp_timer_dispatch_t>(cfg.dispatch),
-        .name = name.empty() ? nullptr : name.c_str(),
+        .name = name_or_null(name),
         .skip_unhandled_events = cfg.skip_unhandled_events,
     };
 
@@ -116,7 +170,7 @@ timer::timer(const config& cfg, void (*callback)(void*), void* arg)
     : timer(unwrap(make(cfg, callback, arg))) {}
 #endif
 
-timer::timer(esp_timer_handle_t handle, std::string name, context* ctx)
+timer::timer(esp_timer_handle_t handle, std::unique_ptr<const std::string> name, context* ctx)
     : _handle(handle)
     , _name(std::move(name))
     , _context(ctx) {}
@@ -141,6 +195,11 @@ timer::~timer() {
     _stop_and_delete();
 }
 
+const std::string& timer::name() const noexcept {
+    static const std::string unnamed;
+    return _name ? *_name : unnamed;
+}
+
 void timer::_stop_and_delete() noexcept {
     auto handle = std::exchange(_handle, nullptr);
     auto* ctx = std::exchange(_context, nullptr);
@@ -163,6 +222,7 @@ void timer::_stop_and_delete() noexcept {
             esp_timer_stop(handle);
         } while (esp_timer_delete(handle) == ESP_ERR_INVALID_STATE);
 #endif
+        release_name(std::move(_name));
         return;
     }
 
@@ -170,6 +230,7 @@ void timer::_stop_and_delete() noexcept {
 
     if (xSemaphoreGetMutexHolder(ctx->mutex) == xTaskGetCurrentTaskHandle()) {
         // The callback is destroying its own timer. The trampoline cleans up when it returns.
+        ctx->name = std::move(_name);
         ctx->retired = true;
         return;
     }
@@ -187,6 +248,7 @@ void timer::_stop_and_delete() noexcept {
     // The captures are destroyed when this function returns, after the mutex is released. A
     // trampoline that waits for the mutex blocks the callbacks of all other timers.
     auto callback = std::exchange(ctx->callback, nullptr);
+    ctx->name = std::move(_name);
     ctx->retired = true;
     esp_timer_stop(handle);
     esp_timer_start_once(handle, 0);

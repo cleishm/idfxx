@@ -26,6 +26,9 @@ CONFIG_UNITY_ENABLE_FLOAT=y
 CONFIG_UNITY_ENABLE_DOUBLE=y
 CONFIG_UNITY_ENABLE_FIXTURE=y
 
+# Make esp_timer keep the names of timers, so that the tests can check them with esp_timer_dump()
+CONFIG_ESP_TIMER_PROFILING=y
+
 # Reduce logs for cleaner test output
 CONFIG_LOG_DEFAULT_LEVEL_INFO=y
 
