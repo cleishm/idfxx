@@ -130,7 +130,8 @@ Timer and output operations return `idfxx::result<T>` or throw `std::system_erro
 
 - `invalid_arg` — Invalid frequency, duty resolution, GPIO, or duty value
 - `invalid_state` — Timer not configured, a timer needs a different clock source than the timers
-  that are already configured, or an output no longer drives its channel
+  that are already configured, the resolution of a timer with an active output changes, or an output
+  no longer drives its channel
 - `fail` — Requested frequency cannot be achieved, or a fade operation was called before the fade
   service was installed
 
@@ -140,6 +141,11 @@ Timer and output operations return `idfxx::result<T>` or throw `std::system_erro
   timer
 - **Timer persistence**: Timers are fixed hardware. Their configuration persists even after the
   timer object goes out of scope. Call `deconfigure()` to remove it
+- **The resolution is fixed while an output is active**: To change the resolution of a timer,
+  destroy all outputs that use it or stop them with the free function `stop(channel)`. Then
+  configure the timer, and start the outputs again. The method `output::stop()` leaves the output
+  active. The frequency and the clock source can change while outputs are active. The outputs keep
+  their duty cycle
 - **Low-speed timers share one clock**: On most targets, every timer must use the same clock source.
   On the ESP32 and ESP32-S2, `apb` and `ref_tick` can also be used together. The default,
   `clk_source::auto_select`, selects a source that works with the timers that are already

@@ -336,6 +336,18 @@ struct configure_result {
     uint32_t duty_ticks;
 };
 
+// Returns true if an active channel uses the timer. Requires config_mutex to be locked, so that no
+// output can start on the timer after the check.
+bool has_active_output(ledc_mode_t mode, unsigned int num) {
+    for (auto& state : channels[mode]) {
+        std::scoped_lock ch_lock(state.mutex);
+        if (state.active && state.ledc_timer == static_cast<ledc_timer_t>(num)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 #if !SOC_LEDC_SUPPORT_FADE_STOP
 // Waits until the fade that was started on the channel ends. A fade does not advance while its
 // timer is paused, so the timer runs during the wait. Requires config_mutex and the channel_state
@@ -360,12 +372,9 @@ void wait_for_fade(ledc_mode_t mode, ledc_channel_t ch, channel_state& state) {
 // Removes the configuration of a configured timer. Requires config_mutex to be locked.
 idfxx::result<void> deconfigure_timer(ledc_mode_t mode, unsigned int num) {
     const auto ledc_timer = static_cast<ledc_timer_t>(num);
-    for (auto& state : channels[mode]) {
-        std::scoped_lock ch_lock(state.mutex);
-        if (state.active && state.ledc_timer == ledc_timer) {
-            ESP_LOGD(TAG, "Timer %u has an active output", num);
-            return idfxx::error(idfxx::errc::invalid_state);
-        }
+    if (has_active_output(mode, num)) {
+        ESP_LOGD(TAG, "Timer %u has an active output", num);
+        return idfxx::error(idfxx::errc::invalid_state);
     }
 #if !SOC_LEDC_SUPPORT_FADE_STOP
     // A fade that was in progress when its output was stopped still runs. It must end before the
@@ -466,6 +475,12 @@ static result<void> _configure_timer(const timer& tmr, const timer::config& cfg)
     }
 #endif
 
+    // The duty and the high point of an output are in ticks, so their meaning depends on the
+    // resolution. A change of the frequency or the clock source keeps the duty cycle.
+    if (cfg.resolution_bits != tmr.resolution_bits() && has_active_output(ledc_mode, num)) {
+        ESP_LOGD(TAG, "Cannot change the resolution of timer %u, which has an active output", num);
+        return error(errc::invalid_state);
+    }
     auto source = select_source(ledc_mode, num, cfg);
     if (!source) {
         return error(source.error());

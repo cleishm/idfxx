@@ -690,6 +690,39 @@ TEST_CASE("timer try_deconfigure with a released output returns error", "[idfxx]
     deconfigure_all_timers();
 }
 
+TEST_CASE("timer resolution cannot change while an output is active", "[idfxx][pwm][clock]") {
+    deconfigure_all_timers();
+    auto tmr = timer_0;
+    TEST_ASSERT_TRUE(tmr.try_configure(5000_Hz, 13).has_value());
+    {
+        auto out = try_start(idfxx::gpio_18, tmr, channel::ch_0, {.duty = 0.5f});
+        TEST_ASSERT_TRUE(out.has_value());
+
+        assert_error(idfxx::errc::invalid_state, tmr.try_configure(5000_Hz, 10));
+        TEST_ASSERT_EQUAL(13, tmr.resolution_bits());
+
+        // The frequency and the clock source can change, and the duty cycle stays the same.
+        const timer::config changed{.frequency = 500_Hz, .resolution_bits = 13, .clk_source = other_source};
+        TEST_ASSERT_TRUE(tmr.try_configure(changed).has_value());
+        TEST_ASSERT_TRUE(tmr.clk_source() == other_source);
+        TEST_ASSERT_TRUE(out->is_active());
+        TEST_ASSERT_EQUAL_FLOAT(0.5f, out->duty());
+
+        // A released channel is still active.
+        out->release();
+        assert_error(idfxx::errc::invalid_state, tmr.try_configure(5000_Hz, 10));
+
+        // An output on another timer does not matter.
+        auto other = timer_1;
+        TEST_ASSERT_TRUE(other.try_configure(500_Hz, 13).has_value());
+        TEST_ASSERT_TRUE(other.try_configure(500_Hz, 10).has_value());
+    }
+    TEST_ASSERT_TRUE(idfxx::pwm::try_stop(channel::ch_0).has_value());
+    TEST_ASSERT_TRUE(tmr.try_configure(5000_Hz, 10).has_value());
+    TEST_ASSERT_EQUAL(10, tmr.resolution_bits());
+    deconfigure_all_timers();
+}
+
 #if SOC_LEDC_SUPPORT_XTAL_CLOCK
 TEST_CASE("keep_alive output keeps a new clock source on in light sleep", "[idfxx][pwm][timer]") {
     deconfigure_all_timers();

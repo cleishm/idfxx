@@ -175,6 +175,10 @@ not yet released are under Unreleased.
   3.x, the hardware received only its low 10 bits.
 - A timer that needs a different clock source than the other configured timers fails with
   `idfxx::errc::invalid_state`. In 3.x, it failed with `idfxx::errc::fail`.
+- `timer::configure()` fails with `idfxx::errc::invalid_state` if it changes the resolution while an
+  active output uses the timer. In 3.x, the outputs kept their duty in ticks of the old resolution,
+  which changed their duty cycle. Destroy the outputs or stop them with the free function `stop()`,
+  configure the timer, and start the outputs again.
 
 ### idfxx_spi 3.0.1 → 4.0.0
 

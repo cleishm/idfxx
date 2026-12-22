@@ -235,6 +235,11 @@ public:
      * with the highest `frequency * (1 << resolution_bits)` first, or give every timer the same
      * `clk_source`.
      *
+     * A configured timer can be configured again. While an active output uses the timer, the
+     * frequency and the clock source can change, but the resolution cannot. The outputs keep their
+     * duty cycle. An output is active until it is destroyed or the free function stop() stops it.
+     * output::stop() and output::release() leave the channel active.
+     *
      * @param cfg Timer configuration.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
      * @throws std::system_error on failure.
@@ -272,13 +277,18 @@ public:
      * with the highest `frequency * (1 << resolution_bits)` first, or give every timer the same
      * `clk_source`.
      *
+     * A configured timer can be configured again. While an active output uses the timer, the
+     * frequency and the clock source can change, but the resolution cannot. The outputs keep their
+     * duty cycle. An output is active until it is destroyed or the free function stop() stops it.
+     * output::stop() and output::release() leave the channel active.
+     *
      * @param cfg Timer configuration.
      * @return Success, or an error.
      *
      * @retval invalid_arg Invalid frequency (zero) or resolution, or `clk_source::rc_fast` for a
      *         high-speed timer.
      * @retval invalid_state The timer needs a different clock source than the other configured
-     *         timers.
+     *         timers, or the resolution changes while an active output uses the timer.
      * @retval fail Requested frequency cannot be achieved.
      */
     [[nodiscard]] result<void> try_configure(const config& cfg);
@@ -294,7 +304,7 @@ public:
      *
      * @retval invalid_arg Invalid frequency (zero) or resolution.
      * @retval invalid_state The timer needs a different clock source than the other configured
-     *         timers.
+     *         timers, or the resolution changes while an active output uses the timer.
      * @retval fail Requested frequency cannot be achieved.
      */
     [[nodiscard]] result<void>
