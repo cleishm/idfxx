@@ -667,8 +667,20 @@ public:
     /**
      * @brief Destroys the timer.
      *
-     * Stops the timer if running and waits for any in-flight callback to
-     * complete before releasing resources.
+     * Stops the timer. If the callback is running, waits for it to return.
+     * Once the timer is destroyed, the callback is not running and will not
+     * run again.
+     *
+     * A callback can destroy its own timer. In that case, the destructor does
+     * not wait. A std::move_only_function callback and its captures stay valid
+     * until the callback returns.
+     *
+     * @note For a raw function pointer callback, the destructor only waits on
+     * ESP-IDF 6.1 or later. On earlier versions, the callback can still be
+     * running when the destructor returns. In that case, make sure that an
+     * ISR-dispatched callback has finished before the timer is destroyed.
+     *
+     * @warning A timer must not be destroyed from ISR context.
      */
     ~timer();
 
@@ -1084,6 +1096,9 @@ public:
      * and the call returns immediately without waiting. The callback finishes
      * after the call returns.
      *
+     * If the callback starts the timer again before it returns, the timer is
+     * stopped again.
+     *
      * @code
      * // Make sure the callback is no longer touching shared state
      * t.stop_and_wait();
@@ -1111,6 +1126,9 @@ public:
      * When called from within this timer's own callback, the timer is disarmed
      * and the call returns immediately without waiting. The callback finishes
      * after the call returns.
+     *
+     * If the callback starts the timer again before it returns, the timer is
+     * stopped again.
      *
      * @code
      * using namespace std::chrono_literals;
@@ -1164,9 +1182,13 @@ public:
      * and the call returns success immediately without waiting. The callback
      * finishes after the call returns.
      *
+     * If the callback starts the timer again before it returns, the timer is
+     * stopped again.
+     *
      * Whatever the result, the timer is disarmed when this returns. After a
      * not_finished error, poll is_active() until it returns false to learn
-     * when the callback has finished.
+     * when the callback has finished. Until then, the callback can start the
+     * timer again.
      *
      * @return Success, or an error.
      * @note Only available on ESP-IDF 6.1 and later.
@@ -1179,7 +1201,7 @@ public:
         if (_handle == nullptr) {
             return error(errc::invalid_state);
         }
-        return wrap(esp_timer_stop_blocking(_handle, portMAX_DELAY));
+        return wrap(_stop_and_wait(_handle, portMAX_DELAY));
     }
 
     /**
@@ -1197,9 +1219,13 @@ public:
      * and the call returns success immediately without waiting. The callback
      * finishes after the call returns.
      *
+     * If the callback starts the timer again before it returns, the timer is
+     * stopped again.
+     *
      * Whatever the result, the timer is disarmed when this returns. After a
      * timeout or not_finished error, poll is_active() until it returns false to
-     * learn when the callback has finished.
+     * learn when the callback has finished. Until then, the callback can start
+     * the timer again.
      *
      * @tparam Rep Duration representation type.
      * @tparam Period Duration period type.
@@ -1223,7 +1249,7 @@ public:
         // has passed. A call that times out has disarmed the timer. A second call finds the timer
         // disarmed and only waits for the callback.
         return idfxx::detail::retry_result(timeout, [this](TickType_t ticks) {
-            return wrap(esp_timer_stop_blocking(_handle, ticks));
+            return wrap(_stop_and_wait(_handle, ticks));
         });
     }
 #endif
@@ -1245,8 +1271,9 @@ public:
      *
      * @note On ESP-IDF 6.1 and later, a timer is also active while its callback
      *       is executing, even when the timer is no longer armed. This happens
-     *       after stop(), or after a one-shot timer has fired. On earlier
-     *       versions, only an armed timer is active.
+     *       after stop(), or after a one-shot timer has fired. Some ESP-IDF 5.5
+     *       releases, such as 5.5.6, do the same. On other versions, only an
+     *       armed timer is active.
      *
      * @return true if the timer is active, false otherwise.
      */
@@ -1326,6 +1353,7 @@ private:
     _try_start_periodic_at(clock::time_point first, std::chrono::microseconds interval);
     [[nodiscard]] result<void>
     _try_restart_at(clock::time_point next, std::chrono::microseconds period);
+    [[nodiscard]] static esp_err_t _stop_and_wait(esp_timer_handle_t handle, TickType_t ticks);
 #endif
 
     // Converts a duration to whole microseconds, rounded up. A negative duration gives zero.

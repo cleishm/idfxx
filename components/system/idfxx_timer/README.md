@@ -279,8 +279,8 @@ Each has overloads for std::move_only_function and raw function pointer callback
 
 ### Status
 
-- `is_active()` - Check if timer is running (on ESP-IDF 6.1+, also while its callback is still
-  executing)
+- `is_active()` - Check if timer is running (on ESP-IDF 6.1+ and some 5.5 releases, also while its
+  callback is still executing)
 - `period()` - Get periodic timer interval (duration), returns 0 for one-shot timers
 - `expiry_time()` - Get one-shot expiry time (time_point), returns max() for periodic timers, timers
   that are not running, or on error
@@ -313,7 +313,10 @@ All `try_*` methods return `idfxx::result<T>`. Exception-based methods (without 
   later expiries still invoke the callback. Raw function pointer callbacks are called directly and
   must not throw
 - **Non-copyable/move-only**: Timer is non-copyable and move-only.
-- **Automatic cleanup**: The destructor automatically stops and deletes the timer.
+- **Automatic cleanup**: The destructor stops the timer, waits for a running callback to return and
+  deletes the timer. For raw function pointer callbacks, it only waits on ESP-IDF 6.1 or later
+- **Destroying a timer from its own callback**: This is allowed. The destructor does not wait in
+  this case
 - **Times in the past**: Starting or restarting at a time point that has already passed, or starting
   a one-shot timer with a negative duration, fires the timer as soon as possible.
 - **Restarting a periodic timer**: `restart(duration)` makes the duration both the delay and the new

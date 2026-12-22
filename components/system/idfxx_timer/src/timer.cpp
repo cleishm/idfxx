@@ -4,9 +4,13 @@
 #include <idfxx/timer>
 
 #include <algorithm>
+#include <cstring>
 #include <esp_attr.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
+#include <freertos/task.h>
+#include <memory>
+#include <string>
 #include <utility>
 
 #if CONFIG_ESP_TIMER_IN_IRAM
@@ -21,15 +25,18 @@ const char* TAG = "idfxx::timer";
 
 namespace idfxx {
 
+// State shared between a timer and its trampoline. Once the timer has a handle, only the trampoline
+// deletes the context. ESP-IDF can already have dispatched the trampoline when the timer is
+// destroyed, and that call still uses the context.
 struct timer::context {
     std::move_only_function<void()> callback;
-    SemaphoreHandle_t mutex = nullptr;
+    StaticSemaphore_t mutex_storage;
+    // Guards callback and retired. The trampoline holds it while the callback runs.
+    SemaphoreHandle_t mutex = xSemaphoreCreateMutexStatic(&mutex_storage);
+    esp_timer_handle_t handle = nullptr;
+    bool retired = false; // the timer is destroyed, and the trampoline must clean up
 
-    ~context() {
-        if (mutex != nullptr) {
-            vSemaphoreDelete(mutex);
-        }
-    }
+    ~context() { vSemaphoreDelete(mutex); }
 };
 
 void timer::trampoline(void* arg) {
@@ -39,7 +46,17 @@ void timer::trampoline(void* arg) {
         // An exception is logged and the timer keeps running
         invoke_guarded(TAG, "Timer callback", [&] { ctx->callback(); });
     }
+    bool retired = ctx->retired;
     xSemaphoreGive(ctx->mutex);
+
+    if (retired) {
+        // The esp_timer task runs one trampoline at a time, so no other call is using the context.
+        // This call can be earlier than the one that _stop_and_delete() armed the timer for. Stop
+        // the timer, so that there is no later call.
+        esp_timer_stop(ctx->handle);
+        esp_timer_delete(ctx->handle);
+        delete ctx;
+    }
 }
 
 result<timer> timer::make(const config& cfg, std::move_only_function<void()> callback) {
@@ -49,21 +66,15 @@ result<timer> timer::make(const config& cfg, std::move_only_function<void()> cal
     }
 #endif
 
-    auto* ctx = new context{};
+    std::string name{cfg.name};
+    auto ctx = std::make_unique<context>();
     ctx->callback = std::move(callback);
-    ctx->mutex = xSemaphoreCreateMutex();
-    if (!ctx->mutex) {
-        delete ctx;
-        raise_no_mem();
-    }
-
-    timer t(nullptr, std::string{cfg.name}, ctx);
 
     esp_timer_create_args_t args{
         .callback = &trampoline,
-        .arg = ctx,
+        .arg = ctx.get(),
         .dispatch_method = static_cast<esp_timer_dispatch_t>(cfg.dispatch),
-        .name = t._name.empty() ? nullptr : t._name.c_str(),
+        .name = name.empty() ? nullptr : name.c_str(),
         .skip_unhandled_events = cfg.skip_unhandled_events,
     };
 
@@ -73,8 +84,8 @@ result<timer> timer::make(const config& cfg, std::move_only_function<void()> cal
         return error(err);
     }
 
-    t._handle = handle;
-    return t;
+    ctx->handle = handle;
+    return timer(handle, std::move(name), ctx.release());
 }
 
 result<timer> timer::make(const config& cfg, void (*callback)(void*), void* arg) {
@@ -131,17 +142,55 @@ timer::~timer() {
 }
 
 void timer::_stop_and_delete() noexcept {
-    if (_handle) {
-        esp_timer_stop(_handle);
-        if (_context) {
-            xSemaphoreTake(_context->mutex, portMAX_DELAY);
-            _context->callback = nullptr;
-            xSemaphoreGive(_context->mutex);
-        }
-        esp_timer_delete(_handle);
-        _handle = nullptr;
+    auto handle = std::exchange(_handle, nullptr);
+    auto* ctx = std::exchange(_context, nullptr);
+
+    if (handle == nullptr) {
+        return;
     }
-    delete _context;
+
+    if (ctx == nullptr) {
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)
+        // ESP_ERR_NOT_FINISHED means that this is the callback of another timer, and that the
+        // ISR-dispatched callback of this timer is running on the other core. ESP-IDF still uses
+        // the timer when that callback returns, so poll until it has.
+        while (_stop_and_wait(handle, portMAX_DELAY) == ESP_ERR_NOT_FINISHED) {
+        }
+        esp_timer_delete(handle);
+#else
+        // Deletion fails if the callback started the timer again after it was stopped
+        do {
+            esp_timer_stop(handle);
+        } while (esp_timer_delete(handle) == ESP_ERR_INVALID_STATE);
+#endif
+        return;
+    }
+
+    esp_timer_stop(handle);
+
+    if (xSemaphoreGetMutexHolder(ctx->mutex) == xTaskGetCurrentTaskHandle()) {
+        // The callback is destroying its own timer. The trampoline cleans up when it returns.
+        ctx->retired = true;
+        return;
+    }
+
+    // Wait for a running callback, then arm the timer once more so that the trampoline runs and
+    // cleans up. Stop the timer first, because the callback can have started it again. The mutex is
+    // held until the timer is armed, because a trampoline that is already dispatched deletes the
+    // handle as soon as it sees that the timer is retired.
+    //
+    // The arming is only needed because ESP-IDF versions before 6.1 cannot wait for a callback.
+    // When 6.1 is the minimum version, call _stop_and_wait() and esp_timer_delete() instead, and
+    // delete the context here. The mutex then only detects a callback that destroys its own timer,
+    // and a simple flag can replace it.
+    xSemaphoreTake(ctx->mutex, portMAX_DELAY);
+    // The captures are destroyed when this function returns, after the mutex is released. A
+    // trampoline that waits for the mutex blocks the callbacks of all other timers.
+    auto callback = std::exchange(ctx->callback, nullptr);
+    ctx->retired = true;
+    esp_timer_stop(handle);
+    esp_timer_start_once(handle, 0);
+    xSemaphoreGive(ctx->mutex);
 }
 
 namespace {
@@ -153,6 +202,13 @@ constexpr int max_clamp_attempts = 3;
 // Microseconds since boot of a time point, as taken by the esp_timer absolute-time API.
 uint64_t to_alarm_us(timer::clock::time_point time) {
     return static_cast<uint64_t>(time.time_since_epoch().count());
+}
+
+// Whether the caller runs on the task that runs task-dispatched callbacks. ESP-IDF does not give
+// access to the handle of the task. FreeRTOS shortens the name of a task to
+// configMAX_TASK_NAME_LEN - 1 characters.
+bool is_esp_timer_task() {
+    return std::strncmp(pcTaskGetName(nullptr), "esp_timer", configMAX_TASK_NAME_LEN - 1) == 0;
 }
 
 // Calls start() with the alarm time in microseconds since boot, or with the current time if the
@@ -193,6 +249,20 @@ result<void> timer::try_start_once(clock::time_point time) {
 }
 
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)
+esp_err_t timer::_stop_and_wait(esp_timer_handle_t handle, TickType_t ticks) {
+    // esp_timer_stop_blocking() stops the timer before it waits. If the callback started the timer
+    // again before it returned, the timer is still active, so stop it again. With a time limit, a
+    // repeated stop does not wait. The caller repeats the call with the time that remains.
+    //
+    // On the esp_timer task, a repeated stop is not needed. A timer that is still active there is
+    // running the callback that made this call.
+    auto err = esp_timer_stop_blocking(handle, ticks);
+    while (err == ESP_OK && esp_timer_is_active(handle) && !is_esp_timer_task()) {
+        err = esp_timer_stop_blocking(handle, ticks == portMAX_DELAY ? portMAX_DELAY : 0);
+    }
+    return err;
+}
+
 result<void> timer::try_restart(clock::time_point next) {
     // A one-shot timer reports a period of zero, which esp_timer_restart_at() ignores for it
     return _try_restart_at(next, period());

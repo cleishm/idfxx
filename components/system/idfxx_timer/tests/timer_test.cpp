@@ -9,15 +9,20 @@
 
 #include <atomic>
 #include <chrono>
+#include <esp_heap_caps.h>
 #include <esp_idf_version.h>
+#include <esp_rom_sys.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <functional>
 #include <idfxx/chrono>
 #include <idfxx/sched>
+#include <memory>
+#include <optional>
 #include <stdexcept>
 #include <system_error>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -1072,6 +1077,280 @@ TEST_CASE("timer destruction waits for a running callback", "[idfxx][timer]") {
         TEST_ASSERT_TRUE(slow.completed.load());
     }
 }
+
+TEST_CASE("timer destruction releases the callback before it returns", "[idfxx][timer]") {
+    auto token = std::make_shared<int>(0);
+    {
+        auto result = timer::make({.name = "release"}, [token]() {});
+        TEST_ASSERT_TRUE(result.has_value());
+        TEST_ASSERT_TRUE(result->try_start_periodic(10s).has_value());
+        TEST_ASSERT_EQUAL(2, token.use_count());
+    }
+    TEST_ASSERT_EQUAL(1, token.use_count());
+}
+
+TEST_CASE("timer can be destroyed from its own callback", "[idfxx][timer]") {
+    auto count = std::make_shared<std::atomic<int>>(0);
+    std::atomic<bool> destroyed{false};
+    std::atomic<bool> finish{false};
+    std::optional<timer> t;
+
+    auto result = timer::make({.name = "func_self_destroyed"}, [&, count]() {
+        t.reset();
+        // The captures are still valid
+        count->fetch_add(1);
+        destroyed.store(true);
+        wait_for(finish);
+    });
+    TEST_ASSERT_TRUE(result.has_value());
+    t.emplace(std::move(*result));
+
+    TEST_ASSERT_TRUE(t->try_start_periodic(10ms).has_value());
+    wait_for(destroyed);
+    finish.store(true);
+    idfxx::delay(100ms);
+    TEST_ASSERT_TRUE(destroyed.load());
+
+    // The callback is released after it returns, and does not run again
+    TEST_ASSERT_EQUAL(1, count->load());
+    TEST_ASSERT_EQUAL(1, count.use_count());
+}
+
+TEST_CASE("timer can be destroyed from the callback of another timer", "[idfxx][timer]") {
+    std::atomic<bool> destroyed{false};
+    std::atomic<int> count{0};
+    std::optional<timer> victim;
+
+    auto result = timer::make({.name = "victim"}, [&]() { count.fetch_add(1); });
+    TEST_ASSERT_TRUE(result.has_value());
+    victim.emplace(std::move(*result));
+    TEST_ASSERT_TRUE(victim->try_start_once(10s).has_value());
+
+    auto killer = timer::make({.name = "killer"}, [&]() {
+        victim.reset();
+        destroyed.store(true);
+    });
+    TEST_ASSERT_TRUE(killer.has_value());
+    TEST_ASSERT_TRUE(killer->try_start_once(10ms).has_value());
+    wait_for(destroyed);
+    TEST_ASSERT_TRUE(destroyed.load());
+
+    idfxx::delay(50ms);
+    TEST_ASSERT_EQUAL(0, count.load());
+}
+
+TEST_CASE("timer destruction as the timer expires is safe", "[idfxx][timer]") {
+    struct shared_state {
+        TaskHandle_t test_task = xTaskGetCurrentTaskHandle();
+        std::atomic<int> started{0};
+        std::atomic<int> fired{0};
+        std::atomic<int> late{0};
+    } state;
+    static constexpr int iterations = 500;
+
+    auto free_before = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+
+    // On a chip with two cores, destroy the timers on the core that the esp_timer task does not
+    // use. As a result, a timer can be destroyed at any point of its dispatch.
+    constexpr BaseType_t core = CONFIG_ESP_TIMER_TASK_AFFINITY == 0 ? portNUM_PROCESSORS - 1 : 0;
+    auto created = xTaskCreatePinnedToCore(
+        [](void* arg) {
+            auto& state = *static_cast<shared_state*>(arg);
+            std::atomic<bool> alive{false};
+            // Time from the start of a timer to its destruction. It is adjusted after each timer
+            // to stay close to the time that the esp_timer task dispatches the callback. That time
+            // depends on the chip, and is much later in QEMU.
+            int64_t wait_us = 500;
+            for (int i = 0; i < iterations; ++i) {
+                auto result = timer::make({.name = "expiring"}, [&]() {
+                    state.fired.fetch_add(1);
+                    if (!alive.load()) {
+                        state.late.fetch_add(1);
+                    }
+                });
+                if (result.has_value()) {
+                    alive.store(true);
+                    auto fired_before = state.fired.load();
+                    auto started_at = now_us();
+                    if (result->try_start_once(100us).has_value()) {
+                        state.started.fetch_add(1);
+                    }
+                    while (now_us() < started_at + wait_us) {
+                    }
+                    { timer doomed = std::move(*result); }
+                    alive.store(false);
+                    auto step_us = wait_us / 20;
+                    wait_us += state.fired.load() == fired_before ? step_us : -step_us;
+                }
+            }
+            xTaskNotifyGive(state.test_task);
+            vTaskDelete(nullptr);
+        },
+        "destroyer",
+        4096,
+        &state,
+        uxTaskPriorityGet(nullptr),
+        nullptr,
+        core
+    );
+    TEST_ASSERT_EQUAL(pdPASS, created);
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+    // Let the esp_timer task delete the last timers, and the idle task delete the destroyer task
+    idfxx::delay(200ms);
+    TEST_ASSERT_EQUAL(iterations, state.started.load());
+    TEST_ASSERT_EQUAL(0, state.late.load());
+    // Some timers were destroyed before they fired, and some after
+    TEST_ASSERT_GREATER_THAN(0, state.fired.load());
+    TEST_ASSERT_LESS_THAN(iterations, state.fired.load());
+
+    // Every timer is deleted. If none were, they would use more than 100 bytes each.
+    auto free_after = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+    auto used = static_cast<int32_t>(free_before) - static_cast<int32_t>(free_after);
+    TEST_ASSERT_LESS_THAN_INT32(iterations * 100 / 2, used);
+}
+
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)
+TEST_CASE("timer destruction waits for a running raw callback", "[idfxx][timer]") {
+    slow_callback slow{.duration = 100ms};
+    {
+        auto result = timer::make(
+            {.name = "race_raw"}, [](void* arg) { (*static_cast<slow_callback*>(arg))(); }, &slow
+        );
+        TEST_ASSERT_TRUE(result.has_value());
+        TEST_ASSERT_TRUE(result->try_start_once(10ms).has_value());
+        wait_for(slow.started);
+        TEST_ASSERT_TRUE(slow.started.load());
+    }
+    TEST_ASSERT_TRUE(slow.completed.load());
+}
+#endif
+
+TEST_CASE("timer with a raw callback can be destroyed from its own callback", "[idfxx][timer]") {
+    struct shared_state {
+        std::optional<timer> t;
+        std::atomic<int> count{0};
+        std::atomic<bool> destroyed{false};
+        std::atomic<bool> finish{false};
+    } state;
+    auto result = timer::make(
+        {.name = "raw_self_destroyed"},
+        [](void* arg) {
+            auto* s = static_cast<shared_state*>(arg);
+            s->count.fetch_add(1);
+            s->t.reset();
+            s->destroyed.store(true);
+            wait_for(s->finish);
+        },
+        &state
+    );
+    TEST_ASSERT_TRUE(result.has_value());
+    state.t.emplace(std::move(*result));
+    TEST_ASSERT_TRUE(state.t->try_start_periodic(10ms).has_value());
+    wait_for(state.destroyed);
+    state.finish.store(true);
+    idfxx::delay(100ms);
+    TEST_ASSERT_TRUE(state.destroyed.load());
+    TEST_ASSERT_EQUAL(1, state.count.load());
+}
+
+namespace {
+
+// A callback that starts its own timer again just before it returns.
+struct rearming_state {
+    esp_timer_handle_t handle = nullptr;
+    uint64_t rearm_us = 20'000;
+    std::atomic<bool> started{false};
+    std::atomic<int> count{0};
+
+    static void callback(void* arg) {
+        auto* s = static_cast<rearming_state*>(arg);
+        s->started.store(true);
+        idfxx::delay(50ms);
+        s->count.fetch_add(1);
+        // Only the first restart uses the configured time
+        esp_timer_start_once(s->handle, std::exchange(s->rearm_us, 20'000));
+    }
+};
+
+} // namespace
+
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)
+TEST_CASE("timer destruction stops a raw callback that starts its timer again", "[idfxx][timer]") {
+    // With 1 us, the timer fires again before the destructor can stop it
+    for (uint64_t rearm_us : {20'000, 1}) {
+        rearming_state state{.rearm_us = rearm_us};
+        {
+            auto result = timer::make({.name = "rearm_raw"}, rearming_state::callback, &state);
+            TEST_ASSERT_TRUE(result.has_value());
+            state.handle = result->idf_handle();
+            TEST_ASSERT_TRUE(result->try_start_once(1ms).has_value());
+            wait_for(state.started);
+        }
+        state.started.store(false);
+        idfxx::delay(100ms);
+        TEST_ASSERT_FALSE(state.started.load());
+    }
+}
+
+TEST_CASE("timer try_stop_and_wait stops a callback that starts its timer again", "[idfxx][timer]") {
+    for (bool with_timeout : {false, true}) {
+        rearming_state state{};
+        auto result = timer::make({.name = "rearm_stop"}, rearming_state::callback, &state);
+        TEST_ASSERT_TRUE(result.has_value());
+        state.handle = result->idf_handle();
+        TEST_ASSERT_TRUE(result->try_start_once(1ms).has_value());
+        wait_for(state.started);
+
+        auto stopped = with_timeout ? result->try_stop_and_wait(5s) : result->try_stop_and_wait();
+        TEST_ASSERT_TRUE(stopped.has_value());
+        TEST_ASSERT_FALSE(result->is_active());
+        TEST_ASSERT_EQUAL(1, state.count.load());
+        state.started.store(false);
+        idfxx::delay(100ms);
+        TEST_ASSERT_FALSE(state.started.load());
+    }
+}
+
+#if CONFIG_ESP_TIMER_SUPPORTS_ISR_DISPATCH_METHOD
+TEST_CASE("timer destruction from another callback waits for an ISR callback", "[idfxx][timer]") {
+    struct shared_state {
+        std::optional<timer> isr_timer;
+        std::atomic<bool> started{false};
+        std::atomic<bool> completed{false};
+        std::atomic<bool> completed_first{false};
+        std::atomic<bool> destroyed{false};
+    } state;
+
+    auto isr_timer = timer::make(
+        {.name = "isr_victim", .dispatch = timer::dispatch_method::isr},
+        [](void* arg) {
+            auto* s = static_cast<shared_state*>(arg);
+            s->started.store(true);
+            esp_rom_delay_us(2000);
+            s->completed.store(true);
+        },
+        &state
+    );
+    TEST_ASSERT_TRUE(isr_timer.has_value());
+    state.isr_timer.emplace(std::move(*isr_timer));
+
+    auto killer = timer::make({.name = "isr_killer"}, [&]() {
+        std::ignore = state.isr_timer->try_start_once(100us);
+        while (!state.started.load()) {
+        }
+        state.isr_timer.reset();
+        state.completed_first.store(state.completed.load());
+        state.destroyed.store(true);
+    });
+    TEST_ASSERT_TRUE(killer.has_value());
+    TEST_ASSERT_TRUE(killer->try_start_once(1ms).has_value());
+    wait_for(state.destroyed);
+    TEST_ASSERT_TRUE(state.destroyed.load());
+    TEST_ASSERT_TRUE(state.completed_first.load());
+}
+#endif
+#endif
 
 // =============================================================================
 // Negative duration and expiry time tests
