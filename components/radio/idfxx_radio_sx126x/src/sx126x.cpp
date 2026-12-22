@@ -141,12 +141,12 @@ result<void> apply_rx_boost(sx126x::state& s) {
     return s.write_register(internal::reg_rx_gain, gain);
 }
 
-// Prepares the chip for an operation that is not a listen, when the chip still
-// raises DIO1 only for rx_done because an earlier restore of the DIO1 mask
-// failed. The chip can hold a packet that the worker did not read. The packet
-// goes into the receive FIFO, because the new operation would overwrite it in
-// the chip. No-op in a leave_pending listen that this driver started: the
-// operation then fails, as in any listen.
+// Prepares the chip for an operation that is not a listen, when the chip can
+// still raise DIO1 only for rx_done. This is the case after a warm start, or
+// after an earlier restore of the DIO1 mask failed. The chip can still listen,
+// so stop it. A packet that it holds goes into the receive FIFO, because the new
+// operation would overwrite it in the chip. No-op in a leave_pending listen that
+// this driver started: the operation then fails, as in any listen.
 result<void> take_over_chip(sx126x::state& s) {
     if (!s.dio1_rx_done_only) {
         return {};
@@ -269,20 +269,25 @@ result<void> arm_stream_receive_held(
         return error(ec);
     };
     // A re-arm stops the previous listen first, so that it records no IRQ
-    // after the reset below. A chip whose servicing stops must be in standby,
-    // and it can be asleep, or can still listen after a warm start.
-    if (rearm || leave_pending) {
+    // after the reset below. A chip whose servicing stops, or had stopped, must
+    // be in standby. It can be asleep, or can still listen after a warm start.
+    const bool drain = leave_pending || s.leave_pending;
+    if (rearm || drain) {
         if (auto e = s.command1(internal::op_set_standby, internal::stdby_rc); !e) {
             return fail(e.error());
         }
     }
     uint16_t stale_irqs = reception_irqs;
-    if (leave_pending) {
+    if (drain) {
+        // A pending packet goes into the receive FIFO, because the new listen
+        // would overwrite it in the chip.
         if (auto e = sx126x_stop_servicing(s, handled); !e) {
             return fail(e.error());
         }
         // An IRQ that stays set would hold DIO1 high and wake the host.
         stale_irqs = 0xFFFF;
+    }
+    if (leave_pending) {
         // Only a packet may wake the host. An IRQ of a chip that then goes back
         // to a sleep window would hold DIO1 high, and nothing would clear it.
         s.dio1_rx_done_only = true;
@@ -323,6 +328,7 @@ result<void> arm_stream_receive_held(
         s.duty_sleep_us = static_cast<uint32_t>(
             std::min<std::chrono::microseconds::rep>(sleep_period.count(), UINT32_MAX)
         );
+        s.woke_chip = false;
     }
     // The receive command is sent without `mu`. The worker can then record
     // the first IRQs of the new listen at once.
@@ -866,6 +872,7 @@ result<void> sx126x::state::wait_busy_waking() {
     ESP_LOGD(TAG, "BUSY held high — waking chip with an NSS edge");
     const std::array<uint8_t, 2> get_status{internal::op_get_status, 0x00};
     std::ignore = device.try_polling_transmit(get_status);
+    woke_chip = true;
     return wait_busy();
 }
 
@@ -1199,7 +1206,15 @@ sx126x::state::~state() {
         std::lock_guard g(mu);
         cancel_active_op(*this);
     }
-    if (leave_pending) {
+    // A command can have woken a chip that was asleep, for example a probe after
+    // a warm start. If that chip neither listens nor holds a packet, it needs no
+    // host, so put it to sleep again. chip_listening() comes first, because the
+    // chip raises DIO1 when a packet ends its listen.
+    const auto still_in_use = [this] {
+        std::lock_guard g(mu);
+        return chip_listening() || cfg.dio1->get_level() == gpio::level::high;
+    };
+    if (leave_pending && (!woke_chip || still_in_use())) {
         // The chip keeps listening for a host that sleeps, and the RF-switch
         // pins stay held. The SPI driver stops driving CS when `device` is
         // destroyed, and a falling edge on CS could wake the chip in a sleep
@@ -1300,6 +1315,11 @@ result<sx126x> sx126x::make(spi::master_bus& bus, config cfg) {
     }
 
     s->mode = chip_mode::stdby;
+    // The chip can hold a packet, or still listen for a host that sleeps again.
+    // Leave it alone until the application uses it.
+    s->leave_pending = s->cfg.warm_start;
+    // The previous driver can have left only rx_done on DIO1.
+    s->dio1_rx_done_only = s->cfg.warm_start;
 
     // Spawn the worker task. The task body is in sx126x_isr.cpp.
     task::config tcfg{
@@ -1322,6 +1342,9 @@ result<sx126x> sx126x::make(spi::master_bus& bus, config cfg) {
         return error(isr.error());
     }
     s->dio1_isr = std::move(*isr);
+    if (s->leave_pending) {
+        s->cfg.dio1->intr_disable(); // resume_servicing() enables it
+    }
     // Setting up the pin can latch an edge while DIO1 is already high, for
     // example for a packet that the chip received before a warm start. Forget
     // it, so that such an edge gives no receive time.
@@ -1845,16 +1868,28 @@ result<std::optional<rx_info>> sx126x::try_adopt_pending() {
     }
     auto& s = *_state;
 
+    // Without `leave_pending`, the worker services the chip, and the IRQs are the
+    // worker's: they can end an operation that is in progress. Check before the
+    // lock. The worker skips the end of a duty-cycled listen while another task
+    // holds `mode_mu`.
+    if (!s.leave_pending) {
+        return std::optional<rx_info>{};
+    }
+
     // Held until the packet is handled, so that no other listen starts before.
     std::lock_guard mode_lock(s.mode_mu);
 
-    // Read and clear the IRQs as the worker does, so that the worker does not
-    // handle them as well. A chip that holds a received packet is in standby,
-    // so a chip that stays busy has nothing to adopt.
+    // Another task can have ended the listen before this call got the lock.
+    if (!s.leave_pending) {
+        return std::optional<rx_info>{};
+    }
+
+    // Read and clear the IRQs as the worker does. A chip that holds a received
+    // packet is in standby, so a chip that stays busy has nothing to adopt.
     uint16_t mask = 0;
     {
         std::lock_guard g(s.mu);
-        auto seen = s.observe_irqs(0xFFFF, s.awake_busy_limit());
+        auto seen = s.observe_irqs(0xFFFF, internal::observe_busy_limit);
         if (!seen) {
             return error(seen.error());
         }
@@ -1870,7 +1905,7 @@ result<std::optional<rx_info>> sx126x::try_adopt_pending() {
 
     if (irqs.contains(irq_flag::rx_done)) {
         // After a latched rx_done, the chip has already returned to standby
-        // on its own (single-shot and duty-cycled receive both stop there).
+        // on its own: a duty-cycled listen stops there.
         // Update the driver's bookkeeping to match before returning.
         {
             std::lock_guard g(s.mu);

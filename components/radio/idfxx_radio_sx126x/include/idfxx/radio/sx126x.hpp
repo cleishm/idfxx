@@ -92,7 +92,8 @@ namespace idfxx::radio {
  * Move-only and non-copyable, like the rest of idfxx. The destructor
  * tears down the worker task, removes the DIO1 ISR, and puts the chip in
  * sleep mode. A chip that listens with @ref leave_pending keeps listening
- * instead.
+ * instead. A warm-started driver leaves the chip as it is until the
+ * application uses it (see `config::warm_start`).
  */
 class sx126x final : public lora_transceiver {
 public:
@@ -311,14 +312,24 @@ public:
         /// previous driver held through the deep sleep until the first mode
         /// change.
         ///
+        /// A warm-started driver leaves the chip alone, as in a
+        /// @ref leave_pending listen. It reads no packet and posts no events
+        /// until one of these calls:
+        /// - @ref try_adopt_pending, if it finds a packet. If it finds none,
+        ///   the chip keeps listening, and the host can sleep again.
+        /// - A start of a listen, receive, transmit or channel scan. A pending
+        ///   packet then goes into the receive FIFO.
+        /// - @ref lora_transceiver::standby or @ref lora_transceiver::sleep.
+        ///   Both discard a pending packet.
+        ///
+        /// Before such a call, the destructor also leaves the chip as it is.
+        /// Any other command, such as @ref lora_transceiver::probe, wakes a chip
+        /// that sleeps. If that chip does not listen and holds no packet, the
+        /// destructor puts it to sleep again.
+        ///
         /// A warm-started driver does not know whether the chip is listening,
         /// so @ref lora_transceiver::reception_state reports `reception::none`
-        /// until the driver starts a receive. A warm-started driver also writes
-        /// no IRQ masks, so the chip keeps the masks of the cold start. A chip
-        /// that a 3.x driver configured records only the IRQs in its DIO1 mask
-        /// and never header_valid. Until a cold start configures the chip
-        /// again, @ref lora_transceiver::reception_state can then miss the
-        /// preamble and header stages of a packet.
+        /// until the driver starts a receive.
         ///
         /// A warm-started driver does not know the modulation and the packet
         /// params. Set both before the driver starts a receive or a transmit:
@@ -457,8 +468,7 @@ public:
      * driver is constructed. Destroy the driver before a deep sleep, so that
      * the CS pin does not float while the host sleeps.
      *
-     * A warm-started driver is not in this state. Call this overload again
-     * before the next sleep.
+     * A warm-started driver starts in this state.
      *
      * A packet that the chip received before this call goes into the receive
      * FIFO as usual. Its event can arrive after this call returns. Call
@@ -526,8 +536,7 @@ public:
      * driver is constructed. Destroy the driver before a deep sleep, so that
      * the CS pin does not float while the host sleeps.
      *
-     * A warm-started driver is not in this state. Call this overload again
-     * before the next sleep.
+     * A warm-started driver starts in this state.
      *
      * A packet that the chip received before this call goes into the receive
      * FIFO as usual. Its event can arrive after this call returns. Call
@@ -593,23 +602,27 @@ public:
      * returns it. The driver cannot tell when the packet ended, so its
      * @ref rx_info::received_at is empty.
      *
-     * The worker of a warm-started driver also looks for a packet, once a
-     * second. It can move the packet into the FIFO before this call, which then
-     * returns `std::nullopt`. Always read the FIFO after this call.
+     * If it finds no packet, the chip keeps listening, and a later packet stays
+     * pending.
+     *
+     * In any other state, the driver services the chip itself. The call then
+     * changes nothing and returns `std::nullopt`, also when a packet has just
+     * arrived. The driver reads that packet.
      *
      * @return The received packet's info if one was adopted, or `std::nullopt`
      *         if no packet was pending.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error on failure (including a corrupt pending
-     *         packet, reported as `idfxx::errc::invalid_crc`).
+     *         packet, reported as `idfxx::errc::invalid_crc`). A corrupt packet
+     *         also ends the listen, so start a new listen before the host sleeps.
      *
      * @code
      * // After waking from deep sleep with the chip left duty-cycle listening:
      * idfxx::radio::sx126x radio(bus, {..., .nreset = idfxx::gpio::nc(), .warm_start = true});
-     * auto adopted = radio.adopt_pending();
-     * std::array<uint8_t, 255> buf;
-     * while (auto info = radio.try_read_received(buf)) {
-     *     // handle buf[0..info->length)
+     * if (auto pkt = radio.adopt_pending()) {
+     *     std::array<uint8_t, 255> buf;
+     *     auto info = radio.read_received(buf);
+     *     // handle buf[0..info.length)
      * }
      * @endcode
      */
@@ -645,7 +658,8 @@ public:
      * @return The received packet's info if one was adopted, `std::nullopt`
      *         if no packet was pending, or an error.
      * @retval idfxx::errc::invalid_crc A packet was pending but failed the
-     *         chip's CRC check. The IRQ has been cleared.
+     *         chip's CRC check. The IRQ has been cleared. The listen has ended,
+     *         so start a new listen before the host sleeps.
      */
     [[nodiscard]] result<std::optional<rx_info>> try_adopt_pending();
 

@@ -256,7 +256,7 @@ is noise and no packet follows:
 | `busy_timeout`         | `100 ms`                         | Chip worst-case post-sleep wake is ~3.5 ms.                                            |
 | `dio1_mask`            | `std::nullopt`                   | IRQ flags that raise DIO1. Unset = driver default (tx/rx done, preamble, CRC, CAD). The chip records every IRQ that the driver handles in either case. |
 | `longest_preamble`     | `std::nullopt`                   | Longest preamble, in symbols, of a packet that the node receives. Unset = the preamble length of the packet params. Sets how long `reception_state()` stays at `preamble` without a header. |
-| `warm_start`           | `false`                          | Attach to an already configured chip: no reset pulse, no configuration commands.       |
+| `warm_start`           | `false`                          | Attach to an already configured chip: no reset pulse, no configuration commands. The driver leaves the chip alone until the application uses it. |
 | `loop`                 | `nullptr`                        | Event loop to post radio events on. `nullptr` disables event posting.                  |
 | `worker_priority`      | `18`                             | High enough to keep up with PHY events.                                                |
 | `worker_stack_size`    | `4096`                           | At least `configMINIMAL_STACK_SIZE`.                                                   |
@@ -343,29 +343,31 @@ Uses `idfxx::result<T>` / `idfxx::errc` from `idfxx_core`:
   3. Call `read_received` until it reports `errc::not_found`, because a deep sleep loses the receive
      FIFO. Then do any last work and put the host in deep sleep. Destroy the driver first: with
      `leave_pending`, the destructor leaves the chip listening and holds the CS pin high, so that it
-     does not float while the host sleeps. If a packet has arrived, the host wakes at once.
+     does not float while the host sleeps. If a packet has arrived, the host wakes at once. If your
+     code uses `esp_deep_sleep_try_to_start()` and the sleep is rejected, create the SPI bus again
+     before the driver, because ESP-IDF can leave the pins of the bus turned off.
   4. After the wake, reconstruct the driver with `.nreset = gpio::nc(), .warm_start = true`.
   5. Call `adopt_pending()`. It moves the packet that the chip received while the host slept into
-     the receive FIFO. Then call `read_received`, also when `adopt_pending()` finds no packet: the
-     worker of the new driver can have moved the packet first.
+     the receive FIFO, where `read_received` returns it. If it finds no packet, the chip still
+     listens: destroy the driver and put the host in deep sleep again. If it fails with
+     `errc::invalid_crc`, the packet was corrupt. The listen has ended, as after a good packet.
   6. Call `standby()` before reconfiguring or transmitting. Call it after `adopt_pending`, because
      standby clears latched IRQs.
-  7. Before the next deep sleep, set the modulation and the packet params, and continue from step 2.
-     A warm-started driver services the chip, and its destructor puts the chip to sleep, until you
-     start a new listen with `leave_pending`.
+  7. After a packet, good or corrupt, or after `standby()`, the chip no longer listens. Before the
+     next deep sleep, set the modulation and the packet params, and continue from step 2.
 
   During a `leave_pending` listen, only `rx_done` raises DIO1, whatever `config::dio1_mask` holds. As
   a result, the host wakes once per completed packet, and not for a preamble or a header error. The
   chip still records the preamble IRQ, so `reception_state()` reports a packet that is arriving while
   the host is awake.
 
+  A warm-started driver reads no packet and posts no events until `adopt_pending()` finds a packet,
+  or until the application starts an operation or calls `standby()` or `sleep()`.
+
   A warm-started driver does not know whether the chip is listening, so `reception_state()` reports
   `reception::none` until the driver starts a receive. It also does not know the modulation and the
   packet params. Set both before the driver starts a receive or a transmit: every receive and
-  transmit writes the packet params that the driver holds. A warm-started driver also writes no IRQ
-  masks, so the chip keeps the masks of the cold start. A chip that a 3.x driver configured records
-  only the IRQs in its DIO1 mask and never `header_valid`. Until a cold start configures the chip
-  again, `reception_state()` can then miss the preamble and header stages of a packet.
+  transmit writes the packet params that the driver holds.
 
   If the host does not sleep, or returns from a light sleep, call `adopt_pending()` on the same
   driver. If it finds no packet, the chip keeps listening with `leave_pending`. `standby()`,

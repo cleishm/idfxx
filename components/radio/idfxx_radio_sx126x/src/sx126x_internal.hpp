@@ -323,13 +323,19 @@ struct sx126x::state {
 
     // Whether the worker leaves the chip alone, so that a received packet
     // stays pending in the chip with DIO1 high. Set under `service_mu` by
-    // sx126x_stop_servicing(). Cleared by resume_servicing().
+    // sx126x_stop_servicing(), and by make() for a warm start. Cleared by
+    // resume_servicing().
     std::atomic<bool> leave_pending{false};
 
     // Whether the chip raises DIO1 only for rx_done, as in a leave_pending
     // listen, rather than for the IRQs in dio1_mask(). Written under `mode_mu`.
     // The start of an operation reads it without the mutex.
     std::atomic<bool> dio1_rx_done_only{false};
+
+    // Whether wait_busy_waking() has woken the chip since the warm start, or
+    // since the leave_pending listen started. The destructor then checks
+    // whether the chip still listens.
+    std::atomic<bool> woke_chip{false};
 
     // IRQs that a caller's task handled and whose events the worker has not
     // posted yet, oldest first. sx126x_defer_irq_events() adds them. Guarded by
