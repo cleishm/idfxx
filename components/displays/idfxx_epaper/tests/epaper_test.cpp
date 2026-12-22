@@ -416,6 +416,22 @@ TEST_CASE("epaper panel write validates placement and mode", "[idfxx][epaper]") 
     TEST_ASSERT_FALSE(oob.has_value());
     TEST_ASSERT_EQUAL(std::to_underlying(idfxx::errc::invalid_arg), oob.error().value());
 
+    // Positions at which the right or the bottom edge overflows a size_t.
+    auto x_overflow = display.try_write(fb, SIZE_MAX - 7, 0);
+    TEST_ASSERT_FALSE(x_overflow.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(idfxx::errc::invalid_arg), x_overflow.error().value());
+    auto y_overflow = display.try_write(fb, 0, SIZE_MAX);
+    TEST_ASSERT_FALSE(y_overflow.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(idfxx::errc::invalid_arg), y_overflow.error().value());
+
+    // The last position that fits.
+    auto small = mono_framebuffer::make(2, 10).value();
+    TEST_ASSERT_TRUE(display.try_write(small, 120, 240).has_value());
+    TEST_ASSERT_FALSE(display.try_write(small, 120, 241).has_value());
+    TEST_ASSERT_FALSE(display.try_write(small, 128, 240).has_value());
+    TEST_ASSERT_EQUAL(1, display.mono_writes.size());
+    display.mono_writes.clear();
+
     // Invalid row band.
     auto bad_rows = display.try_write_rows(fb, 10, 10);
     TEST_ASSERT_FALSE(bad_rows.has_value());

@@ -283,7 +283,9 @@ result<void> panel::_try_write_rows(
     if (x % FB::x_alignment != 0 || row_start >= row_end || row_end > fb.height()) {
         return error(errc::invalid_arg);
     }
-    if (x + fb.width() > _width || y + row_end > _height) {
+    // Written so that no sum can overflow.
+    if (fb.width() > _width || x > _width - fb.width() || row_end > _height ||
+        y > _height - row_end) {
         return error(errc::invalid_arg);
     }
     if (!do_has_shadow_frame()) {
