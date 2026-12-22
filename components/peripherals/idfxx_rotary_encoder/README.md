@@ -119,7 +119,7 @@ Error codes from `idfxx::errc`:
   be used: any operation other than destruction or assignment is undefined behavior.
 - **Automatic cleanup**: The destructor automatically stops tracking and releases resources.
 - **Callback context**: Callbacks are invoked from a timer task context. They must not block or call
-  back into the encoder API.
+  back into the encoder API, except to destroy the encoder.
 - **Exceptions in callbacks**: With exceptions enabled, an exception thrown by the callback is
   logged and otherwise ignored. The encoder keeps tracking and reporting later rotation
 - **Pin requirements**: `pin_a` and `pin_b` must be connected GPIO pins.

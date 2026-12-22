@@ -142,7 +142,7 @@ Error codes from `idfxx::errc`:
 - **Non-copyable/move-only**: Button is non-copyable and move-only.
 - **Automatic cleanup**: The destructor automatically stops monitoring and releases resources.
 - **Callback context**: Callbacks are invoked from a timer task context. They must not block or call
-  back into the button API.
+  back into the button API, except to destroy the button.
 - **Exceptions in callbacks**: With exceptions enabled, an exception thrown by the callback is
   logged and otherwise ignored. The button keeps tracking its state and reporting later events.
 - **Autorepeat vs long press**: These modes are mutually exclusive. When autorepeat is enabled, long

@@ -7,42 +7,53 @@
 #include <idfxx/timer>
 #include <unity.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <esp_heap_caps.h>
 #include <esp_idf_version.h>
+#include <esp_rom_sys.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <functional>
 #include <idfxx/chrono>
 #include <idfxx/sched>
+#include <memory>
+#include <optional>
 #include <stdexcept>
 #include <system_error>
+#include <tuple>
 #include <type_traits>
+#include <utility>
 
 using namespace idfxx;
 using namespace std::chrono_literals;
 
 namespace {
 
-// Poll until a flag is set, with generous timeout for QEMU virtual time reliability.
-void wait_for(const std::atomic<bool>& flag) {
-    for (int i = 0; i < 500 && !flag.load(); ++i) {
+// Poll until a condition is met, with generous timeout for QEMU virtual time reliability.
+void wait_until(auto&& condition) {
+    for (int i = 0; i < 500 && !condition(); ++i) {
         idfxx::delay(10ms);
     }
+}
+
+// Poll until a flag is set.
+void wait_for(const std::atomic<bool>& flag) {
+    wait_until([&] { return flag.load(); });
 }
 
 // Poll until a counter reaches a minimum value.
 void wait_for_count(const std::atomic<int>& counter, int min_count) {
-    for (int i = 0; i < 500 && counter.load() < min_count; ++i) {
-        idfxx::delay(10ms);
-    }
+    wait_until([&] { return counter.load() >= min_count; });
 }
 
 // Poll until a fire timestamp has been recorded.
 void wait_for_fire(const std::atomic<int64_t>& fired_at) {
-    for (int i = 0; i < 500 && fired_at.load() == 0; ++i) {
-        idfxx::delay(10ms);
-    }
+    wait_until([&] { return fired_at.load() != 0; });
 }
 
 // Current timer::clock time in microseconds, for recording when a callback ran.
@@ -54,6 +65,45 @@ int64_t now_us() {
 int32_t us_after(timer::clock::time_point from, int64_t at_us) {
     return static_cast<int32_t>(at_us - from.time_since_epoch().count());
 }
+
+// A callback that records when it first ran, and counts its calls.
+struct fire_recorder {
+    std::atomic<int64_t> first_at{0};
+    std::atomic<int> count{0};
+
+    void operator()() {
+        if (count.load() == 0) {
+            first_at.store(now_us());
+        }
+        count.fetch_add(1);
+    }
+};
+
+// A callback that takes a while to return.
+struct slow_callback {
+    std::chrono::milliseconds duration;
+    std::atomic<bool> started{false};
+    std::atomic<bool> completed{false};
+
+    void operator()() {
+        started.store(true);
+        idfxx::delay(duration);
+        completed.store(true);
+    }
+};
+
+#if CONFIG_ESP_TIMER_PROFILING
+// Whether esp_timer_dump() lists a timer with the given name.
+bool dump_contains(const char* name) {
+    std::array<char, 4096> buffer{};
+    auto* stream = fmemopen(buffer.data(), buffer.size() - 1, "w");
+    TEST_ASSERT_NOT_NULL(stream);
+    auto err = esp_timer_dump(stream);
+    fclose(stream);
+    TEST_ASSERT_EQUAL(ESP_OK, err);
+    return std::strstr(buffer.data(), name) != nullptr;
+}
+#endif
 
 // Detect the ESP-IDF 6.1 additions, which must not exist on earlier versions.
 template<typename T>
@@ -346,22 +396,6 @@ TEST_CASE("timer expiry_time returns valid time", "[idfxx][timer]") {
     t.try_stop();
 }
 
-TEST_CASE("timer destructor stops running timer", "[idfxx][timer]") {
-    {
-        auto result = timer::make({.name = "destructor_test"}, []() {});
-        TEST_ASSERT_TRUE(result.has_value());
-
-        auto start_result = result->try_start_once(1s);
-        TEST_ASSERT_TRUE(start_result.has_value());
-        TEST_ASSERT_TRUE(result->is_active());
-
-        // Timer goes out of scope here and should be stopped and deleted
-    }
-
-    // If the destructor didn't work properly (stop + delete), we'd likely
-    // see issues in subsequent tests or memory leaks
-}
-
 TEST_CASE("timer next_alarm returns valid time", "[idfxx][timer][hw]") {
     auto result = timer::make({.name = "next_alarm_test"}, []() {});
     TEST_ASSERT_TRUE(result.has_value());
@@ -378,12 +412,6 @@ TEST_CASE("timer next_alarm returns valid time", "[idfxx][timer][hw]") {
     TEST_ASSERT_TRUE(next > now);
 
     t.try_stop();
-}
-
-TEST_CASE("timer with empty name works", "[idfxx][timer]") {
-    auto result = timer::make({}, []() {});
-    TEST_ASSERT_TRUE(result.has_value());
-    TEST_ASSERT_NOT_NULL(result->idf_handle());
 }
 
 TEST_CASE("timer with custom dispatch method", "[idfxx][timer]") {
@@ -523,6 +551,37 @@ TEST_CASE("timer name returns empty string when unnamed", "[idfxx][timer]") {
     TEST_ASSERT_EQUAL_STRING("", result->name().c_str());
 }
 
+TEST_CASE("timer name is kept when the timer is moved", "[idfxx][timer]") {
+    auto result = timer::make({.name = "moved_name"}, []() {});
+    TEST_ASSERT_TRUE(result.has_value());
+
+    timer constructed = std::move(*result);
+    TEST_ASSERT_EQUAL_STRING("moved_name", constructed.name().c_str());
+
+    auto assigned = timer::make({.name = "replaced"}, []() {});
+    TEST_ASSERT_TRUE(assigned.has_value());
+    *assigned = std::move(constructed);
+    TEST_ASSERT_EQUAL_STRING("moved_name", assigned->name().c_str());
+}
+
+#if CONFIG_ESP_TIMER_PROFILING
+TEST_CASE("timer name in esp_timer_dump is valid after a move", "[idfxx][timer]") {
+    auto functional = timer::make({.name = "dump_func"}, []() {});
+    TEST_ASSERT_TRUE(functional.has_value());
+    auto raw = timer::make({.name = "dump_raw"}, [](void*) {}, nullptr);
+    TEST_ASSERT_TRUE(raw.has_value());
+
+    timer moved_functional = std::move(*functional);
+    timer moved_raw = std::move(*raw);
+    // Reuse the storage that the timers were moved from
+    functional = timer::make({.name = "other_1"}, []() {});
+    raw = timer::make({.name = "other_2"}, [](void*) {}, nullptr);
+
+    TEST_ASSERT_TRUE(dump_contains("dump_func"));
+    TEST_ASSERT_TRUE(dump_contains("dump_raw"));
+}
+#endif
+
 // =============================================================================
 // Static factory+start method tests
 // =============================================================================
@@ -617,50 +676,8 @@ TEST_CASE("timer from static factory cleans up on destruction", "[idfxx][timer]"
 }
 
 // =============================================================================
-// Destruction race condition tests
-// =============================================================================
-
-// =============================================================================
 // Time_point overload tests
 // =============================================================================
-
-TEST_CASE("timer try_start_once with time_point fires at correct time", "[idfxx][timer][hw]") {
-    std::atomic<bool> called{false};
-    auto result = timer::make({.name = "tp_once"}, [&called]() { called.store(true); });
-    TEST_ASSERT_TRUE(result.has_value());
-    auto& t = *result;
-
-    // Start at now + 50ms
-    auto target = timer::clock::now() + 50ms;
-    auto start_result = t.try_start_once(target);
-    TEST_ASSERT_TRUE(start_result.has_value());
-    TEST_ASSERT_TRUE(t.is_active());
-
-    // Should not have fired yet
-    idfxx::delay(10ms);
-    TEST_ASSERT_FALSE(called.load());
-
-    // Wait for it to fire
-    wait_for(called);
-    TEST_ASSERT_TRUE(called.load());
-    TEST_ASSERT_FALSE(t.is_active());
-}
-
-TEST_CASE("timer try_start_once with time_point in the past fires immediately", "[idfxx][timer][hw]") {
-    std::atomic<bool> called{false};
-    auto result = timer::make({.name = "tp_past"}, [&called]() { called.store(true); });
-    TEST_ASSERT_TRUE(result.has_value());
-    auto& t = *result;
-
-    // Start at a time in the past
-    auto past = timer::clock::now() - 1s;
-    auto start_result = t.try_start_once(past);
-    TEST_ASSERT_TRUE(start_result.has_value());
-
-    // Should fire very quickly
-    wait_for(called);
-    TEST_ASSERT_TRUE(called.load());
-}
 
 TEST_CASE("timer::try_start_once static with time_point and functional callback", "[idfxx][timer][hw]") {
     std::atomic<bool> called{false};
@@ -785,13 +802,8 @@ TEST_CASE("timer try_restart with time_point in the past fires promptly", "[idfx
 }
 
 TEST_CASE("timer try_restart with time_point keeps the period of a periodic timer", "[idfxx][timer]") {
-    std::atomic<int64_t> first_at{0};
-    std::atomic<int> count{0};
-    auto result = timer::make({.name = "restart_tp_keep"}, [&]() {
-        if (count.fetch_add(1) == 0) {
-            first_at.store(now_us());
-        }
-    });
+    fire_recorder fired;
+    auto result = timer::make({.name = "restart_tp_keep"}, std::ref(fired));
     TEST_ASSERT_TRUE(result.has_value());
 
     TEST_ASSERT_TRUE(result->try_start_periodic(10s).has_value());
@@ -801,29 +813,24 @@ TEST_CASE("timer try_restart with time_point keeps the period of a periodic time
     TEST_ASSERT_TRUE(result->is_active());
     TEST_ASSERT_EQUAL_INT32(10000000, static_cast<int32_t>(result->period().count()));
 
-    wait_for_fire(first_at);
-    TEST_ASSERT_NOT_EQUAL(0, first_at.load());
+    wait_for_fire(fired.first_at);
+    TEST_ASSERT_NOT_EQUAL(0, fired.first_at.load());
 
-    auto late = us_after(target, first_at.load());
+    auto late = us_after(target, fired.first_at.load());
     TEST_ASSERT_GREATER_OR_EQUAL_INT32(0, late);
     TEST_ASSERT_LESS_THAN_INT32(100000, late);
 
     // Still periodic with the original period, not yet due again
     TEST_ASSERT_TRUE(result->is_active());
     TEST_ASSERT_EQUAL_INT32(10000000, static_cast<int32_t>(result->period().count()));
-    TEST_ASSERT_EQUAL(1, count.load());
+    TEST_ASSERT_EQUAL(1, fired.count.load());
 
     result->try_stop();
 }
 
 TEST_CASE("timer try_restart with time_point and period sets a new period", "[idfxx][timer]") {
-    std::atomic<int64_t> first_at{0};
-    std::atomic<int> count{0};
-    auto result = timer::make({.name = "restart_tp_period"}, [&]() {
-        if (count.fetch_add(1) == 0) {
-            first_at.store(now_us());
-        }
-    });
+    fire_recorder fired;
+    auto result = timer::make({.name = "restart_tp_period"}, std::ref(fired));
     TEST_ASSERT_TRUE(result.has_value());
 
     TEST_ASSERT_TRUE(result->try_start_periodic(10s).has_value());
@@ -833,10 +840,10 @@ TEST_CASE("timer try_restart with time_point and period sets a new period", "[id
     TEST_ASSERT_TRUE(result->is_active());
     TEST_ASSERT_EQUAL_INT32(30000, static_cast<int32_t>(result->period().count()));
 
-    wait_for_count(count, 3);
-    TEST_ASSERT_GREATER_OR_EQUAL(3, count.load());
+    wait_for_count(fired.count, 3);
+    TEST_ASSERT_GREATER_OR_EQUAL(3, fired.count.load());
 
-    auto late = us_after(target, first_at.load());
+    auto late = us_after(target, fired.first_at.load());
     TEST_ASSERT_GREATER_OR_EQUAL_INT32(0, late);
     TEST_ASSERT_LESS_THAN_INT32(100000, late);
 
@@ -844,13 +851,8 @@ TEST_CASE("timer try_restart with time_point and period sets a new period", "[id
 }
 
 TEST_CASE("timer try_restart with time_point in the past keeps the period of a periodic timer", "[idfxx][timer]") {
-    std::atomic<int64_t> first_at{0};
-    std::atomic<int> count{0};
-    auto result = timer::make({.name = "restart_tp_past_keep"}, [&]() {
-        if (count.fetch_add(1) == 0) {
-            first_at.store(now_us());
-        }
-    });
+    fire_recorder fired;
+    auto result = timer::make({.name = "restart_tp_past_keep"}, std::ref(fired));
     TEST_ASSERT_TRUE(result.has_value());
 
     TEST_ASSERT_TRUE(result->try_start_periodic(10s).has_value());
@@ -859,13 +861,13 @@ TEST_CASE("timer try_restart with time_point in the past keeps the period of a p
     TEST_ASSERT_TRUE(result->try_restart(started - 1s).has_value());
     TEST_ASSERT_EQUAL_INT32(10000000, static_cast<int32_t>(result->period().count()));
 
-    wait_for_fire(first_at);
-    TEST_ASSERT_NOT_EQUAL(0, first_at.load());
-    TEST_ASSERT_LESS_THAN_INT32(100000, us_after(started, first_at.load()));
+    wait_for_fire(fired.first_at);
+    TEST_ASSERT_NOT_EQUAL(0, fired.first_at.load());
+    TEST_ASSERT_LESS_THAN_INT32(100000, us_after(started, fired.first_at.load()));
 
     // It fired once promptly. It now waits for the original period before it fires again
     idfxx::delay(100ms);
-    TEST_ASSERT_EQUAL(1, count.load());
+    TEST_ASSERT_EQUAL(1, fired.count.load());
     TEST_ASSERT_TRUE(result->is_active());
     TEST_ASSERT_EQUAL_INT32(10000000, static_cast<int32_t>(result->period().count()));
 
@@ -873,13 +875,8 @@ TEST_CASE("timer try_restart with time_point in the past keeps the period of a p
 }
 
 TEST_CASE("timer try_restart with time_point in the past and period sets the period", "[idfxx][timer]") {
-    std::atomic<int64_t> first_at{0};
-    std::atomic<int> count{0};
-    auto result = timer::make({.name = "restart_tp_past_period"}, [&]() {
-        if (count.fetch_add(1) == 0) {
-            first_at.store(now_us());
-        }
-    });
+    fire_recorder fired;
+    auto result = timer::make({.name = "restart_tp_past_period"}, std::ref(fired));
     TEST_ASSERT_TRUE(result.has_value());
 
     TEST_ASSERT_TRUE(result->try_start_periodic(10s).has_value());
@@ -888,24 +885,20 @@ TEST_CASE("timer try_restart with time_point in the past and period sets the per
     TEST_ASSERT_TRUE(result->try_restart(started - 1s, 5s).has_value());
     TEST_ASSERT_EQUAL_INT32(5000000, static_cast<int32_t>(result->period().count()));
 
-    wait_for_fire(first_at);
-    TEST_ASSERT_NOT_EQUAL(0, first_at.load());
-    TEST_ASSERT_LESS_THAN_INT32(100000, us_after(started, first_at.load()));
+    wait_for_fire(fired.first_at);
+    TEST_ASSERT_NOT_EQUAL(0, fired.first_at.load());
+    TEST_ASSERT_LESS_THAN_INT32(100000, us_after(started, fired.first_at.load()));
 
     idfxx::delay(100ms);
-    TEST_ASSERT_EQUAL(1, count.load());
+    TEST_ASSERT_EQUAL(1, fired.count.load());
     TEST_ASSERT_EQUAL_INT32(5000000, static_cast<int32_t>(result->period().count()));
 
     result->try_stop();
 }
 
 TEST_CASE("timer try_restart with time_point and period on a one-shot ignores the period", "[idfxx][timer]") {
-    std::atomic<int64_t> fired_at{0};
-    std::atomic<int> count{0};
-    auto result = timer::make({.name = "restart_tp_oneshot"}, [&]() {
-        fired_at.store(now_us());
-        count.fetch_add(1);
-    });
+    fire_recorder fired;
+    auto result = timer::make({.name = "restart_tp_oneshot"}, std::ref(fired));
     TEST_ASSERT_TRUE(result.has_value());
 
     TEST_ASSERT_TRUE(result->try_start_once(10s).has_value());
@@ -915,24 +908,19 @@ TEST_CASE("timer try_restart with time_point and period on a one-shot ignores th
     TEST_ASSERT_TRUE(result->is_active());
     TEST_ASSERT_EQUAL(0, result->period().count());
 
-    wait_for_fire(fired_at);
-    TEST_ASSERT_NOT_EQUAL(0, fired_at.load());
-    TEST_ASSERT_GREATER_OR_EQUAL_INT32(0, us_after(target, fired_at.load()));
+    wait_for_fire(fired.first_at);
+    TEST_ASSERT_NOT_EQUAL(0, fired.first_at.load());
+    TEST_ASSERT_GREATER_OR_EQUAL_INT32(0, us_after(target, fired.first_at.load()));
 
     // Fired exactly once
     idfxx::delay(100ms);
-    TEST_ASSERT_EQUAL(1, count.load());
+    TEST_ASSERT_EQUAL(1, fired.count.load());
     TEST_ASSERT_FALSE(result->is_active());
 }
 
 TEST_CASE("timer try_start_periodic with time_point fires first at the target", "[idfxx][timer]") {
-    std::atomic<int64_t> first_at{0};
-    std::atomic<int> count{0};
-    auto result = timer::make({.name = "periodic_tp"}, [&]() {
-        if (count.fetch_add(1) == 0) {
-            first_at.store(now_us());
-        }
-    });
+    fire_recorder fired;
+    auto result = timer::make({.name = "periodic_tp"}, std::ref(fired));
     TEST_ASSERT_TRUE(result.has_value());
 
     auto target = timer::clock::now() + 200ms;
@@ -940,10 +928,10 @@ TEST_CASE("timer try_start_periodic with time_point fires first at the target", 
     TEST_ASSERT_TRUE(result->is_active());
     TEST_ASSERT_EQUAL_INT32(50000, static_cast<int32_t>(result->period().count()));
 
-    wait_for_count(count, 3);
-    TEST_ASSERT_GREATER_OR_EQUAL(3, count.load());
+    wait_for_count(fired.count, 3);
+    TEST_ASSERT_GREATER_OR_EQUAL(3, fired.count.load());
 
-    auto late = us_after(target, first_at.load());
+    auto late = us_after(target, fired.first_at.load());
     TEST_ASSERT_GREATER_OR_EQUAL_INT32(0, late);
     TEST_ASSERT_LESS_THAN_INT32(100000, late);
 
@@ -951,21 +939,16 @@ TEST_CASE("timer try_start_periodic with time_point fires first at the target", 
 }
 
 TEST_CASE("timer try_start_periodic with time_point in the past fires promptly", "[idfxx][timer]") {
-    std::atomic<int64_t> first_at{0};
-    std::atomic<int> count{0};
-    auto result = timer::make({.name = "periodic_tp_past"}, [&]() {
-        if (count.fetch_add(1) == 0) {
-            first_at.store(now_us());
-        }
-    });
+    fire_recorder fired;
+    auto result = timer::make({.name = "periodic_tp_past"}, std::ref(fired));
     TEST_ASSERT_TRUE(result.has_value());
 
     auto started = timer::clock::now();
     TEST_ASSERT_TRUE(result->try_start_periodic(started - 1s, 1s).has_value());
 
-    wait_for_count(count, 1);
-    TEST_ASSERT_GREATER_OR_EQUAL(1, count.load());
-    TEST_ASSERT_LESS_THAN_INT32(100000, us_after(started, first_at.load()));
+    wait_for_count(fired.count, 1);
+    TEST_ASSERT_GREATER_OR_EQUAL(1, fired.count.load());
+    TEST_ASSERT_LESS_THAN_INT32(100000, us_after(started, fired.first_at.load()));
     TEST_ASSERT_TRUE(result->is_active());
 
     result->try_stop();
@@ -1009,85 +992,52 @@ TEST_CASE("timer::try_start_periodic static with time_point and raw callback", "
     TEST_ASSERT_GREATER_OR_EQUAL(3, count.load());
 }
 
-TEST_CASE("timer try_stop_and_wait with timeout waits for a running callback", "[idfxx][timer]") {
-    std::atomic<bool> callback_started{false};
-    std::atomic<bool> callback_completed{false};
-    auto result = timer::make({.name = "stop_wait"}, [&]() {
-        callback_started.store(true);
-        idfxx::delay(100ms);
-        callback_completed.store(true);
-    });
-    TEST_ASSERT_TRUE(result.has_value());
+TEST_CASE("timer try_stop_and_wait waits for a running callback", "[idfxx][timer]") {
+    for (bool with_timeout : {false, true}) {
+        slow_callback slow{.duration = 100ms};
+        auto result = timer::make({.name = "stop_wait"}, std::ref(slow));
+        TEST_ASSERT_TRUE(result.has_value());
 
-    TEST_ASSERT_TRUE(result->try_start_periodic(10ms).has_value());
-    wait_for(callback_started);
-    TEST_ASSERT_TRUE(callback_started.load());
+        TEST_ASSERT_TRUE(result->try_start_periodic(10ms).has_value());
+        wait_for(slow.started);
+        TEST_ASSERT_TRUE(slow.started.load());
 
-    auto r = result->try_stop_and_wait(2s);
-    TEST_ASSERT_TRUE(r.has_value());
-    TEST_ASSERT_TRUE(callback_completed.load());
-    TEST_ASSERT_FALSE(result->is_active());
-}
-
-TEST_CASE("timer try_stop_and_wait without timeout waits for a running callback", "[idfxx][timer]") {
-    std::atomic<bool> callback_started{false};
-    std::atomic<bool> callback_completed{false};
-    auto result = timer::make({.name = "stop_wait_forever"}, [&]() {
-        callback_started.store(true);
-        idfxx::delay(100ms);
-        callback_completed.store(true);
-    });
-    TEST_ASSERT_TRUE(result.has_value());
-
-    TEST_ASSERT_TRUE(result->try_start_periodic(10ms).has_value());
-    wait_for(callback_started);
-    TEST_ASSERT_TRUE(callback_started.load());
-
-    auto r = result->try_stop_and_wait();
-    TEST_ASSERT_TRUE(r.has_value());
-    TEST_ASSERT_TRUE(callback_completed.load());
-    TEST_ASSERT_FALSE(result->is_active());
+        auto r = with_timeout ? result->try_stop_and_wait(2s) : result->try_stop_and_wait();
+        TEST_ASSERT_TRUE(r.has_value());
+        TEST_ASSERT_TRUE(slow.completed.load());
+        TEST_ASSERT_FALSE(result->is_active());
+    }
 }
 
 TEST_CASE("timer try_stop_and_wait with timeout times out on a long callback", "[idfxx][timer]") {
-    std::atomic<bool> callback_started{false};
-    std::atomic<bool> callback_completed{false};
-    auto result = timer::make({.name = "stop_timeout"}, [&]() {
-        callback_started.store(true);
-        idfxx::delay(500ms);
-        callback_completed.store(true);
-    });
+    slow_callback slow{.duration = 500ms};
+    auto result = timer::make({.name = "stop_timeout"}, std::ref(slow));
     TEST_ASSERT_TRUE(result.has_value());
 
     TEST_ASSERT_TRUE(result->try_start_once(10ms).has_value());
-    wait_for(callback_started);
-    TEST_ASSERT_TRUE(callback_started.load());
+    wait_for(slow.started);
+    TEST_ASSERT_TRUE(slow.started.load());
 
     auto r = result->try_stop_and_wait(20ms);
     TEST_ASSERT_FALSE(r.has_value());
     TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), r.error().value());
-    TEST_ASSERT_FALSE(callback_completed.load());
+    TEST_ASSERT_FALSE(slow.completed.load());
 
     // The callback is still running, so the timer is still reported active
     TEST_ASSERT_TRUE(result->is_active());
 
-    wait_for(callback_completed);
-    TEST_ASSERT_TRUE(callback_completed.load());
+    wait_for(slow.completed);
+    TEST_ASSERT_TRUE(slow.completed.load());
 }
 
 TEST_CASE("timer try_stop_and_wait with a short timeout waits until the timeout has passed", "[idfxx][timer]") {
-    std::atomic<bool> callback_started{false};
-    std::atomic<bool> callback_completed{false};
-    auto result = timer::make({.name = "stop_short"}, [&]() {
-        callback_started.store(true);
-        idfxx::delay(500ms);
-        callback_completed.store(true);
-    });
+    slow_callback slow{.duration = 500ms};
+    auto result = timer::make({.name = "stop_short"}, std::ref(slow));
     TEST_ASSERT_TRUE(result.has_value());
 
     TEST_ASSERT_TRUE(result->try_start_once(10ms).has_value());
-    wait_for(callback_started);
-    TEST_ASSERT_TRUE(callback_started.load());
+    wait_for(slow.started);
+    TEST_ASSERT_TRUE(slow.started.load());
 
     // Timeouts shorter than one tick, and between two ticks
     for (const auto timeout : {1ms, 5ms, 15ms}) {
@@ -1107,11 +1057,11 @@ TEST_CASE("timer try_stop_and_wait with a short timeout waits until the timeout 
     TEST_ASSERT_FALSE(r.has_value());
     TEST_ASSERT_EQUAL(std::to_underlying(errc::timeout), r.error().value());
     TEST_ASSERT_LESS_OR_EQUAL(2, elapsed);
-    TEST_ASSERT_FALSE(callback_completed.load());
+    TEST_ASSERT_FALSE(slow.completed.load());
 
     // Wait for the callback to finish before its captures go out of scope
     TEST_ASSERT_TRUE(result->try_stop_and_wait().has_value());
-    TEST_ASSERT_TRUE(callback_completed.load());
+    TEST_ASSERT_TRUE(slow.completed.load());
 }
 
 TEST_CASE("timer try_stop_and_wait succeeds on an idle timer", "[idfxx][timer]") {
@@ -1148,9 +1098,7 @@ TEST_CASE("timer try_stop_and_wait from its own callback returns immediately", "
     TEST_ASSERT_TRUE(stop_ok.load());
 
     // The periodic timer stopped itself after one invocation
-    for (int i = 0; i < 500 && result->is_active(); ++i) {
-        idfxx::delay(10ms);
-    }
+    wait_until([&] { return !result->is_active(); });
     TEST_ASSERT_FALSE(result->is_active());
     idfxx::delay(100ms);
     TEST_ASSERT_EQUAL(1, count.load());
@@ -1162,56 +1110,400 @@ TEST_CASE("timer try_stop_and_wait from its own callback returns immediately", "
 // Destruction race condition tests
 // =============================================================================
 
-TEST_CASE("timer destruction waits for one-shot callback to complete", "[idfxx][timer][hw]") {
-    std::atomic<bool> callback_started{false};
-    std::atomic<bool> callback_completed{false};
-
-    {
-        auto result = timer::make({.name = "race_oneshot"}, [&]() {
-            callback_started.store(true);
-            idfxx::delay(100ms);
-            callback_completed.store(true);
-        });
-        TEST_ASSERT_TRUE(result.has_value());
-
-        auto start_result = result->try_start_once(10ms);
-        TEST_ASSERT_TRUE(start_result.has_value());
-
-        // Wait for callback to begin executing
-        wait_for(callback_started);
-        TEST_ASSERT_TRUE(callback_started.load());
-
-        // Timer is destroyed here while callback is still running (sleeping for 100ms)
+TEST_CASE("timer destruction waits for a running callback", "[idfxx][timer]") {
+    for (bool periodic : {false, true}) {
+        slow_callback slow{.duration = 100ms};
+        {
+            auto result = timer::make({.name = "race"}, std::ref(slow));
+            TEST_ASSERT_TRUE(result.has_value());
+            auto started = periodic ? result->try_start_periodic(10ms) : result->try_start_once(10ms);
+            TEST_ASSERT_TRUE(started.has_value());
+            wait_for(slow.started);
+            TEST_ASSERT_TRUE(slow.started.load());
+        }
+        TEST_ASSERT_TRUE(slow.completed.load());
     }
-
-    // If destruction waited properly, the callback must have completed
-    TEST_ASSERT_TRUE(callback_completed.load());
 }
 
-TEST_CASE("timer destruction waits for periodic callback to complete", "[idfxx][timer][hw]") {
-    std::atomic<bool> callback_started{false};
-    std::atomic<bool> callback_completed{false};
-
+TEST_CASE("timer destruction releases the callback before it returns", "[idfxx][timer]") {
+    auto token = std::make_shared<int>(0);
     {
-        auto result = timer::make({.name = "race_periodic"}, [&]() {
-            callback_started.store(true);
-            idfxx::delay(100ms);
-            callback_completed.store(true);
-        });
+        auto result = timer::make({.name = "release"}, [token]() {});
         TEST_ASSERT_TRUE(result.has_value());
-
-        auto start_result = result->try_start_periodic(10ms);
-        TEST_ASSERT_TRUE(start_result.has_value());
-
-        // Wait for callback to begin executing
-        wait_for(callback_started);
-        TEST_ASSERT_TRUE(callback_started.load());
-
-        // Timer is destroyed here while callback is still running
+        TEST_ASSERT_TRUE(result->try_start_periodic(10s).has_value());
+        TEST_ASSERT_EQUAL(2, token.use_count());
     }
+    TEST_ASSERT_EQUAL(1, token.use_count());
+}
 
-    // If destruction waited properly, the callback must have completed
-    TEST_ASSERT_TRUE(callback_completed.load());
+TEST_CASE("timer can be destroyed from its own callback", "[idfxx][timer]") {
+    auto count = std::make_shared<std::atomic<int>>(0);
+    std::atomic<bool> destroyed{false};
+    std::atomic<bool> finish{false};
+    std::optional<timer> t;
+
+    auto result = timer::make({.name = "func_self_destroyed"}, [&, count]() {
+        t.reset();
+        // The captures are still valid
+        count->fetch_add(1);
+        destroyed.store(true);
+        wait_for(finish);
+    });
+    TEST_ASSERT_TRUE(result.has_value());
+    t.emplace(std::move(*result));
+
+    TEST_ASSERT_TRUE(t->try_start_periodic(10ms).has_value());
+    wait_for(destroyed);
+#if CONFIG_ESP_TIMER_PROFILING
+    // ESP-IDF keeps the timer until the callback returns
+    bool listed = dump_contains("func_self_destroyed");
+#endif
+    finish.store(true);
+    idfxx::delay(100ms);
+    TEST_ASSERT_TRUE(destroyed.load());
+
+    // The callback is released after it returns, and does not run again
+    TEST_ASSERT_EQUAL(1, count->load());
+    TEST_ASSERT_EQUAL(1, count.use_count());
+#if CONFIG_ESP_TIMER_PROFILING
+    TEST_ASSERT_TRUE(listed);
+    TEST_ASSERT_FALSE(dump_contains("func_self_destroyed"));
+#endif
+}
+
+TEST_CASE("timer can be destroyed from the callback of another timer", "[idfxx][timer]") {
+    std::atomic<bool> destroyed{false};
+    std::atomic<int> count{0};
+    std::optional<timer> victim;
+
+    auto result = timer::make({.name = "victim"}, [&]() { count.fetch_add(1); });
+    TEST_ASSERT_TRUE(result.has_value());
+    victim.emplace(std::move(*result));
+    TEST_ASSERT_TRUE(victim->try_start_once(10s).has_value());
+
+    auto killer = timer::make({.name = "killer"}, [&]() {
+        victim.reset();
+        destroyed.store(true);
+    });
+    TEST_ASSERT_TRUE(killer.has_value());
+    TEST_ASSERT_TRUE(killer->try_start_once(10ms).has_value());
+    wait_for(destroyed);
+    TEST_ASSERT_TRUE(destroyed.load());
+
+    idfxx::delay(50ms);
+    TEST_ASSERT_EQUAL(0, count.load());
+}
+
+TEST_CASE("timer destruction as the timer expires is safe", "[idfxx][timer]") {
+    struct shared_state {
+        TaskHandle_t test_task = xTaskGetCurrentTaskHandle();
+        std::atomic<int> started{0};
+        std::atomic<int> fired{0};
+        std::atomic<int> late{0};
+    } state;
+    static constexpr int iterations = 500;
+
+    auto free_before = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+
+    // On a chip with two cores, destroy the timers on the core that the esp_timer task does not
+    // use. As a result, a timer can be destroyed at any point of its dispatch.
+    constexpr BaseType_t core = CONFIG_ESP_TIMER_TASK_AFFINITY == 0 ? portNUM_PROCESSORS - 1 : 0;
+    auto created = xTaskCreatePinnedToCore(
+        [](void* arg) {
+            auto& state = *static_cast<shared_state*>(arg);
+            std::atomic<bool> alive{false};
+            // Time from the start of a timer to its destruction. It is adjusted after each timer
+            // to stay close to the time that the esp_timer task dispatches the callback. That time
+            // depends on the chip, and is much later in QEMU.
+            int64_t wait_us = 500;
+            for (int i = 0; i < iterations; ++i) {
+                auto result = timer::make({.name = "expiring"}, [&]() {
+                    state.fired.fetch_add(1);
+                    if (!alive.load()) {
+                        state.late.fetch_add(1);
+                    }
+                });
+                if (result.has_value()) {
+                    alive.store(true);
+                    auto fired_before = state.fired.load();
+                    auto started_at = now_us();
+                    if (result->try_start_once(100us).has_value()) {
+                        state.started.fetch_add(1);
+                    }
+                    while (now_us() < started_at + wait_us) {
+                    }
+                    { timer doomed = std::move(*result); }
+                    alive.store(false);
+                    auto step_us = wait_us / 20;
+                    wait_us += state.fired.load() == fired_before ? step_us : -step_us;
+                }
+            }
+            xTaskNotifyGive(state.test_task);
+            vTaskDelete(nullptr);
+        },
+        "destroyer",
+        4096,
+        &state,
+        uxTaskPriorityGet(nullptr),
+        nullptr,
+        core
+    );
+    TEST_ASSERT_EQUAL(pdPASS, created);
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+    // Let the esp_timer task delete the last timers, and the idle task delete the destroyer task
+    idfxx::delay(200ms);
+    TEST_ASSERT_EQUAL(iterations, state.started.load());
+    TEST_ASSERT_EQUAL(0, state.late.load());
+    // Some timers were destroyed before they fired, and some after
+    TEST_ASSERT_GREATER_THAN(0, state.fired.load());
+    TEST_ASSERT_LESS_THAN(iterations, state.fired.load());
+
+    // Every timer is deleted. If none were, they would use more than 100 bytes each.
+    auto free_after = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+    auto used = static_cast<int32_t>(free_before) - static_cast<int32_t>(free_after);
+    TEST_ASSERT_LESS_THAN_INT32(iterations * 100 / 2, used);
+}
+
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)
+TEST_CASE("timer destruction waits for a running raw callback", "[idfxx][timer]") {
+    slow_callback slow{.duration = 100ms};
+    {
+        auto result = timer::make(
+            {.name = "race_raw"}, [](void* arg) { (*static_cast<slow_callback*>(arg))(); }, &slow
+        );
+        TEST_ASSERT_TRUE(result.has_value());
+        TEST_ASSERT_TRUE(result->try_start_once(10ms).has_value());
+        wait_for(slow.started);
+        TEST_ASSERT_TRUE(slow.started.load());
+    }
+    TEST_ASSERT_TRUE(slow.completed.load());
+}
+#endif
+
+TEST_CASE("timer with a raw callback can be destroyed from its own callback", "[idfxx][timer]") {
+    struct shared_state {
+        std::optional<timer> t;
+        std::atomic<int> count{0};
+        std::atomic<bool> destroyed{false};
+        std::atomic<bool> finish{false};
+    } state;
+    auto result = timer::make(
+        {.name = "raw_self_destroyed"},
+        [](void* arg) {
+            auto* s = static_cast<shared_state*>(arg);
+            s->count.fetch_add(1);
+            s->t.reset();
+            s->destroyed.store(true);
+            wait_for(s->finish);
+        },
+        &state
+    );
+    TEST_ASSERT_TRUE(result.has_value());
+    state.t.emplace(std::move(*result));
+    TEST_ASSERT_TRUE(state.t->try_start_periodic(10ms).has_value());
+    wait_for(state.destroyed);
+#if CONFIG_ESP_TIMER_PROFILING
+    // ESP-IDF keeps the timer until the callback returns
+    bool listed = dump_contains("raw_self_destroyed");
+#endif
+    state.finish.store(true);
+    idfxx::delay(100ms);
+    TEST_ASSERT_TRUE(state.destroyed.load());
+    TEST_ASSERT_EQUAL(1, state.count.load());
+#if CONFIG_ESP_TIMER_PROFILING
+    TEST_ASSERT_TRUE(listed);
+    TEST_ASSERT_FALSE(dump_contains("raw_self_destroyed"));
+#endif
+}
+
+namespace {
+
+// A callback that starts its own timer again just before it returns.
+struct rearming_state {
+    esp_timer_handle_t handle = nullptr;
+    uint64_t rearm_us = 20'000;
+    std::atomic<bool> started{false};
+    std::atomic<int> count{0};
+
+    static void callback(void* arg) {
+        auto* s = static_cast<rearming_state*>(arg);
+        s->started.store(true);
+        idfxx::delay(50ms);
+        s->count.fetch_add(1);
+        // Only the first restart uses the configured time
+        esp_timer_start_once(s->handle, std::exchange(s->rearm_us, 20'000));
+    }
+};
+
+} // namespace
+
+#if CONFIG_ESP_TIMER_PROFILING
+TEST_CASE("timer destruction deletes a timer that its callback started again", "[idfxx][timer]") {
+    rearming_state state{.rearm_us = 60'000'000};
+    {
+        auto result =
+            timer::make({.name = "rearm_func"}, [&]() { rearming_state::callback(&state); });
+        TEST_ASSERT_TRUE(result.has_value());
+        state.handle = result->idf_handle();
+        TEST_ASSERT_TRUE(result->try_start_once(1ms).has_value());
+        wait_for(state.started);
+    }
+    idfxx::delay(50ms);
+    TEST_ASSERT_EQUAL(1, state.count.load());
+    TEST_ASSERT_FALSE(dump_contains("rearm_func"));
+}
+#endif
+
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)
+TEST_CASE("timer destruction stops a raw callback that starts its timer again", "[idfxx][timer]") {
+    // With 1 us, the timer fires again before the destructor can stop it
+    for (uint64_t rearm_us : {20'000, 1}) {
+        rearming_state state{.rearm_us = rearm_us};
+        {
+            auto result = timer::make({.name = "rearm_raw"}, rearming_state::callback, &state);
+            TEST_ASSERT_TRUE(result.has_value());
+            state.handle = result->idf_handle();
+            TEST_ASSERT_TRUE(result->try_start_once(1ms).has_value());
+            wait_for(state.started);
+        }
+        state.started.store(false);
+        idfxx::delay(100ms);
+        TEST_ASSERT_FALSE(state.started.load());
+    }
+}
+
+TEST_CASE("timer try_stop_and_wait stops a callback that starts its timer again", "[idfxx][timer]") {
+    for (bool with_timeout : {false, true}) {
+        rearming_state state{};
+        auto result = timer::make({.name = "rearm_stop"}, rearming_state::callback, &state);
+        TEST_ASSERT_TRUE(result.has_value());
+        state.handle = result->idf_handle();
+        TEST_ASSERT_TRUE(result->try_start_once(1ms).has_value());
+        wait_for(state.started);
+
+        auto stopped = with_timeout ? result->try_stop_and_wait(5s) : result->try_stop_and_wait();
+        TEST_ASSERT_TRUE(stopped.has_value());
+        TEST_ASSERT_FALSE(result->is_active());
+        TEST_ASSERT_EQUAL(1, state.count.load());
+        state.started.store(false);
+        idfxx::delay(100ms);
+        TEST_ASSERT_FALSE(state.started.load());
+    }
+}
+
+#if CONFIG_ESP_TIMER_SUPPORTS_ISR_DISPATCH_METHOD
+TEST_CASE("timer destruction from another callback waits for an ISR callback", "[idfxx][timer]") {
+    struct shared_state {
+        std::optional<timer> isr_timer;
+        std::atomic<bool> started{false};
+        std::atomic<bool> completed{false};
+        std::atomic<bool> completed_first{false};
+        std::atomic<bool> destroyed{false};
+    } state;
+
+    auto isr_timer = timer::make(
+        {.name = "isr_victim", .dispatch = timer::dispatch_method::isr},
+        [](void* arg) {
+            auto* s = static_cast<shared_state*>(arg);
+            s->started.store(true);
+            esp_rom_delay_us(2000);
+            s->completed.store(true);
+        },
+        &state
+    );
+    TEST_ASSERT_TRUE(isr_timer.has_value());
+    state.isr_timer.emplace(std::move(*isr_timer));
+
+    auto killer = timer::make({.name = "isr_killer"}, [&]() {
+        std::ignore = state.isr_timer->try_start_once(100us);
+        while (!state.started.load()) {
+        }
+        state.isr_timer.reset();
+        state.completed_first.store(state.completed.load());
+        state.destroyed.store(true);
+    });
+    TEST_ASSERT_TRUE(killer.has_value());
+    TEST_ASSERT_TRUE(killer->try_start_once(1ms).has_value());
+    wait_for(state.destroyed);
+    TEST_ASSERT_TRUE(state.destroyed.load());
+    TEST_ASSERT_TRUE(state.completed_first.load());
+}
+#endif
+#endif
+
+// =============================================================================
+// Negative duration and expiry time tests
+// =============================================================================
+
+TEST_CASE("timer try_start_once with a negative timeout fires promptly", "[idfxx][timer]") {
+    std::atomic<bool> fired{false};
+    auto result = timer::make({.name = "neg_once"}, [&]() { fired.store(true); });
+    TEST_ASSERT_TRUE(result.has_value());
+
+    TEST_ASSERT_TRUE(result->try_start_once(-24h).has_value());
+    wait_for(fired);
+    TEST_ASSERT_TRUE(fired.load());
+
+    fired.store(false);
+    TEST_ASSERT_TRUE(result->try_restart(-24h).has_value());
+    wait_for(fired);
+    TEST_ASSERT_TRUE(fired.load());
+}
+
+TEST_CASE("timer converts durations without early or overflowing times", "[idfxx][timer]") {
+    auto result = timer::make({.name = "convert"}, []() {});
+    TEST_ASSERT_TRUE(result.has_value());
+
+    // A fraction of a microsecond is rounded up
+    using fractional_us = std::chrono::duration<double, std::micro>;
+    TEST_ASSERT_TRUE(result->try_start_periodic(fractional_us{10'000.5}).has_value());
+    TEST_ASSERT_TRUE(result->period() == 10'001us);
+    TEST_ASSERT_TRUE(result->try_stop().has_value());
+
+    // A very long timeout does not overflow
+    TEST_ASSERT_TRUE(result->try_start_once(std::chrono::hours::max()).has_value());
+    TEST_ASSERT_TRUE(result->expiry_time() > timer::clock::now() + 24h);
+}
+
+TEST_CASE("timer rejects a negative interval", "[idfxx][timer]") {
+    auto result = timer::make({.name = "neg_period"}, []() {});
+    TEST_ASSERT_TRUE(result.has_value());
+
+    auto started = result->try_start_periodic(-5ms);
+    TEST_ASSERT_FALSE(started.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(errc::invalid_arg), started.error().value());
+    TEST_ASSERT_FALSE(result->is_active());
+
+    TEST_ASSERT_TRUE(result->try_start_periodic(10s).has_value());
+    auto restarted = result->try_restart(-5ms);
+    TEST_ASSERT_FALSE(restarted.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(errc::invalid_arg), restarted.error().value());
+    TEST_ASSERT_TRUE(result->period() == 10s);
+
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)
+    TEST_ASSERT_FALSE(result->try_restart(timer::clock::now() + 1s, -5ms).has_value());
+    TEST_ASSERT_TRUE(result->period() == 10s);
+    TEST_ASSERT_TRUE(result->try_stop().has_value());
+    TEST_ASSERT_FALSE(result->try_start_periodic(timer::clock::now() + 1s, -5ms).has_value());
+    TEST_ASSERT_FALSE(result->is_active());
+#endif
+}
+
+TEST_CASE("timer expiry_time returns max for a timer that is not running", "[idfxx][timer]") {
+    std::atomic<bool> fired{false};
+    auto result = timer::make({.name = "expiry_idle"}, [&]() { fired.store(true); });
+    TEST_ASSERT_TRUE(result.has_value());
+    TEST_ASSERT_TRUE(result->expiry_time() == timer::clock::time_point::max());
+
+    TEST_ASSERT_TRUE(result->try_start_once(1ms).has_value());
+    wait_for(fired);
+    TEST_ASSERT_TRUE(fired.load());
+    TEST_ASSERT_TRUE(result->expiry_time() == timer::clock::time_point::max());
+
+    TEST_ASSERT_TRUE(result->try_start_periodic(10s).has_value());
+    TEST_ASSERT_TRUE(result->try_stop().has_value());
+    TEST_ASSERT_TRUE(result->expiry_time() == timer::clock::time_point::max());
 }
 
 // =============================================================================
@@ -1251,6 +1543,18 @@ TEST_CASE("moved-from timer returns invalid_state", "[idfxx][timer]") {
 TEST_CASE("timer constructor with functional callback succeeds", "[idfxx][timer]") {
     timer t({.name = "ctor_test"}, []() {});
     TEST_ASSERT_NOT_NULL(t.idf_handle());
+}
+
+TEST_CASE("timer constructor with raw callback succeeds", "[idfxx][timer]") {
+    std::atomic<bool> fired{false};
+    timer t(
+        {.name = "ctor_raw"},
+        [](void* arg) { static_cast<std::atomic<bool>*>(arg)->store(true); },
+        &fired
+    );
+    t.start_once(1ms);
+    wait_for(fired);
+    TEST_ASSERT_TRUE(fired.load());
 }
 
 TEST_CASE("timer start_once throws on already-running timer", "[idfxx][timer]") {
@@ -1346,17 +1650,12 @@ TEST_CASE("timer start_periodic with time_point and stop_and_wait via exception 
 }
 
 TEST_CASE("timer stop_and_wait with timeout throws on a long callback", "[idfxx][timer]") {
-    std::atomic<bool> callback_started{false};
-    std::atomic<bool> callback_completed{false};
-    timer t({.name = "exc_stop_timeout"}, [&]() {
-        callback_started.store(true);
-        idfxx::delay(500ms);
-        callback_completed.store(true);
-    });
+    slow_callback slow{.duration = 500ms};
+    timer t({.name = "exc_stop_timeout"}, std::ref(slow));
 
     t.start_once(10ms);
-    wait_for(callback_started);
-    TEST_ASSERT_TRUE(callback_started.load());
+    wait_for(slow.started);
+    TEST_ASSERT_TRUE(slow.started.load());
 
     bool threw = false;
     try {
@@ -1367,8 +1666,8 @@ TEST_CASE("timer stop_and_wait with timeout throws on a long callback", "[idfxx]
     }
     TEST_ASSERT_TRUE(threw);
 
-    wait_for(callback_completed);
-    TEST_ASSERT_TRUE(callback_completed.load());
+    wait_for(slow.completed);
+    TEST_ASSERT_TRUE(slow.completed.load());
 }
 
 TEST_CASE("timer::start_periodic static factory with time_point via exception API", "[idfxx][timer]") {
@@ -1413,9 +1712,7 @@ TEST_CASE("multiple timers running concurrently", "[idfxx][timer][hw]") {
     TEST_ASSERT_TRUE(rc->is_active());
 
     // Wait for callbacks
-    for (int i = 0; i < 500 && (count_a.load() < 5 || count_b.load() < 4 || count_c.load() < 3); ++i) {
-        idfxx::delay(10ms);
-    }
+    wait_until([&] { return count_a.load() >= 5 && count_b.load() >= 4 && count_c.load() >= 3; });
 
     // All should have fired multiple times
     TEST_ASSERT_GREATER_OR_EQUAL(5, count_a.load());

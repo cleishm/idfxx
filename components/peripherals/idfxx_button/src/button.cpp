@@ -4,8 +4,12 @@
 #include <idfxx/button>
 #include <idfxx/timer>
 
+#include <atomic>
 #include <esp_attr.h>
+#include <esp_err.h>
 #include <esp_log.h>
+#include <esp_timer.h>
+#include <memory>
 #include <optional>
 #include <utility>
 
@@ -17,6 +21,8 @@ namespace {
 
 enum class button_state { released, pressed, pressed_long, pressed_extended };
 
+// The timer's callback owns the context. As a result, the context stays valid until a running
+// callback returns, also when the callback destroys the button.
 struct button_context {
     explicit button_context(button::config c)
         : cfg(std::move(c)) {}
@@ -24,9 +30,12 @@ struct button_context {
     // Config
     button::config cfg;
 
-    // Resources. Destruction order matters (reverse of declaration).
+    // Resources. button::_delete() takes them out of the context. The timer callback uses only the
+    // handle of the timer, because `tmr` can change while the callback runs.
     gpio::unique_isr_handle isr_handle;
     std::optional<timer> tmr;
+    esp_timer_handle_t timer_handle = nullptr;
+    std::atomic<bool> destroyed{false};
 
     // State machine
     button_state state = button_state::released;
@@ -36,8 +45,11 @@ struct button_context {
 };
 
 // Delivers an event to the user callback. An exception is logged and the
-// button keeps operating.
+// button keeps operating. A destroyed button delivers no more events.
 void notify(button_context* ctx, button::event_type event) {
+    if (ctx->destroyed.load()) {
+        return;
+    }
     invoke_guarded(TAG, "Button callback", [&] { (*ctx->cfg.callback)(event); });
 }
 
@@ -90,27 +102,28 @@ void poll_button(button_context* ctx) {
     }
 }
 
-void timer_callback(void* arg) {
-    auto* ctx = static_cast<button_context*>(arg);
-
+void timer_callback(button_context* ctx) {
     poll_button(ctx);
 
+    if (ctx->destroyed.load()) {
+        return;
+    }
     if (ctx->cfg.mode == button::mode::interrupt) {
         if (ctx->state == button_state::released) {
             if (ctx->monitoring) {
-                auto r = ctx->tmr->try_stop();
-                if (!r) {
-                    auto msg = r.error().message();
-                    ESP_LOGE(TAG, "Failed to stop timer: %s", msg.c_str());
+                auto err = esp_timer_stop(ctx->timer_handle);
+                if (err != ESP_OK) {
+                    ESP_LOGE(TAG, "Failed to stop timer: %s", esp_err_to_name(err));
                 }
                 ctx->monitoring = false;
             }
             ctx->cfg.pin->intr_enable();
         } else if (!ctx->monitoring) {
-            auto r = ctx->tmr->try_start_periodic(ctx->cfg.poll_interval);
-            if (!r) {
-                auto msg = r.error().message();
-                ESP_LOGE(TAG, "Failed to start timer: %s", msg.c_str());
+            auto err = esp_timer_start_periodic(
+                ctx->timer_handle, static_cast<uint64_t>(ctx->cfg.poll_interval.count())
+            );
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "Failed to start timer: %s", esp_err_to_name(err));
             }
             ctx->monitoring = true;
         }
@@ -157,23 +170,28 @@ result<button> button::make(config cfg) {
         }
     }
 
-    auto* ctx = new button_context(std::move(cfg));
+    auto owned = std::make_unique<button_context>(std::move(cfg));
+    auto* ctx = owned.get();
 
-    auto t = timer::make({.name = "button"}, &timer_callback, ctx);
+    // Use a std::move_only_function callback. Before ESP-IDF 6.1, the timer's destructor does not
+    // wait for a raw callback.
+    auto t = timer::make({.name = "button"}, [owned = std::move(owned)] {
+        timer_callback(owned.get());
+    });
     if (!t) {
         auto msg = t.error().message();
         ESP_LOGD(TAG, "Failed to create timer: %s", msg.c_str());
-        delete ctx;
         return error(t.error());
     }
+    ctx->timer_handle = t->idf_handle();
     ctx->tmr.emplace(std::move(*t));
+    button btn(ctx);
 
     if (ctx->cfg.mode == mode::poll) {
         auto sr = ctx->tmr->try_start_periodic(ctx->cfg.poll_interval);
         if (!sr) {
             auto msg = sr.error().message();
             ESP_LOGD(TAG, "Failed to start timer: %s", msg.c_str());
-            delete ctx;
             return error(sr.error());
         }
     } else {
@@ -186,7 +204,6 @@ result<button> button::make(config cfg) {
         if (!ih) {
             auto msg = ih.error().message();
             ESP_LOGD(TAG, "Failed to add ISR handler: %s", msg.c_str());
-            delete ctx;
             return error(ih.error());
         }
         ctx->isr_handle = gpio::unique_isr_handle(std::move(*ih));
@@ -201,12 +218,11 @@ result<button> button::make(config cfg) {
         if (!sr) {
             auto msg = sr.error().message();
             ESP_LOGD(TAG, "Failed to start timer: %s", msg.c_str());
-            delete ctx;
             return error(sr.error());
         }
     }
 
-    return button(ctx);
+    return btn;
 }
 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
@@ -233,14 +249,25 @@ button::~button() {
 }
 
 void button::_delete() noexcept {
-    auto* ctx = static_cast<button_context*>(_context);
-    if (ctx) {
-        if (ctx->cfg.mode == mode::interrupt) {
-            ctx->cfg.pin->intr_disable();
-        }
-        delete ctx;
+    auto* ctx = static_cast<button_context*>(std::exchange(_context, nullptr));
+    if (ctx == nullptr) {
+        return;
     }
-    _context = nullptr;
+    ctx->destroyed.store(true);
+    gpio pin = *ctx->cfg.pin;
+    const bool interrupt = ctx->cfg.mode == mode::interrupt;
+
+    // Remove the ISR handler first, because it uses the timer. This waits for a running handler.
+    ctx->isr_handle = gpio::unique_isr_handle{};
+    {
+        // Destroy the timer. This waits for a running callback, unless this is that callback. The
+        // context is deleted with the callback, so do not use it after this.
+        auto tmr = std::move(ctx->tmr);
+    }
+    if (interrupt) {
+        // The callback can have enabled the interrupt while the timer's destructor waited for it
+        pin.intr_disable();
+    }
 }
 
 } // namespace idfxx
