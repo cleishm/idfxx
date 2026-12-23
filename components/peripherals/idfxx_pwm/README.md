@@ -112,6 +112,7 @@ led->try_set_duty(0.5f);
 | `fade_to_duty_ticks(target, duration)` | Fade to a duty in ticks (requires fade service) |
 | `fade_to_pulse_width(target, duration)` | Fade to a pulse width (requires fade service) |
 | `fade_with_step(target, scale, cycles)` | Step-based fade in ticks (requires fade service) |
+| `register_fade_end_callback(callback)` | Set a callback that a task calls when a fade ends |
 | `install_fade_service()` | Install global fade ISR (static) |
 
 ### Free Functions
@@ -174,8 +175,11 @@ Timer and output operations return `idfxx::result<T>` or throw `std::system_erro
   `gpio.set_direction(idfxx::gpio::mode::input)`
 - **Fade service**: Call `output::install_fade_service()` once before using any fade operations, and
   after a timer was configured
-- **Exceptions in callbacks**: Fade-end callbacks run in ISR context and must not throw, as throwing
-  is not permitted there
+- **Fade-end callbacks**: The callbacks of all outputs run in one task, a short time after the end
+  of the fade. They can block, and they can use, release or destroy any output. They must not throw.
+  Destroying or releasing an output waits until its callback returns, so do not hold a lock that the
+  callback needs. The first registration creates the task. Set its stack size and priority in
+  `menuconfig` under "IDFXX PWM"
 - **Thread safety**: Several tasks can call `set_duty()`, `stop()` and the fade methods of the same
   output
 

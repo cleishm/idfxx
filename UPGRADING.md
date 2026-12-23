@@ -172,6 +172,12 @@ not yet released are under Unreleased.
 - On the ESP32, starting an output, setting a duty and starting a fade fail with
   `idfxx::errc::invalid_state` while the timer is paused. In 3.x, they could block until the timer
   was resumed.
+- `register_fade_end_callback()` takes a `std::move_only_function<void()>`, and the callback runs in
+  a task. In 3.x, it took a `std::move_only_function<bool() const>` that ran in ISR context, and the
+  app crashed if the fade ended during a write to flash. A callback that returns a `bool` still
+  compiles, and the value is ignored. In the callback, replace the FreeRTOS functions that end in
+  `FromISR` with the functions for tasks. `fade_mode::wait_done` no longer waits until the callback
+  has run.
 - `multi_fade()` fails with `idfxx::errc::invalid_arg` if its steps move the duty out of the range
   [0, `max_ticks()`]. In 3.x, the duty jumped between 0% and 100%.
 - `multi_fade()` waits for three PWM periods before the fade starts, and fails with

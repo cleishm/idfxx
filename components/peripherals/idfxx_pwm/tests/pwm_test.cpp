@@ -7,12 +7,15 @@
 #include "idfxx/pwm"
 #include "unity.h"
 
+#include <atomic>
 #include <chrono>
+#include <esp_partition.h>
 #include <esp_private/esp_sleep_internal.h>
 #include <esp_rom_sys.h>
 #include <esp_sleep.h>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <system_error>
 #include <thread>
 #include <type_traits>
@@ -808,7 +811,7 @@ static void assert_inactive(output& out) {
     assert_error(idfxx::errc::invalid_state, out.try_set_duty_ticks(1, 0));
     assert_error(idfxx::errc::invalid_state, out.try_fade_to_duty_ticks(1, std::chrono::milliseconds(1)));
     assert_error(idfxx::errc::invalid_state, out.try_fade_with_step(1, 1, 1));
-    assert_error(idfxx::errc::invalid_state, out.try_register_fade_end_callback([] { return false; }));
+    assert_error(idfxx::errc::invalid_state, out.try_register_fade_end_callback([] {}));
     assert_error(idfxx::errc::invalid_state, out.try_register_fade_end_callback(nullptr));
     assert_error(idfxx::errc::invalid_state, out.try_stop());
 }
@@ -1079,18 +1082,16 @@ TEST_CASE("fade-end callback is not called after release", "[idfxx][pwm][output]
     using namespace std::chrono_literals;
     auto tmr = timer_0;
     TEST_ASSERT_TRUE(tmr.try_configure(5000_Hz, 13).has_value());
-    static volatile int calls;
+    static std::atomic<int> calls;
     calls = 0;
     {
         auto released = try_start(idfxx::gpio_18, tmr, channel::ch_0);
         TEST_ASSERT_TRUE(released.has_value());
         TEST_ASSERT_TRUE(output::try_install_fade_service().has_value());
-        auto registered = released->try_register_fade_end_callback([] {
-            calls = calls + 1;
-            return false;
-        });
+        auto registered = released->try_register_fade_end_callback([] { calls = calls + 1; });
         TEST_ASSERT_TRUE(registered.has_value());
         TEST_ASSERT_TRUE(released->try_fade_to(0.5f, 20ms, fade_mode::wait_done).has_value());
+        vTaskDelay(pdMS_TO_TICKS(50));
         TEST_ASSERT_EQUAL(1, calls);
         released->release();
     }
@@ -1098,7 +1099,155 @@ TEST_CASE("fade-end callback is not called after release", "[idfxx][pwm][output]
     TEST_ASSERT_TRUE(out.has_value());
     TEST_ASSERT_TRUE(out->try_fade_to(0.5f, 20ms, fade_mode::wait_done).has_value());
     output::uninstall_fade_service();
+    vTaskDelay(pdMS_TO_TICKS(50));
     TEST_ASSERT_EQUAL(1, calls);
+}
+
+TEST_CASE("fade-end callback can use its output", "[idfxx][pwm][output][hw]") {
+    using namespace std::chrono_literals;
+    auto tmr = timer_0;
+    TEST_ASSERT_TRUE(tmr.try_configure(5000_Hz, 13).has_value());
+    auto out = try_start(idfxx::gpio_18, tmr, channel::ch_0);
+    TEST_ASSERT_TRUE(out.has_value());
+    TEST_ASSERT_TRUE(output::try_install_fade_service().has_value());
+
+    // Each call starts the next fade. The last call replaces the callback that is running.
+    std::atomic<int> calls = 0;
+    std::atomic<bool> replaced = false;
+    std::atomic<bool> failed = false;
+    auto registered = out->try_register_fade_end_callback([&, step = 0]() mutable {
+        ++step;
+        calls = step;
+        if (step == 3) {
+            failed = failed || !out->try_register_fade_end_callback([&] { replaced = true; });
+        }
+        failed = failed || !out->try_fade_to((step % 2) == 0 ? 1.0f : 0.0f, 20ms);
+    });
+    TEST_ASSERT_TRUE(registered.has_value());
+    TEST_ASSERT_TRUE(out->try_fade_to(1.0f, 20ms).has_value());
+    vTaskDelay(pdMS_TO_TICKS(500));
+    output::uninstall_fade_service();
+
+    TEST_ASSERT_FALSE(failed);
+    TEST_ASSERT_EQUAL(3, calls);
+    TEST_ASSERT_TRUE(replaced);
+}
+
+TEST_CASE("fade-end callback can destroy its output", "[idfxx][pwm][output][hw]") {
+    using namespace std::chrono_literals;
+    auto tmr = timer_0;
+    TEST_ASSERT_TRUE(tmr.try_configure(5000_Hz, 13).has_value());
+    auto out = try_start(idfxx::gpio_18, tmr, channel::ch_0);
+    TEST_ASSERT_TRUE(out.has_value());
+    TEST_ASSERT_TRUE(output::try_install_fade_service().has_value());
+
+    std::atomic<int> calls = 0;
+    auto token = std::make_shared<int>(0);
+    auto registered = out->try_register_fade_end_callback([&, token] {
+        out = idfxx::error(idfxx::errc::fail);
+        // The captures are still valid.
+        calls += static_cast<int>(token.use_count() > 1);
+    });
+    TEST_ASSERT_TRUE(registered.has_value());
+    TEST_ASSERT_TRUE(out->try_fade_to(1.0f, 20ms).has_value());
+    vTaskDelay(pdMS_TO_TICKS(200));
+    output::uninstall_fade_service();
+
+    TEST_ASSERT_EQUAL(1, calls);
+    TEST_ASSERT_FALSE(is_active(channel::ch_0));
+    TEST_ASSERT_EQUAL(1, token.use_count());
+}
+
+TEST_CASE("output waits for its fade-end callback when it is released", "[idfxx][pwm][output][hw]") {
+    using namespace std::chrono_literals;
+    auto tmr = timer_0;
+    TEST_ASSERT_TRUE(tmr.try_configure(5000_Hz, 13).has_value());
+    auto out = try_start(idfxx::gpio_18, tmr, channel::ch_0);
+    TEST_ASSERT_TRUE(out.has_value());
+    TEST_ASSERT_TRUE(output::try_install_fade_service().has_value());
+
+    std::atomic<bool> started = false;
+    std::atomic<bool> finished = false;
+    auto token = std::make_shared<int>(0);
+    auto registered = out->try_register_fade_end_callback([&, token] {
+        started = true;
+        vTaskDelay(pdMS_TO_TICKS(200));
+        // The output no longer owns the channel, but the object is still valid.
+        finished = !out->is_active();
+    });
+    TEST_ASSERT_TRUE(registered.has_value());
+    TEST_ASSERT_TRUE(out->try_fade_to(1.0f, 20ms, fade_mode::wait_done).has_value());
+    vTaskDelay(pdMS_TO_TICKS(50));
+    TEST_ASSERT_TRUE(started);
+    TEST_ASSERT_FALSE(finished);
+    // Release waits in the same way as the destructor, and the object stays valid for the callback.
+    out->release();
+    TEST_ASSERT_TRUE(finished);
+    TEST_ASSERT_EQUAL(1, token.use_count());
+    TEST_ASSERT_TRUE(try_stop(channel::ch_0).has_value());
+    output::uninstall_fade_service();
+}
+
+TEST_CASE("output waits for a fade-end callback that unregistered itself", "[idfxx][pwm][output][hw]") {
+    using namespace std::chrono_literals;
+    auto tmr = timer_0;
+    TEST_ASSERT_TRUE(tmr.try_configure(5000_Hz, 13).has_value());
+    TEST_ASSERT_TRUE(output::try_install_fade_service().has_value());
+    const std::function<void(output&)> actions[] = {
+        [](output& out) { std::ignore = out.try_register_fade_end_callback(nullptr); },
+        [](output& out) { std::ignore = out.try_register_fade_end_callback([] {}); },
+        [](output& out) { out.release(); },
+    };
+    for (const auto& action : actions) {
+        std::atomic<bool> started = false;
+        std::atomic<bool> finished = false;
+        auto token = std::make_shared<int>(0);
+        {
+            auto out = try_start(idfxx::gpio_18, tmr, channel::ch_0);
+            TEST_ASSERT_TRUE(out.has_value());
+            auto registered = out->try_register_fade_end_callback([&, token] {
+                action(*out);
+                started = true;
+                vTaskDelay(pdMS_TO_TICKS(100));
+                finished = true;
+            });
+            TEST_ASSERT_TRUE(registered.has_value());
+            TEST_ASSERT_TRUE(out->try_fade_to(1.0f, 20ms, fade_mode::wait_done).has_value());
+            vTaskDelay(pdMS_TO_TICKS(50));
+            TEST_ASSERT_TRUE(started);
+            TEST_ASSERT_FALSE(finished);
+        }
+        TEST_ASSERT_TRUE(finished);
+        TEST_ASSERT_EQUAL(1, token.use_count());
+        TEST_ASSERT_TRUE(try_stop(channel::ch_0).has_value());
+    }
+    output::uninstall_fade_service();
+}
+
+TEST_CASE("fade-end callback runs after a fade that ends during a flash write", "[idfxx][pwm][output][hw]") {
+    using namespace std::chrono_literals;
+    const auto* partition = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "log");
+    TEST_ASSERT_NOT_NULL(partition);
+    auto tmr = timer_0;
+    TEST_ASSERT_TRUE(tmr.try_configure(5000_Hz, 13).has_value());
+    auto out = try_start(idfxx::gpio_18, tmr, channel::ch_0);
+    TEST_ASSERT_TRUE(out.has_value());
+    TEST_ASSERT_TRUE(output::try_install_fade_service().has_value());
+    std::atomic<int> calls = 0;
+    TEST_ASSERT_TRUE(out->try_register_fade_end_callback([&] { ++calls; }).has_value());
+
+    // The flash cache is disabled for most of the erase. Different fade times make it likely that a
+    // fade ends in that time.
+    constexpr int fades = 10;
+    for (int i = 0; i < fades; ++i) {
+        const auto duration = std::chrono::milliseconds(10 + 7 * i);
+        TEST_ASSERT_TRUE(out->try_fade_to((i % 2) == 0 ? 1.0f : 0.0f, duration).has_value());
+        TEST_ASSERT_EQUAL(ESP_OK, esp_partition_erase_range(partition, 0, partition->size));
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    output::uninstall_fade_service();
+    vTaskDelay(pdMS_TO_TICKS(50));
+    TEST_ASSERT_EQUAL(fades, calls);
 }
 
 #if SOC_LEDC_SUPPORT_FADE_STOP
@@ -1153,12 +1302,9 @@ TEST_CASE("fade-end callback is not called for a fade that stop() ends", "[idfxx
     auto out = try_start(idfxx::gpio_18, tmr, channel::ch_0);
     TEST_ASSERT_TRUE(out.has_value());
     TEST_ASSERT_TRUE(output::try_install_fade_service().has_value());
-    static volatile int calls;
+    static std::atomic<int> calls;
     calls = 0;
-    auto registered = out->try_register_fade_end_callback([] {
-        calls = calls + 1;
-        return false;
-    });
+    auto registered = out->try_register_fade_end_callback([] { calls = calls + 1; });
     TEST_ASSERT_TRUE(registered.has_value());
 
     TEST_ASSERT_TRUE(out->try_fade_to(1.0f, 200ms).has_value());
@@ -1225,12 +1371,9 @@ TEST_CASE("a new fade replaces the fade in progress", "[idfxx][pwm][output][hw]"
     auto out = try_start(idfxx::gpio_18, tmr, channel::ch_0);
     TEST_ASSERT_TRUE(out.has_value());
     TEST_ASSERT_TRUE(output::try_install_fade_service().has_value());
-    static volatile int calls;
+    static std::atomic<int> calls;
     calls = 0;
-    auto registered = out->try_register_fade_end_callback([] {
-        calls = calls + 1;
-        return false;
-    });
+    auto registered = out->try_register_fade_end_callback([] { calls = calls + 1; });
     TEST_ASSERT_TRUE(registered.has_value());
 
     const auto start = std::chrono::steady_clock::now();
@@ -1244,6 +1387,7 @@ TEST_CASE("a new fade replaces the fade in progress", "[idfxx][pwm][output][hw]"
     output::uninstall_fade_service();
 
     TEST_ASSERT_TRUE(elapsed < 2s);
+    vTaskDelay(pdMS_TO_TICKS(50));
     TEST_ASSERT_EQUAL(1, calls);
     TEST_ASSERT_EQUAL(1u << 12, out->duty_ticks());
 }

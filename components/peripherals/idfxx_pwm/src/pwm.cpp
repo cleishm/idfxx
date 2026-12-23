@@ -18,6 +18,7 @@
 #include <esp_rom_sys.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
+#include <freertos/task.h>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -48,7 +49,66 @@ static_assert(std::to_underlying(channel::ch_7) == LEDC_CHANNEL_7);
 static_assert(std::to_underlying(fade_mode::no_wait) == LEDC_FADE_NO_WAIT);
 static_assert(std::to_underlying(fade_mode::wait_done) == LEDC_FADE_WAIT_DONE);
 
+// Locked while a fade-end callback of an output runs. An output keeps its mutex, so that it can
+// also wait for a callback that replaced or unregistered itself. It is recursive, because a
+// callback can use, release or destroy its own output. A task that locks it cannot hold another
+// mutex of this file, because the callback can use any output.
+class idfxx::pwm::detail::callback_mutex {
+public:
+    callback_mutex() = default;
+    ~callback_mutex() { vSemaphoreDelete(_mutex); }
+    callback_mutex(const callback_mutex&) = delete;
+    callback_mutex& operator=(const callback_mutex&) = delete;
+
+    void lock() { xSemaphoreTakeRecursive(_mutex, portMAX_DELAY); }
+    void unlock() { xSemaphoreGiveRecursive(_mutex); }
+
+private:
+    StaticSemaphore_t _storage;
+    SemaphoreHandle_t _mutex = xSemaphoreCreateRecursiveMutexStatic(&_storage);
+};
+
+// A fade-end callback. The channel, the output and the task that calls it share it.
+class idfxx::pwm::detail::fade_callback {
+public:
+    fade_callback(std::shared_ptr<callback_mutex> mutex, std::move_only_function<void()> function)
+        : _mutex(std::move(mutex))
+        , _function(std::move(function)) {}
+
+    void call() {
+        std::scoped_lock lock(*_mutex);
+        if (!_disabled) {
+            _calling = true;
+            _function();
+            _calling = false;
+        }
+        if (_disabled) {
+            _function = nullptr; // the output can wait for the end of this call
+        }
+    }
+
+    // Prevents further calls. Does not wait for a call that is in progress.
+    void disable() { _disabled = true; }
+
+    // Prevents further calls, and returns the function so that the caller can destroy it. The
+    // result is empty if the function itself is the caller. It is then destroyed after it returns.
+    // Requires the callback_mutex to be locked.
+    std::move_only_function<void()> take() {
+        disable();
+        return _calling ? nullptr : std::move(_function);
+    }
+
+private:
+    const std::shared_ptr<callback_mutex> _mutex;
+    std::atomic<bool> _disabled = false;
+    bool _calling = false;                     // protected by _mutex
+    std::move_only_function<void()> _function; // protected by _mutex
+};
+
 namespace {
+
+using detail::callback_mutex;
+using detail::fade_callback;
 
 const char* TAG = "idfxx::pwm";
 
@@ -71,7 +131,8 @@ timer_state timers[LEDC_SPEED_MODE_MAX][SOC_LEDC_TIMER_NUM];
 // mutexes of two channels.
 std::mutex config_mutex;
 
-using fade_callback = std::move_only_function<bool() const>;
+// Wakes the task that calls the fade-end callbacks. Null until the first callback is registered.
+SemaphoreHandle_t callback_sem = nullptr;
 
 // A task that waits for the end of a fade. It is in internal RAM, because the fade interrupt can
 // run while the flash cache is disabled.
@@ -108,7 +169,8 @@ struct fade_tracker {
     bool running = false;
     bool muted = false; // true if the callback is not called for the fade in progress
     fade_waiter* waiters = nullptr;
-    const fade_callback* callback = nullptr;
+    bool has_callback = false;
+    uint32_t ended = 0; // the fades that ended and that the callback was not called for yet
 
     void begin() {
         portENTER_CRITICAL(&mux);
@@ -132,6 +194,23 @@ struct fade_tracker {
             waiter.next = waiters;
             waiters = &waiter;
         }
+        portEXIT_CRITICAL(&mux);
+        return result;
+    }
+
+    // Sets if the channel has a callback. A new callback is not called for the fades that ended
+    // before.
+    void set_has_callback(bool value) {
+        portENTER_CRITICAL(&mux);
+        has_callback = value;
+        ended = 0;
+        portEXIT_CRITICAL(&mux);
+    }
+
+    // Returns how many times the callback must be called.
+    uint32_t take_ended() {
+        portENTER_CRITICAL(&mux);
+        const uint32_t result = std::exchange(ended, 0);
         portEXIT_CRITICAL(&mux);
         return result;
     }
@@ -185,12 +264,16 @@ struct fade_tracker {
 };
 
 // Called by the driver when a fade ends. The driver can also call it for a fade that was stopped.
+// It can run while the flash cache is disabled, so it only wakes the task that calls the callback.
 bool IRAM_ATTR on_fade_end(const ledc_cb_param_t*, void* user_arg) {
     auto* fade = static_cast<fade_tracker*>(user_arg);
     portENTER_CRITICAL_ISR(&fade->mux);
     const bool running = fade->running;
     fade_waiter* list = fade->waiters;
-    const fade_callback* callback = fade->muted ? nullptr : fade->callback;
+    const bool notify = running && fade->has_callback && !fade->muted;
+    if (notify) {
+        ++fade->ended;
+    }
     fade->running = false;
     fade->waiters = nullptr;
     portEXIT_CRITICAL_ISR(&fade->mux);
@@ -198,16 +281,19 @@ bool IRAM_ATTR on_fade_end(const ledc_cb_param_t*, void* user_arg) {
         return false;
     }
 
-    const bool yield = callback != nullptr && (*callback)();
     BaseType_t woken = pdFALSE;
+    if (notify) {
+        xSemaphoreGiveFromISR(callback_sem, &woken);
+    }
     while (list != nullptr) {
         fade_waiter* next = list->next; // the task can free the waiter once it is awake
         xSemaphoreGiveFromISR(list->sem, &woken);
         list = next;
     }
-    return yield || woken == pdTRUE;
+    return woken == pdTRUE;
 }
 
+#if SOC_LEDC_SUPPORT_FADE_STOP
 #if !CONFIG_FREERTOS_UNICORE
 void ipc_barrier_call(void* sem) {
     xSemaphoreGive(static_cast<SemaphoreHandle_t>(sem));
@@ -236,6 +322,7 @@ void isr_barrier() {
     vSemaphoreDelete(sem);
 #endif
 }
+#endif // SOC_LEDC_SUPPORT_FADE_STOP
 
 // Per-channel state protected by a mutex.
 // Tracks ownership (generation counter) and active status.
@@ -251,6 +338,7 @@ struct channel_state {
     uint32_t duty_ticks = 0; // the duty that was set last, or the target of the last fade
     idfxx::gpio::level idle_level = idfxx::gpio::level::low; // the level after the next teardown
     fade_tracker fade;
+    std::shared_ptr<fade_callback> callback; // called when a fade ends
 #if SOC_LEDC_GAMMA_CURVE_FADE_SUPPORTED
     uint32_t duty_changes = 0; // counts the changes that the driver was given
 #endif
@@ -258,6 +346,47 @@ struct channel_state {
     ledc_timer_t ledc_timer = LEDC_TIMER_0;
 };
 channel_state channels[LEDC_SPEED_MODE_MAX][SOC_LEDC_CHANNEL_NUM];
+
+// The task that calls the fade-end callbacks.
+void call_fade_callbacks(void*) {
+    while (true) {
+        xSemaphoreTake(callback_sem, portMAX_DELAY);
+        for (auto& mode_channels : channels) {
+            for (auto& state : mode_channels) {
+                std::shared_ptr<fade_callback> callback;
+                uint32_t ended;
+                {
+                    std::scoped_lock lock(state.mutex);
+                    ended = state.fade.take_ended();
+                    callback = state.callback;
+                }
+                // The callback can use the output, so no mutex is locked here.
+                for (; ended > 0; --ended) {
+                    callback->call();
+                }
+            }
+        }
+    }
+}
+
+// Starts the task that calls the fade-end callbacks, if it does not run yet. It then runs forever.
+void start_callback_task() {
+    [[maybe_unused]] static const bool started = [] {
+        static StaticSemaphore_t storage;
+        callback_sem = xSemaphoreCreateBinaryStatic(&storage);
+        if (xTaskCreate(
+                call_fade_callbacks,
+                "pwm_fade",
+                CONFIG_IDFXX_PWM_CALLBACK_TASK_STACK_SIZE,
+                nullptr,
+                CONFIG_IDFXX_PWM_CALLBACK_TASK_PRIORITY,
+                nullptr
+            ) != pdPASS) {
+            idfxx::raise_no_mem();
+        }
+        return true;
+    }();
+}
 
 // Records that the driver was given a new duty or a fade. Requires the channel_state to be locked.
 void mark_duty_changed([[maybe_unused]] channel_state& state) {
@@ -512,16 +641,15 @@ bool has_active_output(ledc_mode_t mode, unsigned int num) {
     return false;
 }
 
-// Replaces the fade-end callback of a channel. The previous one can be freed afterward. Requires
-// the channel_state to be locked.
-void set_fade_callback(channel_state& state, const fade_callback* callback) {
-    portENTER_CRITICAL(&state.fade.mux);
-    const bool replaced = state.fade.callback != nullptr;
-    state.fade.callback = callback;
-    portEXIT_CRITICAL(&state.fade.mux);
-    if (replaced) {
-        isr_barrier();
+// Replaces the fade-end callback of a channel. No call of the previous one starts afterward, but
+// one can be in progress. The output that registered it also shares it, so it is not destroyed
+// here. Requires the channel_state to be locked.
+void set_fade_callback(channel_state& state, std::shared_ptr<fade_callback> callback) {
+    if (state.callback) {
+        state.callback->disable();
     }
+    state.fade.set_has_callback(callback != nullptr);
+    state.callback = std::move(callback);
 }
 
 // Stops the fade that is in progress. The ESP32 cannot stop a fade, so this does nothing there.
@@ -1262,7 +1390,7 @@ static channel_state& channel_of(const timer& tmr, enum channel ch) {
 
 // Locks the channel of an output. The lock is not held if the output no longer drives the channel.
 static std::unique_lock<std::mutex>
-lock_channel(const timer& tmr, enum channel ch, std::optional<uint32_t> gen) {
+lock_channel(const timer& tmr, enum channel ch, const std::optional<uint32_t>& gen) {
     auto& state = channel_of(tmr, ch);
     std::unique_lock lock(state.mutex);
     if (!state.active || gen != state.gen) {
@@ -1275,7 +1403,7 @@ lock_channel(const timer& tmr, enum channel ch, std::optional<uint32_t> gen) {
 // driver waits for a fade, so none can be in progress while the channel is locked for the driver
 // call. The ESP32 cannot stop a fade, so this waits for its end there, with the channel not locked.
 static result<std::unique_lock<std::mutex>>
-lock_for_duty(const timer& tmr, enum channel ch, std::optional<uint32_t> gen) {
+lock_for_duty(const timer& tmr, enum channel ch, const std::optional<uint32_t>& gen) {
 #if SOC_LEDC_SUPPORT_FADE_STOP
     auto lock = lock_channel(tmr, ch, gen);
     if (!lock) {
@@ -1338,7 +1466,7 @@ static bool wait_for_periods(const timer& tmr, int count) {
 // if the end of an earlier change of the duty raises the interrupt during a multi-fade. This waits
 // until every earlier change has ended, with the channel not locked.
 static result<std::unique_lock<std::mutex>>
-lock_for_multi_fade(const timer& tmr, enum channel ch, std::optional<uint32_t> gen) {
+lock_for_multi_fade(const timer& tmr, enum channel ch, const std::optional<uint32_t>& gen) {
     const auto ledc_mode = to_ledc(tmr.speed_mode());
     std::optional<uint32_t> waited_for;
     while (true) {
@@ -1372,7 +1500,7 @@ template<typename Set>
 static result<void> change_duty(
     const timer& tmr,
     enum channel ch,
-    std::optional<uint32_t> gen,
+    const std::optional<uint32_t>& gen,
     uint32_t duty,
     Set&& set
 ) {
@@ -1400,7 +1528,7 @@ template<typename Lock, typename Start>
 static result<void> start_fade(
     const timer& tmr,
     enum channel ch,
-    std::optional<uint32_t> gen,
+    const std::optional<uint32_t>& gen,
     uint32_t target_duty,
     enum fade_mode mode,
     Lock&& lock_for_start,
@@ -1477,6 +1605,7 @@ output::output(output&& other) noexcept
     : _timer(other._timer)
     , _channel(other._channel)
     , _gen(std::exchange(other._gen, std::nullopt))
+    , _callback_mutex(std::move(other._callback_mutex))
     , _fade_cb(std::move(other._fade_cb)) {}
 
 output& output::operator=(output&& other) noexcept {
@@ -1485,6 +1614,7 @@ output& output::operator=(output&& other) noexcept {
         _timer = other._timer;
         _channel = other._channel;
         _gen = std::exchange(other._gen, std::nullopt);
+        _callback_mutex = std::move(other._callback_mutex);
         _fade_cb = std::move(other._fade_cb);
     }
     return *this;
@@ -1494,23 +1624,44 @@ output::~output() {
     _delete();
 }
 
+// Waits until no callback of an output runs, and destroys the function of `callback`. Does not wait
+// if a callback of the output is the caller. No mutex of this file can be locked.
+static void finish_callback(callback_mutex* mutex, fade_callback* callback) {
+    if (mutex == nullptr) {
+        return;
+    }
+    std::move_only_function<void()> function; // destroyed after the mutex is unlocked
+    std::scoped_lock lock(*mutex);
+    if (callback != nullptr) {
+        function = callback->take();
+    }
+}
+
+// A callback that is in progress can use this object at the same time. The mutex of the channel
+// protects the members until the callback has returned.
 void output::_delete() noexcept {
-    if (_gen) {
-        auto& state = channels[to_ledc(_timer.speed_mode())][std::to_underlying(_channel)];
+    // A moved-from output has no channel and no callback. It can be destroyed with the mutex of the
+    // channel locked.
+    if (!_gen && !_callback_mutex) {
+        return;
+    }
+    std::shared_ptr<callback_mutex> mutex;
+    std::shared_ptr<fade_callback> callback;
+    {
+        auto& state = channel_of(_timer, _channel);
         std::scoped_lock lock(state.mutex);
         if (state.active && _gen == state.gen) {
             _deconfigure_channel(to_ledc(_timer.speed_mode()), to_ledc(_channel), state.idle_level);
         }
-        _gen = std::nullopt;
+        mutex = _callback_mutex;
+        callback = std::exchange(_fade_cb, nullptr);
     }
-    _fade_cb.reset();
+    finish_callback(mutex.get(), callback.get());
+    _gen = std::nullopt;
 }
 
 bool output::is_active() const noexcept {
-    if (!_gen) {
-        return false;
-    }
-    auto& state = channels[to_ledc(_timer.speed_mode())][std::to_underlying(_channel)];
+    auto& state = channel_of(_timer, _channel);
     std::scoped_lock lock(state.mutex);
     return state.active && _gen == state.gen;
 }
@@ -1616,10 +1767,22 @@ result<void> output::try_stop(idfxx::gpio::level idle_level) {
 }
 
 enum channel output::release() noexcept {
-    if (auto lock = lock_channel(_timer, _channel, _gen)) {
-        // This object frees the callback, so the channel must not keep it.
-        set_fade_callback(channel_of(_timer, _channel), nullptr);
+    auto& state = channel_of(_timer, _channel);
+    std::shared_ptr<callback_mutex> mutex;
+    std::shared_ptr<fade_callback> callback;
+    {
+        std::scoped_lock lock(state.mutex);
+        if (state.active && _gen == state.gen) {
+            set_fade_callback(state, nullptr);
+            // This object no longer owns the channel. A callback that is in progress cannot
+            // register another callback with it.
+            ++state.gen;
+        }
+        mutex = _callback_mutex;
+        callback = std::exchange(_fade_cb, nullptr);
     }
+    finish_callback(mutex.get(), callback.get());
+    std::scoped_lock lock(state.mutex);
     _gen.reset();
     return _channel;
 }
@@ -1849,29 +2012,36 @@ result<std::vector<fade_param>> output::_try_fill_multi_fade_params(
 }
 #endif // SOC_LEDC_GAMMA_CURVE_FADE_SUPPORTED
 
-result<void>
-output::try_register_fade_end_callback(std::move_only_function<bool() const> callback) {
-    std::unique_ptr<fade_callback> new_cb;
-    if (callback) {
-        new_cb = std::make_unique<fade_callback>(std::move(callback));
-    }
-    auto lock = lock_channel(_timer, _channel, _gen);
-    if (!lock) {
-        return error(errc::invalid_state);
-    }
-    auto& state = channel_of(_timer, _channel);
-    if (new_cb) {
-        // This reports a fade service that is not installed.
-        ledc_cbs_t cbs{.fade_cb = on_fade_end};
-        if (auto err = ledc_cb_register(
-                to_ledc(_timer.speed_mode()), to_ledc(_channel), &cbs, &state.fade
-            );
-            err != ESP_OK) {
-            return error(err);
+result<void> output::try_register_fade_end_callback(std::move_only_function<void()> callback) {
+    std::shared_ptr<callback_mutex> mutex;
+    std::shared_ptr<fade_callback> previous;
+    {
+        auto lock = lock_channel(_timer, _channel, _gen);
+        if (!lock) {
+            return error(errc::invalid_state);
         }
+        auto& state = channel_of(_timer, _channel);
+        std::shared_ptr<fade_callback> next;
+        if (callback) {
+            // This reports a fade service that is not installed.
+            ledc_cbs_t cbs{.fade_cb = on_fade_end};
+            if (auto err = ledc_cb_register(
+                    to_ledc(_timer.speed_mode()), to_ledc(_channel), &cbs, &state.fade
+                );
+                err != ESP_OK) {
+                return error(err);
+            }
+            start_callback_task();
+            if (!_callback_mutex) {
+                _callback_mutex = std::make_shared<callback_mutex>();
+            }
+            next = std::make_shared<fade_callback>(_callback_mutex, std::move(callback));
+        }
+        set_fade_callback(state, next);
+        previous = std::exchange(_fade_cb, std::move(next));
+        mutex = _callback_mutex;
     }
-    set_fade_callback(state, new_cb.get());
-    _fade_cb = std::move(new_cb);
+    finish_callback(mutex.get(), previous.get());
     return {};
 }
 

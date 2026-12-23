@@ -175,6 +175,10 @@ class output;
 struct output_config;
 template<int N, speed_mode M>
 struct timer_constant;
+namespace detail {
+class callback_mutex;
+class fade_callback;
+} // namespace detail
 /** @endcond */
 
 // ======================================================================
@@ -1515,21 +1519,36 @@ public:
     /**
      * @brief Registers a callback for fade-end events.
      *
-     * The callback runs in ISR context and should return true if a
-     * higher-priority task was woken. It must not throw, as throwing is not
-     * permitted in ISR context. Any previously registered callback on
-     * this output is replaced. The callback is automatically unregistered
-     * when the output is destroyed or released, or no longer drives the channel.
+     * The callback is called once for each fade that reaches its end. It is not called for a fade
+     * that is stopped before its end. The callback replaces the previous callback of this output.
+     * It is unregistered when the output is destroyed or released, or no longer drives the channel.
      *
-     * @warning The fade interrupt also runs while the flash cache is disabled, but the callback is
-     * in flash. The app crashes if a fade with a callback ends during a write to flash, for example
-     * an NVS commit. Do not write to flash while such a fade runs.
+     * The callback runs in a task that all PWM outputs share, a short time after the end of the
+     * fade. If the fade ends during a write to flash, the callback runs after the write. A function
+     * that waits for the fade with fade_mode::wait_done can return before the callback runs. A
+     * change of the duty, a new fade or fade_stop() after the end of the fade does not prevent the
+     * call.
+     *
+     * The callback can block, and it can use, release or destroy any output. While it runs, no
+     * other fade-end callback runs. It must not throw.
+     *
+     * A callback that starts another fade can start the output again after stop(), if it was
+     * already called. To prevent this, register an empty callback before the call of stop().
+     *
+     * Destroying or releasing the output, and registering another callback, wait until a call of
+     * the callback that is in progress returns. Do not hold a lock that the callback needs during
+     * these operations. They do not wait if the callback itself calls them. They also do not wait
+     * for a callback that assigned another output to its own output.
+     *
+     * The first registration creates the task, which then runs until the device restarts. Its stack
+     * size and priority are set with `CONFIG_IDFXX_PWM_CALLBACK_TASK_STACK_SIZE` and
+     * `CONFIG_IDFXX_PWM_CALLBACK_TASK_PRIORITY`.
      *
      * @param callback Fade-end callback. An empty callback removes the registered one.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
      * @throws std::system_error on failure.
      */
-    void register_fade_end_callback(std::move_only_function<bool() const> callback) {
+    void register_fade_end_callback(std::move_only_function<void()> callback) {
         unwrap(try_register_fade_end_callback(std::move(callback)));
     }
 #endif
@@ -1537,22 +1556,37 @@ public:
     /**
      * @brief Registers a callback for fade-end events.
      *
-     * The callback runs in ISR context and should return true if a
-     * higher-priority task was woken. It must not throw, as throwing is not
-     * permitted in ISR context. Any previously registered callback on
-     * this output is replaced. The callback is automatically unregistered
-     * when the output is destroyed or released, or no longer drives the channel.
+     * The callback is called once for each fade that reaches its end. It is not called for a fade
+     * that is stopped before its end. The callback replaces the previous callback of this output.
+     * It is unregistered when the output is destroyed or released, or no longer drives the channel.
      *
-     * @warning The fade interrupt also runs while the flash cache is disabled, but the callback is
-     * in flash. The app crashes if a fade with a callback ends during a write to flash, for example
-     * an NVS commit. Do not write to flash while such a fade runs.
+     * The callback runs in a task that all PWM outputs share, a short time after the end of the
+     * fade. If the fade ends during a write to flash, the callback runs after the write. A function
+     * that waits for the fade with fade_mode::wait_done can return before the callback runs. A
+     * change of the duty, a new fade or fade_stop() after the end of the fade does not prevent the
+     * call.
+     *
+     * The callback can block, and it can use, release or destroy any output. While it runs, no
+     * other fade-end callback runs. It must not throw.
+     *
+     * A callback that starts another fade can start the output again after stop(), if it was
+     * already called. To prevent this, register an empty callback before the call of stop().
+     *
+     * Destroying or releasing the output, and registering another callback, wait until a call of
+     * the callback that is in progress returns. Do not hold a lock that the callback needs during
+     * these operations. They do not wait if the callback itself calls them. They also do not wait
+     * for a callback that assigned another output to its own output.
+     *
+     * The first registration creates the task, which then runs until the device restarts. Its stack
+     * size and priority are set with `CONFIG_IDFXX_PWM_CALLBACK_TASK_STACK_SIZE` and
+     * `CONFIG_IDFXX_PWM_CALLBACK_TASK_PRIORITY`.
      *
      * @param callback Fade-end callback. An empty callback removes the registered one.
      * @return Success, or an error.
      * @retval fail Fade service not installed.
      */
     [[nodiscard]] result<void>
-    try_register_fade_end_callback(std::move_only_function<bool() const> callback);
+    try_register_fade_end_callback(std::move_only_function<void()> callback);
 
 #if SOC_LEDC_SUPPORT_FADE_STOP
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
@@ -1709,7 +1743,8 @@ private:
     class timer _timer;
     enum channel _channel;
     std::optional<uint32_t> _gen;
-    std::unique_ptr<std::move_only_function<bool() const>> _fade_cb;
+    std::shared_ptr<detail::callback_mutex> _callback_mutex;
+    std::shared_ptr<detail::fade_callback> _fade_cb;
 };
 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS

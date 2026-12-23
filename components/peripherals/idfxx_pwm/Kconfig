@@ -1,0 +1,20 @@
+menu "IDFXX PWM"
+
+    config IDFXX_PWM_CALLBACK_TASK_STACK_SIZE
+        int "Stack size of the task that calls the fade-end callbacks (bytes)"
+        default 4096
+        range 2048 65536
+        help
+            The fade-end callbacks of all PWM outputs run in one task. The task is created when
+            the first callback is registered. Increase this value if a callback needs more stack.
+
+    config IDFXX_PWM_CALLBACK_TASK_PRIORITY
+        int "Priority of the task that calls the fade-end callbacks"
+        default 20
+        range 1 24
+        help
+            The FreeRTOS priority of the task that calls the fade-end callbacks. With a high
+            priority, a callback runs sooner after the end of its fade. A callback that uses the
+            CPU for a long time then delays the tasks with a lower priority.
+
+endmenu
