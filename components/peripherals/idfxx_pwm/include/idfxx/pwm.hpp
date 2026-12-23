@@ -86,8 +86,26 @@ enum class channel : int {
  * @headerfile <idfxx/pwm>
  * @brief PWM timer clock source.
  *
- * Selects the clock source for the timer. With the default, `auto_select`,
- * the driver chooses the best source for the requested frequency.
+ * All low-speed timers share one clock. A timer can only be configured with a source that is
+ * compatible with the other configured timers:
+ * - On the ESP32 and ESP32-S2, `apb` and `ref_tick` can be used together. No other sources can.
+ * - On other targets, every timer must use the same source.
+ *
+ * The high-speed timers of the ESP32 do not share a clock.
+ *
+ * With `auto_select`, the timer uses the first source that can make the requested frequency and
+ * resolution, and that is compatible with the other configured timers. The sources are tried in
+ * this order:
+ * - ESP32: `ref_tick`, `apb`, `rc_fast` (not for high-speed timers).
+ * - ESP32-S2: `ref_tick`, `apb`, `xtal`, `rc_fast`.
+ * - ESP32-S3 and ESP32-C3: `apb`, `xtal`, `rc_fast`.
+ * - ESP32-C6, ESP32-H2 and ESP32-P4: `xtal`, `pll_div`, `rc_fast`.
+ *
+ * A source can make a frequency if the source's frequency divided by
+ * `frequency * (1 << resolution_bits)` is from 1 to just under 1024.
+ *
+ * Only `rc_fast` and `xtal` can continue to run in light sleep. Use one of them with
+ * `sleep_mode::keep_alive`. The ESP32 only has `rc_fast`.
  */
 enum class clk_source : int {
     auto_select = 0, ///< Automatic clock source selection
@@ -98,20 +116,33 @@ enum class clk_source : int {
     ref_tick, ///< REF_TICK clock (1 MHz, ESP32 only)
 #endif
 #if SOC_LEDC_SUPPORT_PLL_DIV_CLOCK
-    pll_div, ///< PLL divided clock
+    pll_div, ///< PLL divided clock (80 MHz, or 96 MHz on the ESP32-H2)
 #endif
 #if SOC_LEDC_SUPPORT_XTAL_CLOCK
-    xtal, ///< XTAL clock
+    xtal, ///< XTAL clock (40 MHz, or 32 MHz on the ESP32-H2)
 #endif
+    rc_fast, ///< Internal RC oscillator (8 to 20 MHz, depending on the target). Low-speed mode
+             ///< only.
 };
 
 /**
  * @headerfile <idfxx/pwm>
  * @brief Fade operation blocking mode.
+ *
+ * With `wait_done`, the function fails with `std::errc::operation_canceled` if the fade is stopped
+ * before its end. A new duty, a new fade, output::stop(), output::fade_stop() and
+ * output::uninstall_fade_service() stop a fade. A fade also stops when its output no longer drives
+ * the channel (see output::is_active()).
+ *
+ * A fade does not advance while its timer is paused, so `wait_done` then also waits until the timer
+ * is resumed.
+ *
+ * On the ESP32, a fade cannot be stopped. It always runs until its end, and `wait_done` waits for
+ * that.
  */
 enum class fade_mode : int {
     no_wait = 0, ///< Return immediately while the fade runs in the background
-    wait_done,   ///< Block until the fade completes
+    wait_done,   ///< Block until the fade ends
 };
 
 /**
@@ -121,7 +152,7 @@ enum class fade_mode : int {
 enum class sleep_mode : int {
     no_alive_no_pd = 0, ///< No output, keep power domain on (default)
     no_alive_allow_pd,  ///< No output, allow power domain off (saves power)
-    keep_alive,         ///< Maintain PWM output during light sleep
+    keep_alive,         ///< Maintain PWM output during light sleep (needs `rc_fast` or `xtal`)
 };
 
 /**
@@ -144,6 +175,10 @@ class output;
 struct output_config;
 template<int N, speed_mode M>
 struct timer_constant;
+namespace detail {
+class callback_mutex;
+class fade_callback;
+} // namespace detail
 /** @endcond */
 
 // ======================================================================
@@ -186,7 +221,7 @@ public:
         idfxx::required<quanta::frequency::hertz> frequency;
         /// Duty resolution in bits (1 to SOC_LEDC_TIMER_BIT_WIDTH).
         uint8_t resolution_bits = 13;
-        /// Clock source selection.
+        /// Clock source selection. The low-speed timers share one clock, as `clk_source` describes.
         enum clk_source clk_source = clk_source::auto_select;
     };
 
@@ -209,6 +244,16 @@ public:
      *
      * Sets up the timer's frequency, resolution, and clock source.
      * Must be called before creating any output bound to this timer.
+     *
+     * All low-speed timers share one clock. The timers that are already configured limit the clock
+     * sources that this timer can use. If timers need different frequencies, configure the timer
+     * with the highest `frequency * (1 << resolution_bits)` first, or give every timer the same
+     * `clk_source`.
+     *
+     * A configured timer can be configured again. While an active output uses the timer, the
+     * frequency and the clock source can change, but the resolution cannot. The outputs keep their
+     * duty cycle. An output is active until it is destroyed or the free function stop() stops it.
+     * output::stop() and output::release() leave the channel active.
      *
      * @param cfg Timer configuration.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
@@ -242,10 +287,23 @@ public:
      * Sets up the timer's frequency, resolution, and clock source.
      * Must be called before creating any output bound to this timer.
      *
+     * All low-speed timers share one clock. The timers that are already configured limit the clock
+     * sources that this timer can use. If timers need different frequencies, configure the timer
+     * with the highest `frequency * (1 << resolution_bits)` first, or give every timer the same
+     * `clk_source`.
+     *
+     * A configured timer can be configured again. While an active output uses the timer, the
+     * frequency and the clock source can change, but the resolution cannot. The outputs keep their
+     * duty cycle. An output is active until it is destroyed or the free function stop() stops it.
+     * output::stop() and output::release() leave the channel active.
+     *
      * @param cfg Timer configuration.
      * @return Success, or an error.
      *
-     * @retval invalid_arg Invalid frequency (zero) or resolution.
+     * @retval invalid_arg Invalid frequency (zero) or resolution, or `clk_source::rc_fast` for a
+     *         high-speed timer.
+     * @retval invalid_state The timer needs a different clock source than the other configured
+     *         timers, or the resolution changes while an active output uses the timer.
      * @retval fail Requested frequency cannot be achieved.
      */
     [[nodiscard]] result<void> try_configure(const config& cfg);
@@ -258,11 +316,55 @@ public:
      * @param frequency PWM frequency.
      * @param resolution_bits Duty resolution in bits (default: 13).
      * @return Success, or an error.
+     *
+     * @retval invalid_arg Invalid frequency (zero) or resolution.
+     * @retval invalid_state The timer needs a different clock source than the other configured
+     *         timers, or the resolution changes while an active output uses the timer.
+     * @retval fail Requested frequency cannot be achieved.
      */
     [[nodiscard]] result<void>
     try_configure(quanta::frequency::hertz frequency, uint8_t resolution_bits = 13) {
         return try_configure({.frequency = frequency, .resolution_bits = resolution_bits});
     }
+
+#ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
+    /**
+     * @brief Removes the timer's configuration.
+     *
+     * The timer stops, and other timers no longer have to use a clock source that is compatible
+     * with it. Automatic allocation can then select the timer again. This has no effect on a timer
+     * that is not configured. On the ESP32, a fade that was in progress when its output was stopped
+     * cannot be ended early. This waits until such a fade on the timer ends. If the timer is
+     * paused, it runs again during the wait.
+     *
+     * This fails if an active output uses the timer. An output is active until it is destroyed or
+     * the free function stop() stops it. output::stop() and output::release() leave the channel
+     * active.
+     *
+     * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
+     * @throws std::system_error on failure.
+     */
+    void deconfigure() { unwrap(try_deconfigure()); }
+#endif
+
+    /**
+     * @brief Removes the timer's configuration.
+     *
+     * The timer stops, and other timers no longer have to use a clock source that is compatible
+     * with it. Automatic allocation can then select the timer again. This has no effect on a timer
+     * that is not configured. On the ESP32, a fade that was in progress when its output was stopped
+     * cannot be ended early. This waits until such a fade on the timer ends. If the timer is
+     * paused, it runs again during the wait.
+     *
+     * This fails if an active output uses the timer. An output is active until it is destroyed or
+     * the free function stop() stops it. output::stop() and output::release() leave the channel
+     * active.
+     *
+     * @return Success, or an error.
+     *
+     * @retval invalid_state An active output uses the timer.
+     */
+    result<void> try_deconfigure();
 
     /**
      * @brief Returns true if the timer has been configured.
@@ -270,7 +372,7 @@ public:
      * This reflects global state. Every copy of the same timer identifier
      * sees the same configured status.
      *
-     * @return True if configure() has been called for this timer.
+     * @return True if the timer is configured.
      */
     [[nodiscard]] bool is_configured() const noexcept;
 
@@ -284,9 +386,22 @@ public:
     [[nodiscard]] uint8_t resolution_bits() const noexcept;
 
     /**
+     * @brief Returns the clock source that the timer runs from.
+     *
+     * If the timer was configured with `clk_source::auto_select`, this is the source that was
+     * selected.
+     *
+     * @return The clock source, or std::nullopt if the timer is not configured.
+     */
+    [[nodiscard]] std::optional<enum clk_source> clk_source() const noexcept;
+
+    /**
      * @brief Returns the maximum duty ticks for the configured resolution.
      *
      * Equal to `1 << resolution_bits()`. Returns 1 if not configured.
+     *
+     * With a resolution of SOC_LEDC_TIMER_BIT_WIDTH bits, the hardware cannot output a duty cycle
+     * of 100%. An output that is set to the maximum then outputs one tick less.
      *
      * @return Maximum duty ticks.
      */
@@ -325,7 +440,7 @@ public:
     /**
      * @brief Changes the timer frequency.
      *
-     * The timer must have been configured first via configure().
+     * The timer must have been configured first via configure(). The timer keeps its clock source.
      *
      * @param frequency New PWM frequency.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
@@ -337,13 +452,14 @@ public:
     /**
      * @brief Changes the timer frequency.
      *
-     * The timer must have been configured first via configure().
+     * The timer must have been configured first via configure(). The timer keeps its clock source.
      *
      * @param frequency New PWM frequency.
      * @return Success, or an error.
      *
-     * @retval invalid_arg Invalid frequency or timer not configured.
-     * @retval fail Requested frequency cannot be achieved.
+     * @retval invalid_arg Invalid frequency (zero).
+     * @retval invalid_state Timer not configured.
+     * @retval fail The timer's clock source cannot make the requested frequency.
      */
     [[nodiscard]] result<void> try_set_frequency(quanta::frequency::hertz frequency);
 
@@ -351,7 +467,8 @@ public:
     /**
      * @brief Changes the timer period.
      *
-     * The timer must have been configured first via configure().
+     * The timer must have been configured first via configure(). The period is set as a frequency,
+     * which is rounded to the nearest whole hertz.
      *
      * @tparam Rep Duration representation type.
      * @tparam Period Duration period type.
@@ -373,7 +490,8 @@ public:
     /**
      * @brief Changes the timer period.
      *
-     * The timer must have been configured first via configure().
+     * The timer must have been configured first via configure(). The period is set as a frequency,
+     * which is rounded to the nearest whole hertz.
      *
      * @tparam Rep Duration representation type.
      * @tparam Period Duration period type.
@@ -381,20 +499,31 @@ public:
      * @return Success, or an error.
      *
      * @retval invalid_arg Invalid period (zero or negative).
-     * @retval fail Requested period cannot be achieved.
+     * @retval invalid_state Timer not configured.
+     * @retval fail The timer's clock source cannot make the requested period, or the period is
+     *         longer than 1 second.
      */
     template<typename Rep, typename Period>
     [[nodiscard]] result<void> try_set_period(const std::chrono::duration<Rep, Period>& period) {
-        auto ns = std::chrono::ceil<std::chrono::nanoseconds>(period).count();
+        constexpr int64_t ns_per_second = 1'000'000'000;
+        const int64_t ns =
+            idfxx::chrono::detail::saturating_ceil<std::chrono::nanoseconds>(period).count();
         if (ns <= 0) {
             return error(errc::invalid_arg);
         }
-        return try_set_frequency(quanta::frequency::hertz{1'000'000'000 / ns});
+        if (ns > ns_per_second) {
+            return error(is_configured() ? errc::fail : errc::invalid_state);
+        }
+        return try_set_frequency(quanta::frequency::hertz{(ns_per_second + ns / 2) / ns});
     }
 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
     /**
      * @brief Pauses the timer counter.
+     *
+     * A fade does not advance while its timer is paused. A multi-fade cannot start, and fails with
+     * `idfxx::errc::invalid_state`. On the ESP32, starting an output, setting a duty and starting a
+     * fade also fail with this error while the timer is paused.
      *
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
      * @throws std::system_error on failure.
@@ -404,6 +533,10 @@ public:
 
     /**
      * @brief Pauses the timer counter.
+     *
+     * A fade does not advance while its timer is paused. A multi-fade cannot start, and fails with
+     * `idfxx::errc::invalid_state`. On the ESP32, starting an output, setting a duty and starting a
+     * fade also fail with this error while the timer is paused.
      *
      * @return Success, or an error.
      */
@@ -509,6 +642,10 @@ struct output_config {
  *
  * Configures the specified channel to output PWM on the given GPIO pin
  * using the provided timer's frequency and resolution.
+ * An output that already uses the channel or the GPIO pin is stopped, and becomes inactive.
+ * On the ESP32, a fade that was in progress when an output was stopped cannot be ended early. If
+ * the channel still runs such a fade, this waits until the fade ends. This fails if the timer of
+ * the fade is paused.
  *
  * @param gpio GPIO pin for the output.
  * @param tmr Configured timer to use. Must have been configured via timer::configure().
@@ -544,7 +681,15 @@ start(idfxx::gpio gpio, const timer& tmr, enum channel ch, const output_config& 
  *
  * Finds a timer already configured with matching parameters, or allocates
  * and configures a new one. Then finds a free channel and starts PWM output.
+ * If this fails, a timer that it configured is deconfigured again.
  * Only low-speed mode timers and channels are considered.
+ * An output that already uses the GPIO pin is stopped, and becomes inactive.
+ * `clk_source::auto_select` matches a timer with any clock source.
+ * If no channel is free, an output that already uses the GPIO pin is replaced on its channel.
+ * A paused timer is not reused.
+ *
+ * The timer stays configured after the output is destroyed. Call timer::deconfigure() on
+ * output::timer() if another timer needs a different clock source.
  *
  * @param gpio GPIO pin for the output.
  * @param cfg Timer configuration (frequency, resolution, clock source).
@@ -580,13 +725,18 @@ void stop(
  *
  * Configures the specified channel to output PWM on the given GPIO pin
  * using the provided timer's frequency and resolution.
+ * An output that already uses the channel or the GPIO pin is stopped, and becomes inactive.
+ * On the ESP32, a fade that was in progress when an output was stopped cannot be ended early. If
+ * the channel still runs such a fade, this waits until the fade ends. This fails if the timer of
+ * the fade is paused.
  *
  * @param gpio GPIO pin for the output.
  * @param tmr Configured timer to use. Must have been configured via timer::configure().
  * @param ch Channel slot to use.
  * @return The active output, or an error.
  *
- * @retval invalid_state Timer not configured.
+ * @retval invalid_state Timer not configured. On the ESP32, also if the timer is paused, or if the
+ *         channel still runs a fade whose timer is paused.
  * @retval invalid_arg GPIO not connected or invalid channel.
  *
  * @code
@@ -613,7 +763,8 @@ void stop(
  * @param cfg Output configuration.
  * @return The active output, or an error.
  *
- * @retval invalid_state Timer not configured.
+ * @retval invalid_state Timer not configured. On the ESP32, also if the timer is paused, or if the
+ *         channel still runs a fade whose timer is paused.
  * @retval invalid_arg GPIO not connected, invalid channel, or `cfg.duty` is NaN.
  */
 [[nodiscard]] result<output>
@@ -625,7 +776,15 @@ try_start(idfxx::gpio gpio, const timer& tmr, enum channel ch, const output_conf
  *
  * Finds a timer already configured with matching parameters, or allocates
  * and configures a new one. Then finds a free channel and starts PWM output.
+ * If this fails, a timer that it configured is deconfigured again.
  * Only low-speed mode timers and channels are considered.
+ * An output that already uses the GPIO pin is stopped, and becomes inactive.
+ * `clk_source::auto_select` matches a timer with any clock source.
+ * If no channel is free, an output that already uses the GPIO pin is replaced on its channel.
+ * A paused timer is not reused.
+ *
+ * The timer stays configured after the output is destroyed. Call timer::deconfigure() on
+ * output::timer() if another timer needs a different clock source.
  *
  * @param gpio GPIO pin for the output.
  * @param cfg Timer configuration (frequency, resolution, clock source).
@@ -633,6 +792,8 @@ try_start(idfxx::gpio gpio, const timer& tmr, enum channel ch, const output_conf
  *
  * @retval not_found No free timer or channel available.
  * @retval invalid_arg GPIO not connected or invalid configuration.
+ * @retval invalid_state A new timer needs a different clock source than the configured timers.
+ * @retval fail Requested frequency cannot be achieved.
  *
  * @code
  * using namespace quanta::frequency_literals;
@@ -656,6 +817,8 @@ try_start(idfxx::gpio gpio, const timer& tmr, enum channel ch, const output_conf
  *
  * @retval not_found No free timer or channel available.
  * @retval invalid_arg GPIO not connected, invalid configuration, or `out_cfg.duty` is NaN.
+ * @retval invalid_state A new timer needs a different clock source than the configured timers.
+ * @retval fail Requested frequency cannot be achieved.
  */
 [[nodiscard]] result<output>
 try_start(idfxx::gpio gpio, const timer::config& cfg, const output_config& out_cfg);
@@ -690,7 +853,8 @@ get_timer(enum channel ch, enum speed_mode mode = speed_mode::low_speed);
  *
  * @param ch Channel to stop.
  * @param mode Speed mode group (defaults to low_speed).
- * @param idle_level Output level after stopping.
+ * @param idle_level Output level after stopping. The GPIO keeps driving this level. If the output
+ *                   is inverted, the level is inverted too.
  * @return Success, or an error.
  */
 result<void> try_stop(
@@ -733,7 +897,11 @@ public:
     /**
      * @brief Destroys the output, stopping PWM on the bound GPIO.
      *
-     * Sets the output to idle low level.
+     * The GPIO keeps driving an idle level. This is the level that stop() set, if the output is
+     * stopped. Otherwise it is low, or high if the output is inverted.
+     *
+     * The GPIO stays an output. Before another device drives the same line, make the GPIO an input
+     * with gpio::set_direction().
      */
     ~output();
 
@@ -765,16 +933,16 @@ public:
     /**
      * @brief Returns the current duty cycle as a ratio.
      *
-     * @return Duty ratio in range [0.0, 1.0].
+     * @return Duty ratio in range [0.0, 1.0], or 0 if the output no longer drives the channel.
      */
     [[nodiscard]] float duty() const;
 
     /**
      * @brief Returns the current duty cycle in ticks.
      *
-     * Returns the duty at the current point in the PWM cycle.
+     * Returns the duty that was set last. After a fade starts, this is the target duty of the fade.
      *
-     * @return Current duty ticks.
+     * @return Current duty ticks, or 0 if the output no longer drives the channel.
      */
     [[nodiscard]] uint32_t duty_ticks() const;
 
@@ -782,7 +950,9 @@ public:
     /**
      * @brief Sets the PWM duty cycle as a ratio.
      *
-     * Thread-safe. The new duty takes effect on the next PWM cycle.
+     * Thread-safe. The new duty takes effect on the next PWM cycle. A fade in progress is stopped,
+     * and its fade-end callback is not called. On the ESP32, a fade cannot be stopped, so this
+     * waits until the fade ends. On the ESP32, this fails if the timer is paused.
      *
      * @param duty Duty ratio in range [0.0, 1.0]. A value outside this range is clamped to it.
      *             NaN is rejected.
@@ -795,13 +965,15 @@ public:
     /**
      * @brief Sets the PWM duty cycle as a ratio.
      *
-     * Thread-safe. The new duty takes effect on the next PWM cycle.
+     * Thread-safe. The new duty takes effect on the next PWM cycle. A fade in progress is stopped,
+     * and its fade-end callback is not called. On the ESP32, a fade cannot be stopped, so this
+     * waits until the fade ends. On the ESP32, this fails if the timer is paused.
      *
      * @param duty Duty ratio in range [0.0, 1.0]. A value outside this range is clamped to it.
      *             NaN is rejected.
      * @return Success, or an error.
      *
-     * @retval invalid_state The output was stopped or released.
+     * @retval invalid_state The output no longer drives the channel (see is_active()).
      * @retval invalid_arg @p duty is NaN.
      */
     [[nodiscard]] result<void> try_set_duty(float duty);
@@ -810,7 +982,7 @@ public:
     /**
      * @brief Sets the PWM duty cycle in ticks.
      *
-     * Thread-safe.
+     * Thread-safe. A fade in progress is stopped, as set_duty() describes.
      *
      * @param duty Duty in ticks, in range [0, max_ticks()].
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
@@ -821,12 +993,13 @@ public:
     /**
      * @brief Sets the PWM duty cycle in ticks with high point.
      *
-     * Thread-safe.
+     * Thread-safe. A fade in progress is stopped, as set_duty() describes.
      *
      * @param duty Duty in ticks, in range [0, max_ticks()].
      * @param hpoint High point in the PWM cycle, in ticks, in range [0, max_ticks()).
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
-     * @throws std::system_error with `idfxx::errc::invalid_arg` if @p hpoint is out of range.
+     * @throws std::system_error with `idfxx::errc::invalid_arg` if @p duty or @p hpoint is
+     *         out of range.
      * @throws std::system_error on other failures.
      */
     void set_duty_ticks(uint32_t duty, uint32_t hpoint) {
@@ -837,22 +1010,27 @@ public:
     /**
      * @brief Sets the PWM duty cycle in ticks.
      *
-     * Thread-safe.
+     * Thread-safe. A fade in progress is stopped, as set_duty() describes.
      *
      * @param duty Duty in ticks, in range [0, max_ticks()].
      * @return Success, or an error.
+     *
+     * @retval invalid_state The output no longer drives the channel (see is_active()).
+     * @retval invalid_arg @p duty is out of range.
      */
     [[nodiscard]] result<void> try_set_duty_ticks(uint32_t duty);
 
     /**
      * @brief Sets the PWM duty cycle in ticks with high point.
      *
-     * Thread-safe.
+     * Thread-safe. A fade in progress is stopped, as set_duty() describes.
      *
      * @param duty Duty in ticks, in range [0, max_ticks()].
      * @param hpoint High point in the PWM cycle, in ticks, in range [0, max_ticks()).
      * @return Success, or an error.
-     * @retval idfxx::errc::invalid_arg @p hpoint is out of range.
+     *
+     * @retval invalid_state The output no longer drives the channel (see is_active()).
+     * @retval invalid_arg @p duty or @p hpoint is out of range.
      */
     [[nodiscard]] result<void> try_set_duty_ticks(uint32_t duty, uint32_t hpoint);
 
@@ -867,9 +1045,12 @@ public:
     /**
      * @brief Sets the PWM duty cycle as a pulse width duration.
      *
+     * Thread-safe. A fade in progress is stopped, as set_duty() describes.
+     *
      * @tparam Rep Duration representation type.
      * @tparam Period Duration period type.
-     * @param width Pulse width duration.
+     * @param width Pulse width duration. A negative width is treated as zero. A width longer than
+     *              the PWM period is clamped to the period.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
      * @throws std::system_error on failure.
      *
@@ -887,17 +1068,23 @@ public:
     /**
      * @brief Sets the PWM duty cycle as a pulse width duration.
      *
+     * Thread-safe. A fade in progress is stopped, as set_duty() describes.
+     *
      * @tparam Rep Duration representation type.
      * @tparam Period Duration period type.
-     * @param width Pulse width duration.
+     * @param width Pulse width duration. A negative width is treated as zero. A width longer than
+     *              the PWM period is clamped to the period.
      * @return Success, or an error.
      *
-     * @retval invalid_state Timer not configured.
+     * @retval invalid_state Timer not configured, or the output no longer drives the channel (see
+     *         is_active()).
      */
     template<typename Rep, typename Period>
     [[nodiscard]] result<void>
     try_set_pulse_width(const std::chrono::duration<Rep, Period>& width) {
-        return _try_set_pulse_width(std::chrono::ceil<std::chrono::nanoseconds>(width));
+        return _try_set_pulse_width(
+            idfxx::chrono::detail::saturating_ceil<std::chrono::nanoseconds>(width)
+        );
     }
 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
@@ -906,6 +1093,10 @@ public:
      *
      * Requires the fade service to be installed via install_fade_service().
      *
+     * Thread-safe. The fade starts from the current duty. It replaces a fade in progress, whose
+     * fade-end callback is not called. On the ESP32, a fade cannot be stopped, so this first waits
+     * until the fade in progress ends. On the ESP32, this fails if the timer is paused.
+     *
      * @tparam Rep Duration representation type.
      * @tparam Period Duration period type.
      * @param target Duty ratio in range [0.0, 1.0]. A value outside this range is clamped to it.
@@ -913,7 +1104,7 @@ public:
      * @param duration Fade duration, rounded up to whole milliseconds. A negative duration is
      *                 treated as zero. A duration longer than the driver supports is clamped to
      *                 the longest duration that it supports.
-     * @param mode Whether to block until the fade completes.
+     * @param mode Whether to block until the fade ends (see fade_mode).
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
      * @throws std::system_error on failure.
      */
@@ -932,6 +1123,10 @@ public:
      *
      * Requires the fade service to be installed via install_fade_service().
      *
+     * Thread-safe. The fade starts from the current duty. It replaces a fade in progress, whose
+     * fade-end callback is not called. On the ESP32, a fade cannot be stopped, so this first waits
+     * until the fade in progress ends. On the ESP32, this fails if the timer is paused.
+     *
      * @tparam Rep Duration representation type.
      * @tparam Period Duration period type.
      * @param target Duty ratio in range [0.0, 1.0]. A value outside this range is clamped to it.
@@ -939,11 +1134,14 @@ public:
      * @param duration Fade duration, rounded up to whole milliseconds. A negative duration is
      *                 treated as zero. A duration longer than the driver supports is clamped to
      *                 the longest duration that it supports.
-     * @param mode Whether to block until the fade completes.
+     * @param mode Whether to block until the fade ends (see fade_mode).
      * @return Success, or an error.
      *
+     * @retval invalid_state The output no longer drives the channel (see is_active()).
      * @retval fail Fade service not installed.
      * @retval invalid_arg Invalid parameters, or @p target is NaN.
+     * @retval operation_canceled The fade was stopped before its end (`std::errc`, only with
+     *         `fade_mode::wait_done`).
      */
     template<typename Rep, typename Period>
     [[nodiscard]] result<void> try_fade_to(
@@ -967,13 +1165,17 @@ public:
      *
      * Requires the fade service to be installed via install_fade_service().
      *
+     * Thread-safe. The fade starts from the current duty. It replaces a fade in progress, whose
+     * fade-end callback is not called. On the ESP32, a fade cannot be stopped, so this first waits
+     * until the fade in progress ends. On the ESP32, this fails if the timer is paused.
+     *
      * @tparam Rep Duration representation type.
      * @tparam Period Duration period type.
      * @param target_duty Duty in ticks, in range [0, max_ticks()].
      * @param duration Fade duration, rounded up to whole milliseconds. A negative duration is
      *                 treated as zero. A duration longer than the driver supports is clamped to
      *                 the longest duration that it supports.
-     * @param mode Whether to block until the fade completes.
+     * @param mode Whether to block until the fade ends (see fade_mode).
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
      * @throws std::system_error on failure.
      */
@@ -992,17 +1194,24 @@ public:
      *
      * Requires the fade service to be installed via install_fade_service().
      *
+     * Thread-safe. The fade starts from the current duty. It replaces a fade in progress, whose
+     * fade-end callback is not called. On the ESP32, a fade cannot be stopped, so this first waits
+     * until the fade in progress ends. On the ESP32, this fails if the timer is paused.
+     *
      * @tparam Rep Duration representation type.
      * @tparam Period Duration period type.
      * @param target_duty Duty in ticks, in range [0, max_ticks()].
      * @param duration Fade duration, rounded up to whole milliseconds. A negative duration is
      *                 treated as zero. A duration longer than the driver supports is clamped to
      *                 the longest duration that it supports.
-     * @param mode Whether to block until the fade completes.
+     * @param mode Whether to block until the fade ends (see fade_mode).
      * @return Success, or an error.
      *
+     * @retval invalid_state The output no longer drives the channel (see is_active()).
      * @retval fail Fade service not installed.
      * @retval invalid_arg Invalid parameters.
+     * @retval operation_canceled The fade was stopped before its end (`std::errc`, only with
+     *         `fade_mode::wait_done`).
      */
     template<typename Rep, typename Period>
     [[nodiscard]] result<void> try_fade_to_duty_ticks(
@@ -1023,15 +1232,20 @@ public:
      *
      * Requires the fade service to be installed via install_fade_service().
      *
+     * Thread-safe. The fade starts from the current duty. It replaces a fade in progress, whose
+     * fade-end callback is not called. On the ESP32, a fade cannot be stopped, so this first waits
+     * until the fade in progress ends. On the ESP32, this fails if the timer is paused.
+     *
      * @tparam Rep1 Target width representation type.
      * @tparam Period1 Target width period type.
      * @tparam Rep2 Duration representation type.
      * @tparam Period2 Duration period type.
-     * @param target_width Target pulse width.
+     * @param target_width Target pulse width. A negative width is treated as zero. A width longer
+     *                     than the PWM period is clamped to the period.
      * @param duration Fade duration, rounded up to whole milliseconds. A negative duration is
      *                 treated as zero. A duration longer than the driver supports is clamped to
      *                 the longest duration that it supports.
-     * @param mode Whether to block until the fade completes.
+     * @param mode Whether to block until the fade ends (see fade_mode).
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
      * @throws std::system_error on failure.
      */
@@ -1050,20 +1264,27 @@ public:
      *
      * Requires the fade service to be installed via install_fade_service().
      *
+     * Thread-safe. The fade starts from the current duty. It replaces a fade in progress, whose
+     * fade-end callback is not called. On the ESP32, a fade cannot be stopped, so this first waits
+     * until the fade in progress ends. On the ESP32, this fails if the timer is paused.
+     *
      * @tparam Rep1 Target width representation type.
      * @tparam Period1 Target width period type.
      * @tparam Rep2 Duration representation type.
      * @tparam Period2 Duration period type.
-     * @param target_width Target pulse width.
+     * @param target_width Target pulse width. A negative width is treated as zero. A width longer
+     *                     than the PWM period is clamped to the period.
      * @param duration Fade duration, rounded up to whole milliseconds. A negative duration is
      *                 treated as zero. A duration longer than the driver supports is clamped to
      *                 the longest duration that it supports.
-     * @param mode Whether to block until the fade completes.
+     * @param mode Whether to block until the fade ends (see fade_mode).
      * @return Success, or an error.
      *
-     * @retval invalid_state Timer not configured.
+     * @retval invalid_state The output no longer drives the channel (see is_active()).
      * @retval fail Fade service not installed.
      * @retval invalid_arg Invalid parameters.
+     * @retval operation_canceled The fade was stopped before its end (`std::errc`, only with
+     *         `fade_mode::wait_done`).
      */
     template<typename Rep1, typename Period1, typename Rep2, typename Period2>
     [[nodiscard]] result<void> try_fade_to_pulse_width(
@@ -1072,7 +1293,7 @@ public:
         enum fade_mode mode = fade_mode::no_wait
     ) {
         return _try_fade_to_pulse_width(
-            std::chrono::ceil<std::chrono::nanoseconds>(target_width),
+            idfxx::chrono::detail::saturating_ceil<std::chrono::nanoseconds>(target_width),
             idfxx::chrono::detail::saturating_ceil<std::chrono::milliseconds>(duration),
             mode
         );
@@ -1084,10 +1305,14 @@ public:
      *
      * Requires the fade service to be installed via install_fade_service().
      *
+     * Thread-safe. The fade starts from the current duty. It replaces a fade in progress, whose
+     * fade-end callback is not called. On the ESP32, a fade cannot be stopped, so this first waits
+     * until the fade in progress ends. On the ESP32, this fails if the timer is paused.
+     *
      * @param target_duty Duty in ticks, in range [0, max_ticks()].
-     * @param scale Duty change per step.
-     * @param cycle_num Number of PWM cycles per step.
-     * @param mode Whether to block until the fade completes.
+     * @param scale Duty change per step, in ticks, in range [1, 1023].
+     * @param cycle_num Number of PWM cycles per step, in range [1, 1023].
+     * @param mode Whether to block until the fade ends (see fade_mode).
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
      * @throws std::system_error on failure.
      */
@@ -1106,14 +1331,21 @@ public:
      *
      * Requires the fade service to be installed via install_fade_service().
      *
+     * Thread-safe. The fade starts from the current duty. It replaces a fade in progress, whose
+     * fade-end callback is not called. On the ESP32, a fade cannot be stopped, so this first waits
+     * until the fade in progress ends. On the ESP32, this fails if the timer is paused.
+     *
      * @param target_duty Target duty in ticks, in range [0, max_ticks()].
-     * @param scale Duty change per step.
-     * @param cycle_num Number of PWM cycles per step.
-     * @param mode Whether to block until the fade completes.
+     * @param scale Duty change per step, in ticks, in range [1, 1023].
+     * @param cycle_num Number of PWM cycles per step, in range [1, 1023].
+     * @param mode Whether to block until the fade ends (see fade_mode).
      * @return Success, or an error.
      *
+     * @retval invalid_state The output no longer drives the channel (see is_active()).
      * @retval fail Fade service not installed.
      * @retval invalid_arg Invalid parameters.
+     * @retval operation_canceled The fade was stopped before its end (`std::errc`, only with
+     *         `fade_mode::wait_done`).
      */
     [[nodiscard]] result<void> try_fade_with_step(
         uint32_t target_duty,
@@ -1129,11 +1361,19 @@ public:
      *
      * Each step in the sequence defines a direction, scale, cycle count, and
      * step count for one hardware fade range. Requires the fade service to be
-     * installed via install_fade_service(). Thread-safe.
+     * installed via install_fade_service().
+     *
+     * Thread-safe. The sequence replaces a fade in progress, whose fade-end callback is not called.
+     * This first waits for three PWM periods, so that the hardware has ended every earlier change
+     * of the duty. This fails if the timer is paused.
+     *
+     * The duty must stay in range [0, max_ticks()] during the whole sequence. If the timer has the
+     * widest resolution of the target, the duty must stay below max_ticks().
      *
      * @param start_duty Starting duty in ticks.
-     * @param steps Fade steps to execute.
-     * @param mode Whether to block until the entire sequence completes.
+     * @param steps Fade steps to execute. The cycle count, scale and step count of a step are at
+     *              most 1023.
+     * @param mode Whether to block until the sequence ends (see fade_mode).
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
      * @throws std::system_error on failure.
      */
@@ -1151,15 +1391,27 @@ public:
      *
      * Each step in the sequence defines a direction, scale, cycle count, and
      * step count for one hardware fade range. Requires the fade service to be
-     * installed via install_fade_service(). Thread-safe.
+     * installed via install_fade_service().
+     *
+     * Thread-safe. The sequence replaces a fade in progress, whose fade-end callback is not called.
+     * This first waits for three PWM periods, so that the hardware has ended every earlier change
+     * of the duty. This fails if the timer is paused.
+     *
+     * The duty must stay in range [0, max_ticks()] during the whole sequence. If the timer has the
+     * widest resolution of the target, the duty must stay below max_ticks().
      *
      * @param start_duty Starting duty in ticks.
-     * @param steps Fade steps to execute.
-     * @param mode Whether to block until the entire sequence completes.
+     * @param steps Fade steps to execute. The cycle count, scale and step count of a step are at
+     *              most 1023.
+     * @param mode Whether to block until the sequence ends (see fade_mode).
      * @return Success, or an error.
      *
+     * @retval invalid_state The output no longer drives the channel (see is_active()), or the timer
+     *         is paused.
      * @retval fail Fade service not installed.
-     * @retval invalid_arg Invalid parameters.
+     * @retval invalid_arg Invalid parameters, or the duty leaves its range.
+     * @retval operation_canceled The fade was stopped before its end (`std::errc`, only with
+     *         `fade_mode::wait_done`).
      */
     [[nodiscard]] result<void> try_multi_fade(
         uint32_t start_duty,
@@ -1267,17 +1519,36 @@ public:
     /**
      * @brief Registers a callback for fade-end events.
      *
-     * The callback runs in ISR context and should return true if a
-     * higher-priority task was woken. It must not throw, as throwing is not
-     * permitted in ISR context. Any previously registered callback on
-     * this output is replaced. The callback is automatically unregistered
-     * when the output is destroyed.
+     * The callback is called once for each fade that reaches its end. It is not called for a fade
+     * that is stopped before its end. The callback replaces the previous callback of this output.
+     * It is unregistered when the output is destroyed or released, or no longer drives the channel.
      *
-     * @param callback Fade-end callback.
+     * The callback runs in a task that all PWM outputs share, a short time after the end of the
+     * fade. If the fade ends during a write to flash, the callback runs after the write. A function
+     * that waits for the fade with fade_mode::wait_done can return before the callback runs. A
+     * change of the duty, a new fade or fade_stop() after the end of the fade does not prevent the
+     * call.
+     *
+     * The callback can block, and it can use, release or destroy any output. While it runs, no
+     * other fade-end callback runs. It must not throw.
+     *
+     * A callback that starts another fade can start the output again after stop(), if it was
+     * already called. To prevent this, register an empty callback before the call of stop().
+     *
+     * Destroying or releasing the output, and registering another callback, wait until a call of
+     * the callback that is in progress returns. Do not hold a lock that the callback needs during
+     * these operations. They do not wait if the callback itself calls them. They also do not wait
+     * for a callback that assigned another output to its own output.
+     *
+     * The first registration creates the task, which then runs until the device restarts. Its stack
+     * size and priority are set with `CONFIG_IDFXX_PWM_CALLBACK_TASK_STACK_SIZE` and
+     * `CONFIG_IDFXX_PWM_CALLBACK_TASK_PRIORITY`.
+     *
+     * @param callback Fade-end callback. An empty callback removes the registered one.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
      * @throws std::system_error on failure.
      */
-    void register_fade_end_callback(std::move_only_function<bool() const> callback) {
+    void register_fade_end_callback(std::move_only_function<void()> callback) {
         unwrap(try_register_fade_end_callback(std::move(callback)));
     }
 #endif
@@ -1285,25 +1556,46 @@ public:
     /**
      * @brief Registers a callback for fade-end events.
      *
-     * The callback runs in ISR context and should return true if a
-     * higher-priority task was woken. It must not throw, as throwing is not
-     * permitted in ISR context. Any previously registered callback on
-     * this output is replaced. The callback is automatically unregistered
-     * when the output is destroyed.
+     * The callback is called once for each fade that reaches its end. It is not called for a fade
+     * that is stopped before its end. The callback replaces the previous callback of this output.
+     * It is unregistered when the output is destroyed or released, or no longer drives the channel.
      *
-     * @param callback Fade-end callback.
+     * The callback runs in a task that all PWM outputs share, a short time after the end of the
+     * fade. If the fade ends during a write to flash, the callback runs after the write. A function
+     * that waits for the fade with fade_mode::wait_done can return before the callback runs. A
+     * change of the duty, a new fade or fade_stop() after the end of the fade does not prevent the
+     * call.
+     *
+     * The callback can block, and it can use, release or destroy any output. While it runs, no
+     * other fade-end callback runs. It must not throw.
+     *
+     * A callback that starts another fade can start the output again after stop(), if it was
+     * already called. To prevent this, register an empty callback before the call of stop().
+     *
+     * Destroying or releasing the output, and registering another callback, wait until a call of
+     * the callback that is in progress returns. Do not hold a lock that the callback needs during
+     * these operations. They do not wait if the callback itself calls them. They also do not wait
+     * for a callback that assigned another output to its own output.
+     *
+     * The first registration creates the task, which then runs until the device restarts. Its stack
+     * size and priority are set with `CONFIG_IDFXX_PWM_CALLBACK_TASK_STACK_SIZE` and
+     * `CONFIG_IDFXX_PWM_CALLBACK_TASK_PRIORITY`.
+     *
+     * @param callback Fade-end callback. An empty callback removes the registered one.
      * @return Success, or an error.
      * @retval fail Fade service not installed.
      */
     [[nodiscard]] result<void>
-    try_register_fade_end_callback(std::move_only_function<bool() const> callback);
+    try_register_fade_end_callback(std::move_only_function<void()> callback);
 
 #if SOC_LEDC_SUPPORT_FADE_STOP
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
     /**
      * @brief Stops an in-progress fade operation.
      *
-     * The duty is guaranteed to be fixed within one PWM cycle after return.
+     * The output keeps the duty that the fade reached. The duty is guaranteed to be fixed within
+     * one PWM cycle after return. The fade-end callback is not called. This has no effect if no
+     * fade is in progress.
      *
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
      * @throws std::system_error on failure.
@@ -1314,7 +1606,9 @@ public:
     /**
      * @brief Stops an in-progress fade operation.
      *
-     * The duty is guaranteed to be fixed within one PWM cycle after return.
+     * The output keeps the duty that the fade reached. The duty is guaranteed to be fixed within
+     * one PWM cycle after return. The fade-end callback is not called. This has no effect if no
+     * fade is in progress.
      *
      * @return Success, or an error.
      */
@@ -1325,8 +1619,8 @@ public:
     /**
      * @brief Installs the PWM fade service.
      *
-     * Must be called before using any fade operations. This is a global
-     * service shared by all PWM channels.
+     * Must be called before using any fade operations, and after a timer was configured. This is a
+     * global service shared by all PWM channels.
      *
      * @param levels Interrupt priority levels to accept.
      * @param flags Behavioral flags.
@@ -1344,14 +1638,14 @@ public:
     /**
      * @brief Installs the PWM fade service.
      *
-     * Must be called before using any fade operations. This is a global
-     * service shared by all PWM channels.
+     * Must be called before using any fade operations, and after a timer was configured. This is a
+     * global service shared by all PWM channels.
      *
      * @param levels Interrupt priority levels to accept.
      * @param flags Behavioral flags.
      * @return Success, or an error.
      *
-     * @retval invalid_state Fade service already installed.
+     * @retval invalid_state Fade service already installed, or no timer was configured yet.
      */
     [[nodiscard]] static result<void> try_install_fade_service(
         idfxx::intr_levels levels = intr_level_lowmed,
@@ -1361,7 +1655,10 @@ public:
     /**
      * @brief Uninstalls the PWM fade service.
      *
-     * All fade operations must be stopped before calling this.
+     * Fades in progress are stopped, and their fade-end callbacks are not called.
+     *
+     * On the ESP32, a fade cannot be stopped, so this waits until all fades end. A fade does not
+     * end while its timer is paused.
      */
     static void uninstall_fade_service();
 
@@ -1369,7 +1666,12 @@ public:
     /**
      * @brief Stops PWM output and sets the GPIO to an idle level.
      *
-     * @param idle_level Output level after stopping.
+     * The GPIO keeps driving this level when the output is destroyed. The next change of the duty
+     * starts the output again. A fade in progress is stopped, and its fade-end callback is not
+     * called. On the ESP32, the GPIO gets the idle level, but the fade runs until its end.
+     *
+     * @param idle_level Output level after stopping. If the output is inverted, the level is
+     *                   inverted too.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
      * @throws std::system_error on failure.
      */
@@ -1381,7 +1683,12 @@ public:
     /**
      * @brief Stops PWM output and sets the GPIO to an idle level.
      *
-     * @param idle_level Output level after stopping.
+     * The GPIO keeps driving this level when the output is destroyed. The next change of the duty
+     * starts the output again. A fade in progress is stopped, and its fade-end callback is not
+     * called. On the ESP32, the GPIO gets the idle level, but the fade runs until its end.
+     *
+     * @param idle_level Output level after stopping. If the output is inverted, the level is
+     *                   inverted too.
      * @return Success, or an error.
      */
     result<void> try_stop(idfxx::gpio::level idle_level = idfxx::gpio::level::low);
@@ -1405,7 +1712,7 @@ private:
     [[nodiscard]] static result<output>
     _make(idfxx::gpio gpio, const class timer& tmr, enum channel ch, const output_config& cfg);
 
-    explicit output(class timer tmr, enum channel ch, uint32_t gen, uint32_t duty_ticks) noexcept;
+    explicit output(class timer tmr, enum channel ch, uint32_t gen) noexcept;
 
     [[nodiscard]] result<void> _try_set_pulse_width(std::chrono::nanoseconds width);
 
@@ -1436,8 +1743,8 @@ private:
     class timer _timer;
     enum channel _channel;
     std::optional<uint32_t> _gen;
-    uint32_t _duty_ticks = 0;
-    std::unique_ptr<std::move_only_function<bool() const>> _fade_cb;
+    std::shared_ptr<detail::callback_mutex> _callback_mutex;
+    std::shared_ptr<detail::fade_callback> _fade_cb;
 };
 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS

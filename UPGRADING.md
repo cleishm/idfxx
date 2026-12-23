@@ -155,6 +155,46 @@ not yet released are under Unreleased.
 - A high point of `max_ticks()` or more fails with `idfxx::errc::invalid_arg`, both when an output
   starts and in `set_duty_ticks()`. In 3.x, starting an output dropped such a high point without an
   error.
+- A duty of more than `max_ticks()` fails with `idfxx::errc::invalid_arg` in `set_duty_ticks()`. In
+  3.x, the hardware received the value.
+- An operation on an output that no longer drives its channel fails with
+  `idfxx::errc::invalid_state`. This applies after the free function `stop()`, and after another
+  output starts on the channel. In 3.x, the operation changed the channel.
+- After an output is destroyed, or stopped with the free function `stop()`, the GPIO keeps driving
+  the idle level. In 3.x, the GPIO was no longer driven. If another device then drives the same
+  line, first make the GPIO an input with `gpio::set_direction()`.
+- An output that starts on a GPIO that another output drives stops the other output. In 3.x, the new
+  output lost its signal when the other output was destroyed.
+- A new duty or a new fade stops a fade in progress, except on the ESP32. In 3.x, both waited until
+  the fade ended. To keep the old behavior, start the first fade with `fade_mode::wait_done`.
+- A fade with `fade_mode::wait_done` fails with `std::errc::operation_canceled` if the fade is
+  stopped before its end. In 3.x, the wait had no error for this.
+- On the ESP32, starting an output, setting a duty and starting a fade fail with
+  `idfxx::errc::invalid_state` while the timer is paused. In 3.x, they could block until the timer
+  was resumed.
+- `register_fade_end_callback()` takes a `std::move_only_function<void()>`, and the callback runs in
+  a task. In 3.x, it took a `std::move_only_function<bool() const>` that ran in ISR context, and the
+  app crashed if the fade ended during a write to flash. A callback that returns a `bool` still
+  compiles, and the value is ignored. In the callback, replace the FreeRTOS functions that end in
+  `FromISR` with the functions for tasks. `fade_mode::wait_done` no longer waits until the callback
+  has run.
+- `multi_fade()` fails with `idfxx::errc::invalid_arg` if its steps move the duty out of the range
+  [0, `max_ticks()`]. In 3.x, the duty jumped between 0% and 100%.
+- `multi_fade()` waits for three PWM periods before the fade starts, and fails with
+  `idfxx::errc::invalid_state` while the timer is paused. In 3.x, the app could abort if a change of
+  the duty had not ended.
+- `duty()`, `duty_ticks()` and `pulse_width()` return 0 for an output that no longer drives its
+  channel. In 3.x, they returned the last duty.
+- `set_period()` fails with `idfxx::errc::fail` for a period longer than 1 second. In 3.x, it failed
+  with `idfxx::errc::invalid_arg`.
+- A `fade_param` value of more than 1023 fails with `idfxx::errc::invalid_arg` in `multi_fade()`. In
+  3.x, the hardware received only its low 10 bits.
+- A timer that needs a different clock source than the other configured timers fails with
+  `idfxx::errc::invalid_state`. In 3.x, it failed with `idfxx::errc::fail`.
+- `timer::configure()` fails with `idfxx::errc::invalid_state` if it changes the resolution while an
+  active output uses the timer. In 3.x, the outputs kept their duty in ticks of the old resolution,
+  which changed their duty cycle. Destroy the outputs or stop them with the free function `stop()`,
+  configure the timer, and start the outputs again.
 
 ### idfxx_spi 3.0.1 → 4.0.0
 
