@@ -9,6 +9,7 @@ Hardware support: interrupt allocation, chip info, and MAC addresses.
 - Type-safe interrupt allocation flags with operator support
 - Chip model identification, revision, and feature detection
 - MAC address value type with reading and configuration
+- EUI-64 address value type for IEEE 802.15.4 interfaces
 
 ## Requirements
 
@@ -96,6 +97,13 @@ auto r = idfxx::try_read_mac(idfxx::mac_type::wifi_sta);
 if (r) {
     auto wifi_mac = *r;
 }
+```
+
+On chips with IEEE 802.15.4, that interface has an 8-byte EUI-64 address:
+
+```cpp
+auto addr = idfxx::ieee802154_address();
+auto s = idfxx::to_string(addr); // "AA:BB:CC:FF:FE:DD:EE:FF"
 ```
 
 ## Important Notes

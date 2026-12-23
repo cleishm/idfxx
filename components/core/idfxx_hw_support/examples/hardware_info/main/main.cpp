@@ -50,6 +50,11 @@ extern "C" void app_main() {
     auto eth = idfxx::read_mac(idfxx::mac_type::ethernet);
     logger.info("Ethernet MAC:  {}", eth);
 
+#if SOC_IEEE802154_SUPPORTED
+    auto ieee802154 = idfxx::ieee802154_address();
+    logger.info("802.15.4 addr: {}", ieee802154);
+#endif
+
     // Format the raw bytes of a MAC address
     logger.info(
         "Base MAC bytes: {}",
