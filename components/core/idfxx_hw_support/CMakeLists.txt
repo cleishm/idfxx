@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "src/chip.cpp" "src/mac.cpp"
+    SRCS "src/chip.cpp" "src/isr_barrier.cpp" "src/mac.cpp"
     INCLUDE_DIRS "include"
     REQUIRES idfxx_core esp_hw_support
 )

@@ -56,13 +56,6 @@ inline result<void> status_result(status s) {
     return {};
 }
 
-// Waits until no interrupt handler runs on any other core: it runs a call that does nothing on
-// each other core, through the IPC task of that core, and waits for each. A core runs its IPC task
-// only when no interrupt handler runs on it. As a result, after the call, an RMT interrupt handler
-// that was running when the call started has returned. The calling task runs on its own core, so
-// no handler runs there. With one core, the call does nothing.
-void isr_barrier();
-
 // Disables a channel that idfxx has enabled, and waits with isr_barrier() until no interrupt
 // handler of the channel runs. rmt_disable() fails with ESP_ERR_INVALID_STATE while the interrupt
 // handler on another core holds the channel in a transient state. In that case, this waits with
