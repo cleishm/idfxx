@@ -35,7 +35,7 @@ Add to your project's `idf_component.yml`:
 
 ```yaml
 dependencies:
-  idfxx_rtc:
+  cleishm/idfxx_rtc:
     version: "^1.0.0"
 ```
 

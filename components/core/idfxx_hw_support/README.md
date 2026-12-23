@@ -24,8 +24,8 @@ Add to your project's `idf_component.yml`:
 
 ```yaml
 dependencies:
-  idfxx_hw_support:
-    version: "^1.1.0"
+  cleishm/idfxx_hw_support:
+    version: "^1.3.0"
 ```
 
 Or add `idfxx_hw_support` to the `REQUIRES` list in your component's `CMakeLists.txt`.

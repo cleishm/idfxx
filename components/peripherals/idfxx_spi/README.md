@@ -24,7 +24,7 @@ Add to your project's `idf_component.yml`:
 
 ```yaml
 dependencies:
-  idfxx_spi:
+  cleishm/idfxx_spi:
     version: "^4.0.0"
 ```
 

@@ -25,7 +25,7 @@ Add to your project's `idf_component.yml`:
 
 ```yaml
 dependencies:
-  idfxx_timer:
+  cleishm/idfxx_timer:
     version: "^1.1.0"
 ```
 

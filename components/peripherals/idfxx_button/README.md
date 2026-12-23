@@ -25,7 +25,7 @@ Add to your project's `idf_component.yml`:
 
 ```yaml
 dependencies:
-  idfxx_button:
+  cleishm/idfxx_button:
     version: "^2.0.0"
 ```
 

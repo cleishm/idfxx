@@ -34,7 +34,7 @@ Add to your project's `idf_component.yml`:
 
 ```yaml
 dependencies:
-  idfxx_i2c:
+  cleishm/idfxx_i2c:
     version: "^4.0.0"
 ```
 

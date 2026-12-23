@@ -24,7 +24,7 @@ Add to your project's `idf_component.yml`:
 
 ```yaml
 dependencies:
-  idfxx_event:
+  cleishm/idfxx_event:
     version: "^1.0.0"
 ```
 

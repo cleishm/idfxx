@@ -25,7 +25,7 @@ Add to your project's `idf_component.yml`:
 
 ```yaml
 dependencies:
-  idfxx_console:
+  cleishm/idfxx_console:
     version: "^2.0.0"
 ```
 

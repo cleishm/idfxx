@@ -31,7 +31,7 @@ Add to your project's `idf_component.yml`:
 
 ```yaml
 dependencies:
-  idfxx_netif:
+  cleishm/idfxx_netif:
     version: "^2.1.0"
 ```
 

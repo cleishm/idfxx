@@ -21,7 +21,7 @@ Add to your project's `idf_component.yml`:
 
 ```yaml
 dependencies:
-  idfxx_rotary_encoder:
+  cleishm/idfxx_rotary_encoder:
     version: "^2.0.0"
 ```
 
