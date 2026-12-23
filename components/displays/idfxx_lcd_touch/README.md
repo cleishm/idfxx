@@ -21,7 +21,7 @@ Add to your project's `idf_component.yml`:
 
 ```yaml
 dependencies:
-  idfxx_lcd_touch:
+  cleishm/idfxx_lcd_touch:
     version: "^3.0.0"
 ```
 

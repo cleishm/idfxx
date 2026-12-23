@@ -21,7 +21,7 @@ Add to your project's `idf_component.yml`:
 
 ```yaml
 dependencies:
-  idfxx_http:
+  cleishm/idfxx_http:
     version: "^1.1.0"
 ```
 

@@ -42,7 +42,7 @@ Add to your project's `idf_component.yml`:
 
 ```yaml
 dependencies:
-  idfxx_radio_sx126x:
+  cleishm/idfxx_radio_sx126x:
     version: "^4.0.0"
 ```
 

@@ -43,7 +43,7 @@ Add to your project's `idf_component.yml`:
 
 ```yaml
 dependencies:
-  idfxx_core:
+  cleishm/idfxx_core:
     version: "^2.0.0"
 ```
 

@@ -27,7 +27,7 @@ Add to your project's `idf_component.yml`:
 
 ```yaml
 dependencies:
-  idfxx_ota:
+  cleishm/idfxx_ota:
     version: "^2.0.0"
 ```
 

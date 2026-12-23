@@ -81,11 +81,16 @@ inline constexpr intr_levels intr_level_all = intr_level_lowmed | intr_level_hig
  * `to_underlying(levels) | to_underlying(flags)`.
  */
 enum class intr_flag : int {
-    none = 0,            ///< No flags / default
-    shared = 1u << 8,    ///< Interrupt can be shared between ISRs
-    edge = 1u << 9,      ///< Edge-triggered interrupt
-    iram = 1u << 10,     ///< ISR can be called if cache is disabled
-    disabled = 1u << 11, ///< Interrupt is disabled when allocation returns
+    /// No flags / default
+    none = 0,
+    /// Interrupt can be shared between ISRs. It can't be combined with `edge`.
+    shared = 1u << 8,
+    /// Edge-triggered interrupt. It can't be combined with `shared`.
+    edge = 1u << 9,
+    /// ISR can be called if cache is disabled
+    iram = 1u << 10,
+    /// Interrupt is disabled when allocation returns
+    disabled = 1u << 11,
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0) || defined(__DOXYGEN__)
     /**
      * @brief Interrupt can be shared only with interrupts that explicitly bind to it.

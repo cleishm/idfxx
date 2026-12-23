@@ -4,6 +4,7 @@
 #include "common.hpp"
 #include "wait_list.hpp"
 
+#include <idfxx/detail/isr_barrier.hpp>
 #include <idfxx/rmt.hpp>
 
 #include <atomic>
@@ -264,7 +265,7 @@ struct tx_channel::state : internal::internal_ram {
         // the handler has returned and the hardware runs. Otherwise rmt_disable() could run in
         // the middle of the start, and the handler would then start the hardware of a disabled
         // channel. A transmission that loops forever raises no more interrupts after that.
-        internal::isr_barrier();
+        idfxx::detail::isr_barrier();
         portENTER_CRITICAL(&lock);
         const bool running = f.in_driver && f.started;
         portEXIT_CRITICAL(&lock);

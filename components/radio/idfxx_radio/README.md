@@ -41,7 +41,7 @@ Add to your project's `idf_component.yml`:
 
 ```yaml
 dependencies:
-  idfxx_radio:
+  cleishm/idfxx_radio:
     version: "^4.0.0"
 ```
 

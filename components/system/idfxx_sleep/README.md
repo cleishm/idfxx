@@ -31,7 +31,7 @@ Add to your project's `idf_component.yml`:
 
 ```yaml
 dependencies:
-  idfxx_sleep:
+  cleishm/idfxx_sleep:
     version: "^1.1.0"
 ```
 

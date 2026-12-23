@@ -31,7 +31,7 @@ Add to your project's `idf_component.yml`:
 
 ```yaml
 dependencies:
-  idfxx_wifi:
+  cleishm/idfxx_wifi:
     version: "^5.0.0"
 ```
 

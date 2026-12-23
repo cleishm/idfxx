@@ -3,12 +3,11 @@
 
 #include "common.hpp"
 
+#include <idfxx/detail/isr_barrier.hpp>
 #include <idfxx/memory>
 
 #include <cstddef>
 #include <esp_idf_version.h>
-#include <esp_ipc.h>
-#include <freertos/FreeRTOS.h>
 #include <limits>
 #include <soc/soc_caps.h>
 
@@ -90,39 +89,16 @@ result<void> apply_carrier(
     return wrap(rmt_apply_carrier(channel, &cc));
 }
 
-#if !CONFIG_FREERTOS_UNICORE
-namespace {
-
-void ipc_barrier_call(void*) {}
-
-} // namespace
-#endif
-
-void isr_barrier() {
-#if !CONFIG_FREERTOS_UNICORE
-    // While this task runs on a core, no interrupt handler runs there, so that core is skipped.
-    // The core is read once. If the task then moves to another core, the skipped core still had
-    // no handler running when the barrier started, and a call to the core that the task moved to
-    // waits as for any other core.
-    const auto self = static_cast<uint32_t>(xPortGetCoreID());
-    for (uint32_t core = 0; core < CONFIG_FREERTOS_NUMBER_OF_CORES; ++core) {
-        if (core != self) {
-            esp_ipc_call_blocking(core, &ipc_barrier_call, nullptr);
-        }
-    }
-#endif
-}
-
 esp_err_t disable_channel(rmt_channel_handle_t channel) {
     constexpr int retries = 8;
     esp_err_t err = rmt_disable(channel);
     for (int i = 0; err == ESP_ERR_INVALID_STATE && i < retries; ++i) {
-        isr_barrier();
+        idfxx::detail::isr_barrier();
         err = rmt_disable(channel);
     }
     if (err == ESP_OK) {
         // A handler that was running can still use the channel's state.
-        isr_barrier();
+        idfxx::detail::isr_barrier();
     }
     return err;
 }

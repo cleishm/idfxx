@@ -30,7 +30,7 @@ Add to your project's `idf_component.yml`:
 
 ```yaml
 dependencies:
-  idfxx_http_client:
+  cleishm/idfxx_http_client:
     version: "^4.0.0"
 ```
 

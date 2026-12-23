@@ -82,8 +82,8 @@ Add to your project's `idf_component.yml`:
 
 ```yaml
 dependencies:
-  idfxx_persistent_log:
-    version: "^0.1.0"
+  cleishm/idfxx_persistent_log:
+    version: "^0.2.0"
 ```
 
 Or add `idfxx_persistent_log` to the `REQUIRES` list in your component's `CMakeLists.txt`.

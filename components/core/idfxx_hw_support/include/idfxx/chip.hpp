@@ -73,14 +73,20 @@ enum class chip_model : int {
  * @endcode
  */
 enum class chip_feature : uint32_t {
-    // clang-format off
-    embedded_flash  = 1u << 0,  ///< Chip has embedded flash memory.
-    wifi            = 1u << 1,  ///< Chip has 2.4GHz Wi-Fi.
-    ble             = 1u << 4,  ///< Chip has Bluetooth LE.
-    bt_classic      = 1u << 5,  ///< Chip has Bluetooth Classic.
-    ieee802154      = 1u << 6,  ///< Chip has IEEE 802.15.4 (Zigbee/Thread).
-    embedded_psram  = 1u << 7,  ///< Chip has embedded PSRAM.
-    // clang-format on
+    /// Chip has embedded flash memory. Only the ESP32 and ESP32-S2 report it. On other chips, the
+    /// flag is not set, even if the chip has embedded flash memory.
+    embedded_flash = 1u << 0,
+    /// Chip has 2.4GHz Wi-Fi.
+    wifi = 1u << 1,
+    /// Chip has Bluetooth LE.
+    ble = 1u << 4,
+    /// Chip has Bluetooth Classic.
+    bt_classic = 1u << 5,
+    /// Chip has IEEE 802.15.4 (Zigbee/Thread).
+    ieee802154 = 1u << 6,
+    /// Chip has embedded PSRAM. Only the ESP32 reports it. On other chips, the flag is not set,
+    /// even if the chip has embedded PSRAM.
+    embedded_psram = 1u << 7,
 };
 
 } // namespace idfxx

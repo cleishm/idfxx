@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Chris Leishman
 
+#include <idfxx/detail/isr_barrier.hpp>
 #include <idfxx/memory>
 #include <idfxx/pwm>
 
@@ -14,7 +15,6 @@
 #include <esp_clk_tree.h>
 #include <esp_idf_version.h>
 #include <esp_log.h>
-#include <esp_private/esp_ipc.h>
 #include <esp_rom_sys.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
@@ -292,37 +292,6 @@ bool IRAM_ATTR on_fade_end(const ledc_cb_param_t*, void* user_arg) {
     }
     return woken == pdTRUE;
 }
-
-#if SOC_LEDC_SUPPORT_FADE_STOP
-#if !CONFIG_FREERTOS_UNICORE
-void ipc_barrier_call(void* sem) {
-    xSemaphoreGive(static_cast<SemaphoreHandle_t>(sem));
-}
-#endif
-
-// Waits until a fade interrupt that is running on another core has returned. While a task runs on a
-// core, no interrupt handler runs there.
-void isr_barrier() {
-#if !CONFIG_FREERTOS_UNICORE
-    StaticSemaphore_t storage;
-    SemaphoreHandle_t sem = xSemaphoreCreateBinaryStatic(&storage);
-    const auto self = static_cast<uint32_t>(xPortGetCoreID());
-    for (uint32_t core = 0; core < CONFIG_FREERTOS_NUMBER_OF_CORES; ++core) {
-        if (core == self) {
-            continue;
-        }
-        // This call runs at the highest priority. esp_ipc_call_blocking() runs at the priority of
-        // this task, so a busy task on the other core could delay it without a limit. The call
-        // fails while another one is in progress.
-        while (esp_ipc_call_nonblocking(core, &ipc_barrier_call, sem) != ESP_OK) {
-            vTaskDelay(1);
-        }
-        xSemaphoreTake(sem, portMAX_DELAY);
-    }
-    vSemaphoreDelete(sem);
-#endif
-}
-#endif // SOC_LEDC_SUPPORT_FADE_STOP
 
 // Per-channel state protected by a mutex.
 // Tracks ownership (generation counter) and active status.
@@ -663,7 +632,7 @@ void stop_fade(ledc_mode_t mode, ledc_channel_t ch, channel_state& state) {
     ledc_fade_stop(mode, ch);
     mark_duty_changed(state);
     // An interrupt that still runs for this fade must not be taken for the end of the next one.
-    isr_barrier();
+    idfxx::detail::isr_barrier();
     state.duty_ticks = ledc_get_duty(mode, ch);
     fade_tracker::release(waiters);
 #endif

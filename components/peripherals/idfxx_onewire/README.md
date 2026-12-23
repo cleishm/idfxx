@@ -27,7 +27,7 @@ Add to your project's `idf_component.yml`:
 
 ```yaml
 dependencies:
-  idfxx_onewire:
+  cleishm/idfxx_onewire:
     version: "^3.0.0"
 ```
 

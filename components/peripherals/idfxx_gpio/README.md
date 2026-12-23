@@ -26,7 +26,7 @@ Add to your project's `idf_component.yml`:
 
 ```yaml
 dependencies:
-  idfxx_gpio:
+  cleishm/idfxx_gpio:
     version: "^1.0.0"
 ```
 

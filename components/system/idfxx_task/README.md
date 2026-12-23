@@ -29,7 +29,7 @@ Add to your project's `idf_component.yml`:
 
 ```yaml
 dependencies:
-  idfxx_task:
+  cleishm/idfxx_task:
     version: "^4.0.0"
 ```
 

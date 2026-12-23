@@ -27,7 +27,7 @@ Add to your project's `idf_component.yml`:
 
 ```yaml
 dependencies:
-  idfxx_https_server:
+  cleishm/idfxx_https_server:
     version: "^5.0.0"
 ```
 
