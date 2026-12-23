@@ -56,12 +56,12 @@ auto multi_level = idfxx::intr_level::level_1 |
                    idfxx::intr_level::level_2 |
                    idfxx::intr_level::level_3;
 
-// Shared, edge-triggered interrupt
-auto shared_edge = idfxx::intr_flag::shared | idfxx::intr_flag::edge;
+// Shared interrupt with a handler that can run when the cache is disabled
+auto shared_iram = idfxx::intr_flag::shared | idfxx::intr_flag::iram;
 
 // IRAM-safe interrupt handler with low/medium priority
 auto levels = idfxx::intr_level_lowmed;
-auto flags = idfxx::intr_flag::iram;
+idfxx::flags<idfxx::intr_flag> flags{idfxx::intr_flag::iram};
 
 // Check if specific flag is set
 if (flags.contains(idfxx::intr_flag::iram)) {
@@ -117,7 +117,13 @@ auto s = idfxx::to_string(addr); // "AA:BB:CC:FF:FE:DD:EE:FF"
   (e.g., during flash operations).
 - **Shared Interrupts**: Multiple handlers can share the same interrupt source with
   `intr_flag::shared`. On ESP-IDF 6.1 and later, `intr_flag::shared_private` restricts sharing to
-  allocations that explicitly bind to the interrupt.
+  allocations that explicitly bind to the interrupt. `intr_flag::shared` and `intr_flag::edge` can't
+  be combined.
+- **Base MAC Address**: Set the base MAC address before any interface address is read and before any
+  network interface is initialized. The address of an interface is kept once it has been derived.
+- **Embedded Memory**: Only the ESP32 and ESP32-S2 report `chip_feature::embedded_flash`, and only
+  the ESP32 reports `chip_feature::embedded_psram`. On other chips, a missing flag does not mean
+  that the memory is absent.
 - **Type Safety**: All enums are strongly typed and prevent accidental misuse.
 
 ## License

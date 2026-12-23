@@ -25,8 +25,6 @@ extern "C" void app_main() {
     logger.info("BLE:            {}", features.contains(idfxx::chip_feature::ble));
     logger.info("BT Classic:     {}", features.contains(idfxx::chip_feature::bt_classic));
     logger.info("IEEE 802.15.4:  {}", features.contains(idfxx::chip_feature::ieee802154));
-    logger.info("Embedded flash: {}", features.contains(idfxx::chip_feature::embedded_flash));
-    logger.info("Embedded PSRAM: {}", features.contains(idfxx::chip_feature::embedded_psram));
 
     // --- MAC Addresses ---
     logger.info("=== MAC Addresses ===");
