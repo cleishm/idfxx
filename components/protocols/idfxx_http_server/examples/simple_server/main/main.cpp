@@ -41,13 +41,7 @@ static void register_routes(idfxx::http::server& srv) {
 
     // POST /echo — echoes the request body back
     srv.on_post("/echo", [](idfxx::http::request& req) -> idfxx::result<void> {
-        // The client chooses the size of the body, so limit what the board accepts
-        constexpr size_t max_size = 4096;
-        if (req.content_length() > max_size) {
-            req.handle_error(idfxx::http::status_code::content_too_large);
-            return {};
-        }
-        auto body = req.read_body(max_size);
+        auto body = req.read_body();
         logger.info("Echoing {} bytes", body.size());
         req.set_content_type("text/plain");
         req.send(body);

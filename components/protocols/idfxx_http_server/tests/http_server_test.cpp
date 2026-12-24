@@ -273,7 +273,7 @@ TEST_CASE("http server handles POST with body", "[idfxx][http]") {
     TEST_ASSERT_TRUE(srv.has_value());
 
     auto r = srv->try_on_post("/echo", [](request& req) -> result<void> {
-        auto body = req.try_read_body(1024);
+        auto body = req.try_read_body();
         if (!body) return idfxx::error(body.error());
         if (auto hr = req.try_set_content_type("text/plain"); !hr) return hr;
         return req.try_send(*body);
@@ -645,6 +645,7 @@ TEST_CASE("http server config defaults", "[idfxx][http]") {
     server::config cfg{};
     TEST_ASSERT_EQUAL(CONFIG_HTTPD_MAX_REQ_HDR_LEN, cfg.max_req_hdr_len);
     TEST_ASSERT_EQUAL(CONFIG_HTTPD_MAX_URI_LEN, cfg.max_uri_len);
+    TEST_ASSERT_EQUAL(16 * 1024, cfg.max_body_size);
     TEST_ASSERT_TRUE(cfg.recv_wait_timeout == std::chrono::seconds{5});
     TEST_ASSERT_TRUE(cfg.send_wait_timeout == std::chrono::seconds{5});
     TEST_ASSERT_FALSE(cfg.keep_alive_idle.has_value());
@@ -1186,7 +1187,7 @@ TEST_CASE("http server reports a request body cut short by the connection closin
     // Read whole as a string
     auto whole = std::make_shared<body_read_outcome>();
     r = srv->try_on_post("/whole", [whole](request& req) -> result<void> {
-        auto body = req.try_read_body(1024);
+        auto body = req.try_read_body();
         whole->error = body ? std::error_code{} : body.error();
         whole->done = true;
         if (!body) return idfxx::error(body.error());
@@ -1214,9 +1215,9 @@ TEST_CASE("http server read_body returns the body left after a partial read", "[
             if (*n == 0) break;
             got += *n;
         }
-        auto rest = req.try_read_body(1024);
+        auto rest = req.try_read_body();
         if (!rest) return idfxx::error(rest.error());
-        auto after = req.try_read_body(1024);
+        auto after = req.try_read_body();
         if (!after) return idfxx::error(after.error());
         return req.try_send(
             std::string(head.data(), got) + "|" + *rest + "|" + std::to_string(after->size())
@@ -1238,11 +1239,11 @@ TEST_CASE("http server read_body returns the body left after a partial read", "[
 TEST_CASE("http server read_body rejects a body larger than the limit", "[idfxx][http]") {
     ensure_event_loop();
     auto port = alloc_test_port();
-    auto srv = server::make({.server_port = port, .ctrl_port = alloc_ctrl_port()});
+    auto srv = server::make({.server_port = port, .ctrl_port = alloc_ctrl_port(), .max_body_size = 8});
     TEST_ASSERT_TRUE(srv.has_value());
 
     auto r = srv->try_on_post("/limited", [](request& req) -> result<void> {
-        auto body = req.try_read_body(8);
+        auto body = req.try_read_body();
         if (!body && body.error() == idfxx::errc::invalid_size) {
             return req.try_handle_error(status_code::content_too_large);
         }
@@ -1277,19 +1278,19 @@ TEST_CASE("http server read_body rejects a body larger than the limit", "[idfxx]
 TEST_CASE("http server read_body applies the limit to the body left to read", "[idfxx][http]") {
     ensure_event_loop();
     auto port = alloc_test_port();
-    auto srv = server::make({.server_port = port, .ctrl_port = alloc_ctrl_port()});
+    auto srv = server::make({.server_port = port, .ctrl_port = alloc_ctrl_port(), .max_body_size = 9});
     TEST_ASSERT_TRUE(srv.has_value());
 
     // A rejected read leaves the body unread, so the handler can still read it in parts
     auto r = srv->try_on_post("/rest", [](request& req) -> result<void> {
-        auto rejected = req.try_read_body(9);
+        auto rejected = req.try_read_body();
         if (rejected || rejected.error() != idfxx::errc::invalid_size) {
             return req.try_send("not rejected");
         }
         std::array<char, 1> head;
         auto n = req.try_read(head);
         if (!n) return idfxx::error(n.error());
-        auto rest = req.try_read_body(9);
+        auto rest = req.try_read_body();
         if (!rest) return idfxx::error(rest.error());
         return req.try_send(std::string(head.data(), *n) + "|" + *rest);
     });
