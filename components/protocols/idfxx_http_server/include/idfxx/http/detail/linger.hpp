@@ -5,22 +5,35 @@
 
 /// @cond INTERNAL
 
-// Internal-only header. Converts the linger timeout of the HTTP server configs to the value of the
-// driver's linger field.
+// Internal-only header. Converts the linger timeout of the HTTP server configs to the values of the
+// driver's linger fields.
 
 #include <idfxx/chrono>
 
 #include <chrono>
 #include <cstdint>
+#include <optional>
 
 namespace idfxx::http::detail {
 
-// Returns the linger field for a timeout that is not negative. lwIP holds the linger timeout as a
+struct linger_fields {
+    bool enable;
+    int timeout;
+};
+
+// Returns the linger fields for a timeout that is not negative. lwIP holds the linger timeout as a
 // signed 16-bit count of seconds. A longer timeout becomes negative there, and a negative timeout
 // turns lingering off. As a result, a timeout longer than INT16_MAX seconds is shortened to
 // INT16_MAX seconds.
-constexpr int linger_field(std::chrono::seconds timeout) noexcept {
-    return idfxx::chrono::detail::saturating_ceil<std::chrono::duration<int16_t>>(timeout).count();
+constexpr linger_fields make_linger_fields(std::optional<std::chrono::seconds> timeout) noexcept {
+    using idfxx::chrono::detail::saturating_ceil;
+    if (!timeout) {
+        return {.enable = false, .timeout = 0};
+    }
+    return {
+        .enable = true,
+        .timeout = saturating_ceil<std::chrono::duration<int16_t>>(*timeout).count(),
+    };
 }
 
 } // namespace idfxx::http::detail

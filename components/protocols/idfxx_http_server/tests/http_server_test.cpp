@@ -660,7 +660,7 @@ TEST_CASE("http server starts with explicit limits and keep-alive settings", "[i
         .ctrl_port = alloc_ctrl_port(),
         .max_req_hdr_len = 2048,
         .max_uri_len = 256,
-        .keep_alive_enable = true,
+        .keep_alive = true,
         .keep_alive_idle = std::chrono::seconds{10},
         .keep_alive_interval = std::chrono::seconds{2},
         .keep_alive_count = 4,
@@ -687,7 +687,7 @@ TEST_CASE("http server rejects zero keep-alive settings", "[idfxx][http]") {
     auto idle = server::make({
         .server_port = alloc_test_port(),
         .ctrl_port = alloc_ctrl_port(),
-        .keep_alive_enable = true,
+        .keep_alive = true,
         .keep_alive_idle = std::chrono::seconds{0},
     });
     TEST_ASSERT_FALSE(idle.has_value());
@@ -696,7 +696,7 @@ TEST_CASE("http server rejects zero keep-alive settings", "[idfxx][http]") {
     auto interval = server::make({
         .server_port = alloc_test_port(),
         .ctrl_port = alloc_ctrl_port(),
-        .keep_alive_enable = true,
+        .keep_alive = true,
         .keep_alive_interval = std::chrono::seconds{0},
     });
     TEST_ASSERT_FALSE(interval.has_value());
@@ -705,7 +705,7 @@ TEST_CASE("http server rejects zero keep-alive settings", "[idfxx][http]") {
     auto count = server::make({
         .server_port = alloc_test_port(),
         .ctrl_port = alloc_ctrl_port(),
-        .keep_alive_enable = true,
+        .keep_alive = true,
         .keep_alive_count = 0,
     });
     TEST_ASSERT_FALSE(count.has_value());
@@ -735,7 +735,6 @@ TEST_CASE("http server rejects zero or negative socket timeouts and a negative l
     auto linger = server::make({
         .server_port = alloc_test_port(),
         .ctrl_port = alloc_ctrl_port(),
-        .enable_so_linger = true,
         .linger_timeout = std::chrono::seconds{-1},
     });
     TEST_ASSERT_FALSE(linger.has_value());
@@ -793,7 +792,7 @@ TEST_CASE("http server clamps huge socket timeouts and keep-alive times", "[idfx
         .ctrl_port = alloc_ctrl_port(),
         .recv_wait_timeout = std::chrono::seconds{65536},
         .send_wait_timeout = std::chrono::seconds::max(),
-        .keep_alive_enable = true,
+        .keep_alive = true,
         .keep_alive_idle = std::chrono::seconds::max(),
         .keep_alive_interval = std::chrono::seconds::max(),
         .on_session_open = [seen](int fd) -> result<void> {
@@ -834,7 +833,7 @@ TEST_CASE("http server reduces a huge keep-alive count to fit", "[idfxx][http]")
     auto srv = server::make({
         .server_port = port,
         .ctrl_port = alloc_ctrl_port(),
-        .keep_alive_enable = true,
+        .keep_alive = true,
         .keep_alive_idle = std::chrono::seconds{1},
         .keep_alive_interval = std::chrono::seconds{2},
         .keep_alive_count = std::numeric_limits<uint32_t>::max(),

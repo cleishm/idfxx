@@ -151,22 +151,36 @@ public:
 
         // LRU
         /// Purge least-recently-used connections when full
-        bool lru_purge_enable = true;
+        bool lru_purge = true;
 
         // SO_LINGER
-        /// Enable SO_LINGER on sockets
-        bool enable_so_linger = false;
+#ifdef CONFIG_LWIP_SO_LINGER
         /**
-         * @brief Linger timeout.
+         * @brief Time to wait for the client to acknowledge all data when the server closes a
+         * connection, or std::nullopt to close without waiting.
+         *
+         * With std::nullopt, data that is not acknowledged yet is still sent after the close. With
+         * zero, the server discards the data and resets the connection.
+         *
+         * With a longer time, the server waits in its own task until the client has acknowledged
+         * the data or the time has elapsed. The server does not handle other requests during this
+         * time. If the time elapses, the server resets the connection.
          *
          * A negative value is rejected with idfxx::errc::invalid_arg. A value longer than 32767
          * seconds (about 9.1 hours) is shortened to 32767 seconds.
+         *
+         * @warning Because of a bug in ESP-IDF, the server can wait forever if the time is greater
+         * than zero and the client closes its side of the connection first. The server then stops
+         * answering all requests. See https://github.com/espressif/esp-lwip/issues/84.
+         *
+         * @note Only available when `CONFIG_LWIP_SO_LINGER` is enabled. It is disabled by default.
          */
-        std::chrono::seconds linger_timeout{0};
+        std::optional<std::chrono::seconds> linger_timeout = std::nullopt;
+#endif
 
         // Keep-alive
         /// Enable TCP keep-alive
-        bool keep_alive_enable = false;
+        bool keep_alive = false;
         /**
          * @brief Keep-alive idle time before the first probe, or std::nullopt to let the driver
          * choose.

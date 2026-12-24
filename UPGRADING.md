@@ -31,6 +31,7 @@ not yet released are under Unreleased.
 - `open(int)` and `try_open(int)` are removed. Call `open()` or `try_open()` with a `size_t`. An
   `int` argument converts to `size_t`.
 - `config::port` is `std::optional<uint16_t>`. In 3.x, it was `std::optional<int>`.
+- `config::keep_alive_enable` is renamed to `keep_alive`.
 - `config::keep_alive_count` is `std::optional<uint32_t>`. In 3.x, it was `std::optional<int>`.
 - The keep-alive idle time plus the count times the interval is limited to `UINT32_MAX` milliseconds
   (about 49.7 days). A longer combination is shortened: the idle time is kept, and the count is
@@ -61,9 +62,16 @@ not yet released are under Unreleased.
 - `config::recv_wait_timeout` and `config::send_wait_timeout` are
   `std::optional<std::chrono::seconds>`. `std::nullopt` means no limit. A timeout of zero or less
   fails with `idfxx::errc::invalid_arg`. In 3.x, a timeout of 0 meant no limit.
+- `config::linger_timeout` is `std::optional<std::chrono::seconds>`, and `config::enable_so_linger`
+  is removed. Remove `.enable_so_linger = true`. If the config did not set `linger_timeout`, set it
+  to 0 seconds to keep the behavior. If `enable_so_linger` was false, remove `linger_timeout` too:
+  a timeout now turns lingering on. The field is only available when `CONFIG_LWIP_SO_LINGER` is
+  enabled. Without that option, lingering never had an effect.
 - A negative `config::linger_timeout` fails with `idfxx::errc::invalid_arg`. A timeout longer than
   32767 seconds (about 9.1 hours) is shortened to 32767 seconds. In 3.x, such a timeout turned
   lingering off.
+- `config::keep_alive_enable` is renamed to `keep_alive`, and `config::lru_purge_enable` is renamed
+  to `lru_purge`.
 - `config::keep_alive_count` is `std::optional<uint32_t>`. In 3.x, it was `std::optional<int>`.
 - `error_status::from()` is replaced by `error_status::make()`, which returns `result<error_status>`
   and fails with `idfxx::errc::invalid_arg` for a code that is not an error status. In 3.x, `from()`
@@ -86,9 +94,16 @@ not yet released are under Unreleased.
 - `config::recv_wait_timeout` and `config::send_wait_timeout` are
   `std::optional<std::chrono::seconds>`. `std::nullopt` means no limit. A timeout of zero or less
   fails with `idfxx::errc::invalid_arg`. In 4.x, a timeout of 0 meant no limit.
+- `config::linger_timeout` is `std::optional<std::chrono::seconds>`, and `config::enable_so_linger`
+  is removed. Remove `.enable_so_linger = true`. If the config did not set `linger_timeout`, set it
+  to 0 seconds to keep the behavior. If `enable_so_linger` was false, remove `linger_timeout` too:
+  a timeout now turns lingering on. The field is only available when `CONFIG_LWIP_SO_LINGER` is
+  enabled. Without that option, lingering never had an effect.
 - A negative `config::linger_timeout` fails with `idfxx::errc::invalid_arg`. A timeout longer than
   32767 seconds (about 9.1 hours) is shortened to 32767 seconds. In 4.x, such a timeout turned
   lingering off.
+- `config::keep_alive_enable` is renamed to `keep_alive`, and `config::lru_purge_enable` is renamed
+  to `lru_purge`.
 - `config::keep_alive_count` is `std::optional<uint32_t>`. In 4.x, it was `std::optional<int>`.
 - The keep-alive idle time plus the count times the interval is limited to `UINT32_MAX` milliseconds
   (about 49.7 days). A longer combination is shortened: the idle time is kept, and the count is

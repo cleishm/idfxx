@@ -11,6 +11,9 @@ CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384
 # WebSocket support for idfxx_http_server
 CONFIG_HTTPD_WS_SUPPORT=y
 
+# linger_timeout for idfxx_http_server and idfxx_https_server (off by default)
+CONFIG_LWIP_SO_LINGER=y
+
 # Response header lookup for idfxx_http_client
 CONFIG_ESP_HTTP_CLIENT_SAVE_RESPONSE_HEADERS=y
 

@@ -414,7 +414,7 @@ TEST_CASE("http client clamps huge keep-alive times", "[idfxx][http]") {
     // the interval is shortened.
     auto c = client::make({
         .url = loopback_url(srv),
-        .keep_alive_enable = true,
+        .keep_alive = true,
         .keep_alive_idle = std::chrono::seconds::max(),
         .keep_alive_interval = std::chrono::seconds::max(),
     });
@@ -437,7 +437,7 @@ TEST_CASE("http client reduces a huge keep-alive count to fit", "[idfxx][http]")
     auto srv = make_loopback_server();
     auto c = client::make({
         .url = loopback_url(srv),
-        .keep_alive_enable = true,
+        .keep_alive = true,
         .keep_alive_idle = std::chrono::seconds{1},
         .keep_alive_interval = std::chrono::seconds{2},
         .keep_alive_count = std::numeric_limits<uint32_t>::max(),
