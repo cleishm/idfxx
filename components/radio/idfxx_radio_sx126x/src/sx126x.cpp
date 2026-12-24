@@ -369,10 +369,18 @@ result<std::shared_ptr<internal::op_latch>> claim_data_path(
     }
     auto latch = std::make_shared<internal::op_latch>();
     latch->rx_target = rx_target;
+    // Wait until the worker has handled the IRQs that it has read, and clear the
+    // others. An IRQ that is left from an earlier operation, for example after a
+    // clear that failed, would otherwise end the new one.
+    std::lock_guard service(s.service_mu);
     std::lock_guard g(s.mu);
     if (s.driver_state != internal::driver_activity::idle) {
         return error(errc::invalid_state);
     }
+    if (auto e = s.clear_irq_status(0xFFFF); !e) {
+        return error(e.error());
+    }
+    s.rx_progress = {};
     s.active_op = latch;
     s.driver_state = activity;
     s.set_mode(mode);
@@ -1817,11 +1825,6 @@ result<idfxx::future<rx_info>> sx126x::do_start_receive(byte_span buffer) {
             return e;
         }
         if (auto e = write_rx_packet_params(s); !e) {
-            return e;
-        }
-        // Clear every IRQ. An rx_done that is left from an earlier listen would
-        // end this receive.
-        if (auto e = reset_reception(s, 0xFFFF); !e) {
             return e;
         }
         // Start a single-shot receive (SetRx, §13.1.5) with no chip timeout. The
