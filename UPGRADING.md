@@ -235,6 +235,8 @@ not yet released are under Unreleased.
 - `set_csi_config()` and `try_set_csi_config()` fail with `idfxx::errc::invalid_arg` for a field
   value that is out of range. In 4.x, the driver received the value and kept only its low bits.
 - `ap_config::ssid_hidden` is a `bool`. In 4.x, it was a `uint8_t`.
+- `set_country_code()` and `try_set_country_code()` fail with `idfxx::errc::invalid_arg` unless the
+  country code has two or three characters. In 4.x, they did not check the length.
 
 ## v2026.12.06
 
