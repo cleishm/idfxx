@@ -211,6 +211,14 @@ inline constexpr std::chrono::microseconds duty_cycle_transition{1000};
     };
 }
 
+/// Returns the shortest window without reception that the chip can have:
+/// duty_cycle_windows() then gives a sleep period of one step of 15.625 µs.
+[[nodiscard]] constexpr std::chrono::microseconds
+duty_cycle_min_sleep(std::chrono::microseconds tcxo_startup) noexcept {
+    constexpr std::chrono::microseconds step{16}; // rounded up
+    return duty_cycle_transition + tcxo_startup + step;
+}
+
 /// Packs the four SetDIO3AsTCXOCtrl bytes (§13.3.6, table 13-34): the voltage
 /// byte followed by the startup timeout as a 24-bit count of the same 15.625 µs
 /// steps that SetRxDutyCycle uses (MSB..LSB).

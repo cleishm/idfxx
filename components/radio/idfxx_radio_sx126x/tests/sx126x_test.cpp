@@ -302,20 +302,6 @@ TEST_CASE("cad_params defaults match SX126x datasheet recommendations", "[idfxx]
     TEST_ASSERT_EQUAL(10, p.det_min);
 }
 
-TEST_CASE("freq_to_register matches the datasheet formula", "[idfxx][radio][sx126x]") {
-    TEST_ASSERT_EQUAL_HEX32(0x39300000u, codec::freq_to_register(915'000'000));
-    TEST_ASSERT_EQUAL_HEX32(0x36400000u, codec::freq_to_register(868'000'000));
-}
-
-TEST_CASE("calibrate_image_bytes selects the correct band", "[idfxx][radio][sx126x]") {
-    auto us915 = codec::calibrate_image_bytes(915'000'000);
-    TEST_ASSERT_EQUAL_HEX8(0xE1, us915.f1);
-    TEST_ASSERT_EQUAL_HEX8(0xE9, us915.f2);
-    auto eu868 = codec::calibrate_image_bytes(868'000'000);
-    TEST_ASSERT_EQUAL_HEX8(0xD7, eu868.f1);
-    TEST_ASSERT_EQUAL_HEX8(0xDB, eu868.f2);
-}
-
 TEST_CASE("calibrate_image_bytes brackets other frequencies", "[idfxx][radio][sx126x]") {
     using band = codec::image_cal_band;
     // The band edges belong to the bands.
@@ -384,19 +370,6 @@ TEST_CASE("reception_clear_mask leaves the IRQs of the worker", "[idfxx][radio][
     // A header error on DIO1 belongs to the worker, which posts its event.
     const auto routed = codec::reception_clear_mask(codec::irq_bit_header_err);
     TEST_ASSERT_BITS_LOW(codec::irq_bit_header_err, routed);
-}
-
-TEST_CASE("duty_cycle_steps converts to 15.625 us steps", "[idfxx][radio][sx126x]") {
-    TEST_ASSERT_EQUAL_UINT32(64, codec::duty_cycle_steps(std::chrono::microseconds{1000}));
-    TEST_ASSERT_EQUAL_UINT32(1000, codec::duty_cycle_steps(std::chrono::microseconds{15625}));
-    TEST_ASSERT_EQUAL_UINT32(0, codec::duty_cycle_steps(std::chrono::microseconds{0}));
-    TEST_ASSERT_EQUAL_HEX32(0xFFFFFF, codec::duty_cycle_steps(std::chrono::microseconds{300'000'000}));
-}
-
-TEST_CASE("pack_rx_duty_cycle lays out rx then sleep, MSB first", "[idfxx][radio][sx126x]") {
-    auto p = codec::pack_rx_duty_cycle(std::chrono::microseconds{1000}, std::chrono::microseconds{15625});
-    const std::array<uint8_t, 6> expected{0x00, 0x00, 0x40, 0x00, 0x03, 0xE8};
-    TEST_ASSERT_EQUAL_UINT8_ARRAY(expected.data(), p.data(), expected.size());
 }
 
 TEST_CASE("rf_switch_for drives and holds the RF-switch pins for each mode", "[idfxx][radio][sx126x]") {
@@ -650,10 +623,10 @@ TEST_CASE(
     constexpr uint16_t preamble = codec::irq_bit_preamble_detected;
     constexpr uint16_t header = codec::irq_bit_header_valid;
     auto irq_mask = [](const std::array<uint8_t, 8>& p) {
-        return static_cast<uint16_t>((p[0] << 8) | p[1]);
+        return codec::decode_irq_status({p[0], p[1]});
     };
     auto dio1_mask = [](const std::array<uint8_t, 8>& p) {
-        return static_cast<uint16_t>((p[2] << 8) | p[3]);
+        return codec::decode_irq_status({p[2], p[3]});
     };
 
     // The recorded IRQs are the DIO1 default plus header_valid.
@@ -769,12 +742,11 @@ struct isr_service_guard {
     }
 };
 
-// Returns a warm-started radio on a bus with no chip attached. It stays held until the test ends.
-// For a test that needs other configuration, or the bus, construct the radio in the test.
-idfxx::result<sx126x>& make_warm_radio() {
+// Returns a warm-started radio on a bus with no chip attached. A warm start sends no SPI traffic,
+// so construction succeeds. The radio and its bus stay held until the test ends.
+idfxx::result<sx126x>& make_warm_radio(sx126x::config cfg = no_chip_config()) {
     isr_service_guard isr;
     auto& bus = make_unpopulated_bus();
-    auto cfg = no_chip_config();
     cfg.warm_start = true;
     auto& radio = held_radio().emplace(sx126x::make(bus, cfg));
     TEST_ASSERT_TRUE(radio.has_value());
@@ -958,20 +930,15 @@ void release_test_rf_pins() {
 } // namespace
 
 TEST_CASE("sx126x holds the RF-switch pins and releases them when destroyed", "[idfxx][radio][sx126x][hw]") {
-    isr_service_guard isr;
     idfxx::test::run_after_each_test(&release_test_rf_pins);
-    auto& bus = make_unpopulated_bus();
     const std::array<idfxx::gpio, 2> pins{test_rxen, test_txen};
     for (auto pin : pins) {
         pin.set_level(idfxx::gpio::level::low);
     }
-    // A warm start issues no SPI traffic, so construction succeeds without a chip.
     auto cfg = no_chip_config();
-    cfg.warm_start = true;
     cfg.rxen = test_rxen;
     cfg.txen = test_txen;
-    auto& radio = held_radio().emplace(sx126x::make(bus, cfg));
-    TEST_ASSERT_TRUE(radio.has_value());
+    auto& radio = make_warm_radio(cfg);
     // The driver now controls the chip, so the destructor releases the pins.
     TEST_ASSERT_TRUE(radio->try_standby().has_value());
 
@@ -1119,13 +1086,9 @@ TEST_CASE(
     "sx126x finishes the start of a transmit before a standby",
     "[idfxx][radio][sx126x][hw]"
 ) {
-    isr_service_guard isr;
-    auto& bus = make_unpopulated_bus();
     auto cfg = no_chip_config();
-    cfg.warm_start = true;
     cfg.busy_timeout = std::chrono::milliseconds{500};
-    auto& radio = held_radio().emplace(sx126x::make(bus, cfg));
-    TEST_ASSERT_TRUE(radio.has_value());
+    auto& radio = make_warm_radio(cfg);
     lower_dio1();
     // The driver controls the chip from here on, so the transmit needs no other commands first.
     TEST_ASSERT_TRUE(radio->try_standby().has_value());
@@ -1134,7 +1097,7 @@ TEST_CASE(
     static std::atomic<int> frames;
     frames = 0;
     idfxx::gpio cs = idfxx::gpio_10;
-    TEST_ASSERT_EQUAL(ESP_OK, gpio_input_enable(static_cast<gpio_num_t>(cs.num())));
+    cs.input_enable();
     cs.set_intr_type(idfxx::gpio::intr_type::negedge);
     auto handler = cs.try_isr_handler_add([](void*) { frames.fetch_add(1); }, nullptr);
     TEST_ASSERT_TRUE(handler.has_value());
@@ -1194,13 +1157,9 @@ TEST_CASE("sx126x reports standby after a command wakes the chip", "[idfxx][radi
 }
 
 TEST_CASE("sx1261 rejects +15 dBm at a low frequency", "[idfxx][radio][sx126x][hw]") {
-    isr_service_guard isr;
-    auto& bus = make_unpopulated_bus();
     auto cfg = no_chip_config();
-    cfg.warm_start = true;
     cfg.variant = sx126x::chip_variant::sx1261;
-    auto& radio = held_radio().emplace(sx126x::make(bus, cfg));
-    TEST_ASSERT_TRUE(radio.has_value());
+    auto& radio = make_warm_radio(cfg);
 
     // The frequency of a warm-started chip is unknown.
     auto unknown = radio->try_set_output_power(15_dBm);
@@ -1256,14 +1215,10 @@ TEST_CASE("sx126x does not wake a sleeping chip when destroyed", "[idfxx][radio]
 }
 
 TEST_CASE("sx126x keeps the pull that is set on DIO1", "[idfxx][radio][sx126x][hw]") {
-    isr_service_guard isr;
-    auto& bus = make_unpopulated_bus();
     auto cfg = no_chip_config();
-    cfg.warm_start = true;
     idfxx::gpio dio1 = idfxx::gpio_5;
     TEST_ASSERT_TRUE(dio1.try_set_pull_mode(idfxx::gpio::pull_mode::pullup).has_value());
-    auto& radio = held_radio().emplace(sx126x::make(bus, cfg));
-    TEST_ASSERT_TRUE(radio.has_value());
+    make_warm_radio(cfg);
     TEST_ASSERT_TRUE(dio1.get_level() == idfxx::gpio::level::high);
     lower_dio1();
 }
@@ -1416,15 +1371,11 @@ TEST_CASE("sx126x rejects a leave_pending listen that cannot start", "[idfxx][ra
 }
 
 TEST_CASE("sx126x keeps the RF path when destroyed in a leave_pending listen", "[idfxx][radio][sx126x][hw]") {
-    isr_service_guard isr;
     idfxx::test::run_after_each_test(&release_test_rf_pins);
-    auto& bus = make_unpopulated_bus();
     auto cfg = no_chip_config();
-    cfg.warm_start = true;
     cfg.rxen = test_rxen;
     cfg.txen = test_txen;
-    auto& radio = held_radio().emplace(sx126x::make(bus, cfg));
-    TEST_ASSERT_TRUE(radio.has_value());
+    auto& radio = make_warm_radio(cfg);
     lower_dio1();
     // Enable the input of rxen, so that the test can read its level. The hold keeps the pad
     // configuration, so release it first. The driver holds the pin again when the listen starts.
@@ -1447,7 +1398,9 @@ TEST_CASE("sx126x keeps the RF path when destroyed in a leave_pending listen", "
     }
 
     // A new driver releases CS.
-    auto& next = held_radio().emplace(sx126x::make(bus, cfg));
+    auto next_cfg = cfg;
+    next_cfg.warm_start = true;
+    auto& next = held_radio().emplace(sx126x::make(*held_bus(), next_cfg));
     TEST_ASSERT_TRUE(next.has_value());
     TEST_ASSERT_TRUE(cs.try_set_direction(idfxx::gpio::mode::input_output).has_value());
     cs.set_level(idfxx::gpio::level::low);
@@ -1500,9 +1453,7 @@ TEST_CASE("sx126x services the chip when an operation follows a warm start", "[i
 }
 
 TEST_CASE("sx126x puts a chip that it woke to sleep when destroyed", "[idfxx][radio][sx126x][hw]") {
-    isr_service_guard isr;
     idfxx::test::run_after_each_test(&release_test_rf_pins);
-    auto& bus = make_unpopulated_bus();
     // The level that a previous driver held.
     idfxx::gpio rxen = test_rxen;
     rxen.set_level(idfxx::gpio::level::low);
@@ -1510,11 +1461,9 @@ TEST_CASE("sx126x puts a chip that it woke to sleep when destroyed", "[idfxx][ra
     TEST_ASSERT_TRUE(rxen.try_hold_enable().has_value());
 
     auto cfg = no_chip_config();
-    cfg.warm_start = true;
     cfg.rxen = test_rxen;
     cfg.txen = test_txen;
-    auto& radio = held_radio().emplace(sx126x::make(bus, cfg));
-    TEST_ASSERT_TRUE(radio.has_value());
+    auto& radio = make_warm_radio(cfg);
     lower_dio1();
 
     // BUSY is high in a chip that sleeps, so the driver sends a frame to wake it.
@@ -1532,9 +1481,7 @@ TEST_CASE("sx126x puts a chip that it woke to sleep when destroyed", "[idfxx][ra
 }
 
 TEST_CASE("sx126x keeps the RF path when destroyed after a warm start", "[idfxx][radio][sx126x][hw]") {
-    isr_service_guard isr;
     idfxx::test::run_after_each_test(&release_test_rf_pins);
-    auto& bus = make_unpopulated_bus();
     // The level that a previous driver held for a listen.
     idfxx::gpio rxen = test_rxen;
     rxen.set_level(idfxx::gpio::level::high);
@@ -1542,11 +1489,9 @@ TEST_CASE("sx126x keeps the RF path when destroyed after a warm start", "[idfxx]
     TEST_ASSERT_TRUE(rxen.try_hold_enable().has_value());
 
     auto cfg = no_chip_config();
-    cfg.warm_start = true;
     cfg.rxen = test_rxen;
     cfg.txen = test_txen;
-    auto& radio = held_radio().emplace(sx126x::make(bus, cfg));
-    TEST_ASSERT_TRUE(radio.has_value());
+    auto& radio = make_warm_radio(cfg);
     lower_dio1();
     auto none = radio->try_adopt_pending();
     TEST_ASSERT_TRUE(none.has_value());

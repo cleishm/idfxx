@@ -12,6 +12,7 @@
 #include <idfxx/gpio>
 #include <idfxx/log>
 #include <idfxx/radio/sx126x>
+#include <idfxx/random>
 #include <idfxx/sched>
 #include <idfxx/spi/master>
 
@@ -21,7 +22,6 @@
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
-#include <esp_random.h>
 #include <span>
 #include <string_view>
 #include <system_error>
@@ -82,7 +82,7 @@ static std::chrono::milliseconds election_listen_time() {
     const auto max_jitter_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(ELECTION_JITTER).count();
     const auto jitter =
-        std::chrono::milliseconds(esp_random() % static_cast<uint32_t>(max_jitter_ms + 1));
+        std::chrono::milliseconds(idfxx::random() % static_cast<uint32_t>(max_jitter_ms + 1));
     return LISTEN_TIMEOUT + jitter;
 }
 
@@ -132,33 +132,34 @@ extern "C" void app_main() {
         bool initiator = false;
         uint32_t counter = 0;
 
-        // ---- Election: listen briefly. The board that times out first sends seq=0.
-        const auto election_listen = election_listen_time();
-        logger.info(
-            "listening {}ms for a peer before electing as initiator", election_listen.count()
-        );
-        auto first = radio.try_receive(rx_buf, election_listen);
-        if (first) {
-            std::string_view sv{reinterpret_cast<const char*>(rx_buf.data()), first->length};
+        // ---- Election: listen briefly. The board that hears no peer is the
+        // initiator and sends seq=0. Returns false if the receive failed.
+        auto elect = [&] {
+            initiator = false;
+            counter = 0;
+            const auto listen = election_listen_time();
+            logger.info("listening {}ms for a peer", listen.count());
+            auto r = radio.try_receive(rx_buf, listen);
+            if (!r && r.error() == idfxx::errc::timeout) {
+                logger.info("no peer heard — we are the initiator");
+                initiator = true;
+                return true;
+            }
+            if (!r) {
+                logger.error("election rx failed: {}", r.error().message());
+                return false;
+            }
+            std::string_view sv{reinterpret_cast<const char*>(rx_buf.data()), r->length};
             int32_t parsed = parse_counter(sv);
             if (parsed < 0) {
-                logger.warn("election rx: unparseable [{}B]: {}", first->length, sv);
-                counter = 0;
+                logger.warn("election rx: unparseable [{}B]: {}", r->length, sv);
             } else {
-                logger.info(
-                    "election rx: {} (rssi={} snr={}) — we are the responder",
-                    sv,
-                    first->rssi,
-                    first->snr
-                );
+                logger.info("election rx: {} — we are the responder", sv);
                 counter = static_cast<uint32_t>(parsed) + 1;
             }
-        } else if (first.error() == idfxx::errc::timeout) {
-            logger.info("no peer heard — we are the initiator");
-            initiator = true;
-            counter = 0;
-        } else {
-            logger.error("election rx failed: {}", first.error().message());
+            return true;
+        };
+        if (!elect()) {
             return;
         }
 
@@ -185,28 +186,8 @@ extern "C" void app_main() {
             if (!r) {
                 if (r.error() == idfxx::errc::timeout) {
                     logger.warn("no reply for seq {} — restarting election", counter);
-                    // Restart the election: become a responder again and listen.
-                    initiator = false;
-                    counter = 0;
-                    const auto re_election_listen = election_listen_time();
-                    logger.info("listening {}ms for a peer", re_election_listen.count());
-                    auto re = radio.try_receive(rx_buf, re_election_listen);
-                    if (!re) {
-                        if (re.error() == idfxx::errc::timeout) {
-                            logger.info("no peer heard — promoting to initiator");
-                            initiator = true;
-                            counter = 0;
-                        } else {
-                            logger.error("re-election rx failed: {}", re.error().message());
-                            return;
-                        }
-                    } else {
-                        std::string_view sv{
-                            reinterpret_cast<const char*>(rx_buf.data()), re->length
-                        };
-                        int32_t parsed = parse_counter(sv);
-                        counter = parsed < 0 ? 0 : static_cast<uint32_t>(parsed) + 1;
-                        logger.info("re-elected as responder, resuming at {}", counter);
+                    if (!elect()) {
+                        return;
                     }
                     continue;
                 }

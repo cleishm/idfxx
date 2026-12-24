@@ -269,14 +269,6 @@ inline constexpr bool idfxx::enable_flags_operators<idfxx::radio::sx126x_interna
 
 namespace idfxx::radio::sx126x_internal {
 
-/// The IRQs that one read found, and the packet that they delivered.
-struct handled_irqs {
-    uint16_t mask = 0;
-    uint16_t on_dio1 = 0;              ///< The IRQs that raised DIO1 when the chip recorded `mask`.
-    std::optional<rx_info> received{}; ///< Empty if no packet was read, or if its CRC failed.
-    std::error_code drain_error{};     ///< Set if a received packet could not be read.
-};
-
 /// An event that waits for the worker to post it.
 struct pending_event {
     enum class kind : uint8_t { tx_done, rx_done, crc_error, cad_done, preamble_detected };
@@ -416,6 +408,15 @@ struct sx126x::state {
     /// `mu` held.
     void set_mode(chip_mode new_mode) noexcept;
 
+    /// Records that no operation or listen is in progress, with the chip in
+    /// `parked`. Requires `mu` held. The caller detaches `active_op`.
+    void set_idle(chip_mode parked) noexcept;
+
+    /// Start-up time of the TCXO, or zero without one.
+    [[nodiscard]] std::chrono::microseconds tcxo_startup() const noexcept {
+        return cfg.tcxo ? cfg.tcxo->startup : std::chrono::microseconds{0};
+    }
+
     /// IRQs that raise DIO1: config::dio1_mask, or the driver default. The
     /// worker posts the preamble_detected event only when that IRQ is in this
     /// mask.
@@ -449,8 +450,8 @@ struct sx126x::state {
     std::atomic<uint32_t> duty_sleep_us{0};
 
     // Whether a cold sleep has lost the chip's configuration. wake_chip() then
-    // writes the driver's defaults again. Written under `mode_mu`.
-    std::atomic<bool> config_lost{false};
+    // writes the driver's defaults again. Guarded by `mode_mu`.
+    bool config_lost = false;
 
     // Whether the receive timer of a duty-cycled listen can still run in the
     // chip. The chip does not stop it when a packet ends the listen (errata
@@ -469,8 +470,9 @@ struct sx126x::state {
 
     // Most-recent packet params written via set_packet_params. Transmit
     // re-issues these with an updated payload length, so it never overwrites
-    // the caller's header/CRC/IQ choices. Written under `mu`. The worker reads
-    // it under `mu` for the time of a preamble stage.
+    // the caller's header/CRC/IQ choices. Written under both `mode_mu` and `mu`,
+    // and read under either of them. The worker reads it under `mu` for the time
+    // of a preamble stage.
     lora_packet_params last_packet_params{};
 
     // Most-recent modulation written via set_modulation. It is std::nullopt
