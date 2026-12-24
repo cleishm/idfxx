@@ -5,13 +5,15 @@
 // Demonstrates the event-driven, asynchronous radio API:
 //   * an event_loop receives rx_done / cad_done,
 //   * start_listening(radio.rx_duty_cycle_for()) puts the radio in periodic
-//     low-power listen with windows computed from the modulation,
+//     low-power listen with windows computed from the modulation. The listen
+//     ends when a packet arrives, so the main loop starts it again,
 //   * channel_busy (blocking CAD) gates each transmit (listen-before-talk),
 //   * start_transmit sends a beacon without blocking and returns a future.
 //     The example waits on the future with a watchdog timeout based on the
 //     packet's time-on-air.
 
 #include <idfxx/event>
+#include <idfxx/event_group>
 #include <idfxx/gpio>
 #include <idfxx/log>
 #include <idfxx/radio/sx126x>
@@ -66,6 +68,11 @@ static constexpr auto LISTEN_INTERVAL = 5s;
 // Slack added to the beacon's time-on-air when sizing the transmit watchdog.
 static constexpr auto TX_WATCHDOG_SLACK = 500ms;
 
+// Tells the main loop that a packet has ended the listen.
+enum class listen_event : uint32_t { ended = 1u << 0 };
+template<>
+inline constexpr bool idfxx::enable_flags_operators<listen_event> = true;
+
 extern "C" void app_main() {
     try {
         idfxx::gpio::install_isr_service();
@@ -105,24 +112,29 @@ extern "C" void app_main() {
         });
 
         // ---- Event listeners (dispatched on the loop's task) ----
+        idfxx::event_group<listen_event> listen;
         std::array<uint8_t, 256> rx_buf{};
-        auto rx_handle =
-            loop.listener_add(idfxx::radio::rx_done, [&](const idfxx::radio::rx_info&) {
-                // Pair the read bytes with the rx_info that read_received returns.
-                // After the receive FIFO overflows, the event's payload can describe
-                // an older packet than that one.
-                if (auto r = radio.try_read_received(rx_buf)) {
-                    std::string_view sv{reinterpret_cast<const char*>(rx_buf.data()), r->length};
-                    logger.info("rx [{}B rssi={} snr={}]: {}", r->length, r->rssi, r->snr, sv);
-                }
-            });
-        auto cad_handle =
-            loop.listener_add(idfxx::radio::cad_done, [](const idfxx::radio::cad_info& ci) {
-                logger.info("cad_done: channel {}", ci.detected ? "busy" : "clear");
-            });
+        loop.listener_add(idfxx::radio::rx_done, [&](const idfxx::radio::rx_info&) {
+            // Pair the read bytes with the rx_info that read_received returns.
+            // After the receive FIFO overflows, the event's payload can describe
+            // an older packet than that one.
+            if (auto r = radio.try_read_received(rx_buf)) {
+                std::string_view sv{reinterpret_cast<const char*>(rx_buf.data()), r->length};
+                logger.info("rx [{}B rssi={} snr={}]: {}", r->length, r->rssi, r->snr, sv);
+            }
+            listen.set(listen_event::ended);
+        });
+        // A packet that arrives but is not received ends the listen too.
+        loop.listener_add(idfxx::radio::crc_error, [&](auto&&...) {
+            logger.warn("rx: packet lost");
+            listen.set(listen_event::ended);
+        });
+        loop.listener_add(idfxx::radio::cad_done, [](const idfxx::radio::cad_info& ci) {
+            logger.info("cad_done: channel {}", ci.detected ? "busy" : "clear");
+        });
 
         // Listen/sleep windows that are guaranteed to detect any packet that
-        // uses the configured preamble (~37 ms listen / ~197 ms sleep at
+        // uses the configured preamble (~58 ms listen / ~197 ms sleep at
         // SF9/BW125). The radio adds its TCXO start-up time to the minimum
         // worthwhile sleep. nullopt means that duty-cycling is infeasible, and
         // start_listening then falls back to continuous receive.
@@ -145,9 +157,12 @@ extern "C" void app_main() {
         std::array<char, 32> tx_buf{};
         while (true) {
             // Low-power periodic listen for a while. Packets are reported through
-            // rx_done.
-            radio.start_listening(duty_cycle);
-            idfxx::delay(LISTEN_INTERVAL);
+            // rx_done. Each packet ends the listen, so start it again.
+            const auto listen_end = std::chrono::steady_clock::now() + LISTEN_INTERVAL;
+            do {
+                listen.clear(listen_event::ended);
+                radio.start_listening(duty_cycle);
+            } while (listen.try_wait_until(listen_event::ended, listen_end));
 
             // Stop listening and check the channel before transmitting (LBT).
             radio.standby();

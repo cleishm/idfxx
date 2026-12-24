@@ -219,7 +219,7 @@ struct lora_link {
  */
 struct rx_duty_cycle {
     std::chrono::microseconds rx_period;    ///< Time to listen in each cycle.
-    std::chrono::microseconds sleep_period; ///< Time to sleep in each cycle.
+    std::chrono::microseconds sleep_period; ///< Time without reception in each cycle.
 
     /**
      * @brief Compares two listen/sleep window pairs for equality.

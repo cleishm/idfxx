@@ -316,6 +316,76 @@ TEST_CASE("calibrate_image_bytes selects the correct band", "[idfxx][radio][sx12
     TEST_ASSERT_EQUAL_HEX8(0xDB, eu868.f2);
 }
 
+TEST_CASE("calibrate_image_bytes brackets other frequencies", "[idfxx][radio][sx126x]") {
+    using band = codec::image_cal_band;
+    // The band edges belong to the bands.
+    TEST_ASSERT_TRUE(codec::calibrate_image_bytes(430'000'000) == (band{0x6B, 0x6F}));
+    TEST_ASSERT_TRUE(codec::calibrate_image_bytes(928'000'000) == (band{0xE1, 0xE9}));
+    // Steps of 4 MHz: 169 MHz is in step 42, and 700 MHz starts step 175.
+    TEST_ASSERT_TRUE(codec::calibrate_image_bytes(169'000'000) == (band{41, 44}));
+    TEST_ASSERT_TRUE(codec::calibrate_image_bytes(700'000'000) == (band{174, 177}));
+    for (uint64_t mhz = 150; mhz <= 960; ++mhz) {
+        const auto cal = codec::calibrate_image_bytes(mhz * 1'000'000);
+        TEST_ASSERT_TRUE(cal.f1 * 4u <= mhz && mhz <= cal.f2 * 4u);
+    }
+}
+
+TEST_CASE("frequency_supported follows the range of each variant", "[idfxx][radio][sx126x]") {
+    using enum sx126x::chip_variant;
+    for (auto v : {sx1261, sx1262}) {
+        TEST_ASSERT_FALSE(codec::frequency_supported(v, 149'999'999));
+        TEST_ASSERT_TRUE(codec::frequency_supported(v, 150'000'000));
+        TEST_ASSERT_TRUE(codec::frequency_supported(v, 960'000'000));
+        TEST_ASSERT_FALSE(codec::frequency_supported(v, 960'000'001));
+    }
+    TEST_ASSERT_FALSE(codec::frequency_supported(sx1268, 409'999'999));
+    TEST_ASSERT_TRUE(codec::frequency_supported(sx1268, 410'000'000));
+    TEST_ASSERT_TRUE(codec::frequency_supported(sx1268, 810'000'000));
+    TEST_ASSERT_FALSE(codec::frequency_supported(sx1268, 868'000'000));
+}
+
+TEST_CASE("the SX1261 uses a high PA duty cycle only above 400 MHz", "[idfxx][radio][sx126x]") {
+    TEST_ASSERT_FALSE(codec::allows_high_pa_duty(169'000'000));
+    TEST_ASSERT_FALSE(codec::allows_high_pa_duty(400'000'000));
+    TEST_ASSERT_TRUE(codec::allows_high_pa_duty(433'000'000));
+    // The power for every frequency stays within the limit below 400 MHz.
+    auto safe = codec::tx_power_config_for(
+        sx126x::chip_variant::sx1261, codec::sx1261_max_dbm_any_frequency
+    );
+    TEST_ASSERT_LESS_OR_EQUAL_HEX8(0x04, safe.pa.pa_duty_cycle);
+}
+
+TEST_CASE("duty_cycle_windows allows for the time between the windows", "[idfxx][radio][sx126x]") {
+    using std::chrono::microseconds;
+    constexpr microseconds rx{4000};
+    constexpr microseconds sleep{16000};
+    auto crystal = codec::duty_cycle_windows(rx, sleep, microseconds{0});
+    TEST_ASSERT_EQUAL_INT32(4000, static_cast<int32_t>(crystal.rx_period.count()));
+    TEST_ASSERT_EQUAL_INT32(15000, static_cast<int32_t>(crystal.sleep_period.count()));
+
+    auto tcxo = codec::duty_cycle_windows(rx, sleep, microseconds{5001});
+    TEST_ASSERT_EQUAL_INT32(9999, static_cast<int32_t>(tcxo.sleep_period.count()));
+    // The time that the chip receives after a preamble does not depend on the TCXO.
+    TEST_ASSERT_GREATER_OR_EQUAL_INT32(
+        static_cast<int32_t>((2 * crystal.rx_period + crystal.sleep_period).count()),
+        static_cast<int32_t>((2 * tcxo.rx_period + tcxo.sleep_period).count())
+    );
+
+    // The shortest sleep window of rx_duty_cycle_for() is not too short for the chip.
+    auto shortest = codec::duty_cycle_windows(rx, default_min_rx_sleep, microseconds{0});
+    TEST_ASSERT_EQUAL_UINT32(1, codec::duty_cycle_steps(shortest.sleep_period));
+}
+
+TEST_CASE("reception_clear_mask leaves the IRQs of the worker", "[idfxx][radio][sx126x]") {
+    // Only rx_done is on DIO1, as in a leave_pending listen.
+    const auto pending = codec::reception_clear_mask(codec::irq_bit_rx_done);
+    TEST_ASSERT_BITS_HIGH(codec::irq_bit_header_err | codec::irq_bit_preamble_detected, pending);
+    TEST_ASSERT_BITS_LOW(codec::irq_bit_rx_done | codec::irq_bit_crc_err, pending);
+    // A header error on DIO1 belongs to the worker, which posts its event.
+    const auto routed = codec::reception_clear_mask(codec::irq_bit_header_err);
+    TEST_ASSERT_BITS_LOW(codec::irq_bit_header_err, routed);
+}
+
 TEST_CASE("duty_cycle_steps converts to 15.625 us steps", "[idfxx][radio][sx126x]") {
     TEST_ASSERT_EQUAL_UINT32(64, codec::duty_cycle_steps(std::chrono::microseconds{1000}));
     TEST_ASSERT_EQUAL_UINT32(1000, codec::duty_cycle_steps(std::chrono::microseconds{15625}));
@@ -1017,7 +1087,7 @@ TEST_CASE("sx126x starts a listen while the event queue is full", "[idfxx][radio
         TEST_ASSERT_TRUE(held_loop()->try_run(std::chrono::milliseconds{50}).has_value());
     }
     TEST_ASSERT_EQUAL_INT(1, errors);
-    // Take the events that are left, so that the worker does not wait for space when it stops.
+    // Take the events that are left. A preamble event would be among them.
     for (int i = 0; i < 5; ++i) {
         TEST_ASSERT_TRUE(held_loop()->try_run(std::chrono::milliseconds{20}).has_value());
     }
@@ -1107,6 +1177,69 @@ TEST_CASE(
     auto sent = transmit->try_wait_for(std::chrono::milliseconds{0});
     TEST_ASSERT_FALSE(sent.has_value());
     TEST_ASSERT_TRUE(sent.error() == std::errc::operation_canceled);
+}
+
+TEST_CASE("sx126x reports standby after a command wakes the chip", "[idfxx][radio][sx126x][hw]") {
+    auto& radio = make_warm_radio();
+    constexpr quanta::frequency::hertz carrier{868'000'000};
+    for (auto mode : {sx126x::sleep_mode::warm, sx126x::sleep_mode::cold}) {
+        TEST_ASSERT_TRUE(radio->try_sleep(mode).has_value());
+        TEST_ASSERT_TRUE(radio->current_mode() == chip_mode::sleep);
+        TEST_ASSERT_TRUE(radio->try_set_frequency(carrier).has_value());
+        TEST_ASSERT_TRUE(radio->current_mode() == chip_mode::stdby);
+        TEST_ASSERT_TRUE(radio->try_sleep(mode).has_value());
+        TEST_ASSERT_TRUE(radio->try_irq_status().has_value());
+        TEST_ASSERT_TRUE(radio->current_mode() == chip_mode::stdby);
+    }
+}
+
+TEST_CASE("sx1261 rejects +15 dBm at a low frequency", "[idfxx][radio][sx126x][hw]") {
+    isr_service_guard isr;
+    auto& bus = make_unpopulated_bus();
+    auto cfg = no_chip_config();
+    cfg.warm_start = true;
+    cfg.variant = sx126x::chip_variant::sx1261;
+    auto& radio = held_radio().emplace(sx126x::make(bus, cfg));
+    TEST_ASSERT_TRUE(radio.has_value());
+
+    // The frequency of a warm-started chip is unknown.
+    auto unknown = radio->try_set_output_power(15_dBm);
+    TEST_ASSERT_FALSE(unknown.has_value());
+    TEST_ASSERT_TRUE(unknown.error() == idfxx::errc::invalid_arg);
+    TEST_ASSERT_TRUE(radio->try_set_frequency(quanta::frequency::hertz{868'000'000}).has_value());
+    TEST_ASSERT_TRUE(radio->try_set_output_power(15_dBm).has_value());
+    TEST_ASSERT_TRUE(radio->try_set_frequency(quanta::frequency::hertz{169'000'000}).has_value());
+    auto high = radio->try_set_output_power(15_dBm);
+    TEST_ASSERT_FALSE(high.has_value());
+    TEST_ASSERT_TRUE(high.error() == idfxx::errc::invalid_arg);
+    TEST_ASSERT_TRUE(radio->try_set_output_power(14_dBm).has_value());
+
+    auto outside = radio->try_set_frequency(quanta::frequency::hertz{915'000});
+    TEST_ASSERT_FALSE(outside.has_value());
+    TEST_ASSERT_TRUE(outside.error() == idfxx::errc::invalid_arg);
+}
+
+TEST_CASE("sx126x can be destroyed while the event queue is full", "[idfxx][radio][sx126x][hw]") {
+    isr_service_guard isr;
+    auto& bus = make_unpopulated_bus();
+    auto loop = idfxx::user_event_loop::make(1);
+    TEST_ASSERT_TRUE(loop.has_value());
+    held_loop().emplace(std::move(*loop));
+    auto cfg = no_chip_config();
+    cfg.warm_start = true;
+    cfg.loop = &*held_loop();
+    auto& radio = held_radio().emplace(sx126x::make(bus, cfg));
+    TEST_ASSERT_TRUE(radio.has_value());
+    lower_dio1();
+    TEST_ASSERT_TRUE(held_loop()->try_post(tx_done).has_value());
+
+    // The worker has an event to post, and this task is the one that would empty the queue.
+    TEST_ASSERT_TRUE(radio->try_start_listening(test_cycle).has_value());
+    raise_dio1();
+    idfxx::delay(std::chrono::milliseconds{200});
+    TEST_ASSERT_TRUE(radio->current_mode() == chip_mode::stdby);
+    lower_dio1();
+    held_radio().reset();
 }
 
 TEST_CASE("sx126x does not wake a sleeping chip when destroyed", "[idfxx][radio][sx126x][hw]") {

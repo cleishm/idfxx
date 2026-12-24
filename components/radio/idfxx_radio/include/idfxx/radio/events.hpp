@@ -24,7 +24,7 @@ namespace idfxx::radio {
 enum class event_id : uint8_t {
     tx_done,           ///< Transmit complete.
     rx_done,           ///< Receive complete (carries @ref rx_info).
-    crc_error,         ///< Received packet had a CRC error.
+    crc_error,         ///< A packet arrived but was not received.
     cad_done,          ///< Channel scan finished (carries @ref cad_info).
     preamble_detected, ///< Preamble detected during continuous RX.
 };
@@ -59,7 +59,13 @@ inline constexpr event<event_id> tx_done{event_id::tx_done};
  */
 inline constexpr event<event_id, rx_info> rx_done{event_id::rx_done};
 
-/** @brief CRC-error event. */
+/**
+ * @brief Event for a packet that arrived but was not received.
+ *
+ * The packet failed its CRC check, its header had an error, or the driver could
+ * not read the packet from the chip. A duty-cycled listen ends with such a
+ * packet too, unless only its header had an error.
+ */
 inline constexpr event<event_id> crc_error{event_id::crc_error};
 
 /** @brief Channel-scan-complete event, carrying @ref cad_info. */

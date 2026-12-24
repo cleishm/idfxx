@@ -202,32 +202,29 @@ static_assert(
 // =============================================================================
 // Duty-cycle windows (duty_cycle.hpp)
 //
-// Reference windows from the RadioLib startReceiveDutyCycleAuto algorithm:
-// sleep = Tsym·(preamble − 2·min_symbols), rx = max((Tsym·(preamble+1) −
-// (sleep − 1ms))/2, Tsym·(min_symbols+1)). Exact integer math, checked at
-// compile time.
+// sleep = Tsym·(preamble − 2·min_symbols), rx = (Tsym·(preamble + 12.25) −
+// (sleep − 1ms))/2. The 12.25 symbols are the sync word,
+// the start of frame and the header. Exact integer math, checked at compile time.
 // =============================================================================
 
 // Trivially copyable value type, like the other result/config structs.
 static_assert(std::is_trivially_copyable_v<rx_duty_cycle>);
 
 // SF9/BW125 (Tsym = 4096 µs), 100-symbol preamble, default min_symbols = 8:
-// sleep = 84 symbols. The detection floor Tsym·9 is the larger term and sets the
-// listen window.
+// sleep = 84 symbols. The time to the end of the header sets the listen window.
 static_assert(
     rx_duty_cycle_for({.sf = spreading_factor::sf9, .bw = bandwidth::bw_125}, 100)->sleep_period.count() == 344064
 );
 static_assert(
-    rx_duty_cycle_for({.sf = spreading_factor::sf9, .bw = bandwidth::bw_125}, 100)->rx_period.count() == 36864
+    rx_duty_cycle_for({.sf = spreading_factor::sf9, .bw = bandwidth::bw_125}, 100)->rx_period.count() == 58356
 );
 
-// SF7/BW250 (Tsym = 512 µs < 1 ms margin): the worst-case term is the larger term
-// instead.
+// SF7/BW250 (Tsym = 512 µs < 1 ms margin).
 static_assert(
     rx_duty_cycle_for({.sf = spreading_factor::sf7, .bw = bandwidth::bw_250}, 100)->sleep_period.count() == 43008
 );
 static_assert(
-    rx_duty_cycle_for({.sf = spreading_factor::sf7, .bw = bandwidth::bw_250}, 100)->rx_period.count() == 4852
+    rx_duty_cycle_for({.sf = spreading_factor::sf7, .bw = bandwidth::bw_250}, 100)->rx_period.count() == 7732
 );
 
 // Preamble too short to sleep inside (2·min_symbols ≥ preamble) → continuous.
@@ -324,18 +321,55 @@ TEST_CASE("time_on_air matches Semtech reference air-times", "[idfxx][radio]") {
     );
 }
 
-TEST_CASE("rx_duty_cycle_for matches RadioLib reference windows", "[idfxx][radio]") {
-    // SF9/BW125, 100-symbol preamble: sleep 84 symbols, listen at the
-    // 9-symbol detection floor (the static_asserts above verify the same
-    // references at compile time).
+TEST_CASE("rx_duty_cycle_for matches reference windows", "[idfxx][radio]") {
+    // SF9/BW125, 100-symbol preamble: sleep 84 symbols (the static_asserts above
+    // verify the same references at compile time).
     auto cycle = rx_duty_cycle_for({.sf = spreading_factor::sf9, .bw = bandwidth::bw_125}, 100);
     TEST_ASSERT_TRUE(cycle.has_value());
     TEST_ASSERT_EQUAL_INT32(344064, static_cast<int32_t>(cycle->sleep_period.count()));
-    TEST_ASSERT_EQUAL_INT32(36864, static_cast<int32_t>(cycle->rx_period.count()));
+    TEST_ASSERT_EQUAL_INT32(58356, static_cast<int32_t>(cycle->rx_period.count()));
 
     // Short preambles cannot be duty-cycled. The caller then uses continuous
     // receive.
     TEST_ASSERT_FALSE(rx_duty_cycle_for({.sf = spreading_factor::sf9, .bw = bandwidth::bw_125}, 16).has_value());
+}
+
+TEST_CASE("rx_duty_cycle_for listens until the end of the header", "[idfxx][radio]") {
+    using enum spreading_factor;
+    for (auto sf : {sf5, sf7, sf9, sf12}) {
+        for (auto bw : {bandwidth::bw_7_8, bandwidth::bw_125, bandwidth::bw_500}) {
+            for (uint16_t preamble : {uint16_t{32}, uint16_t{100}, uint16_t{1000}}) {
+                const lora_modulation mod{.sf = sf, .bw = bw};
+                auto cycle = rx_duty_cycle_for(mod, preamble);
+                if (!cycle) {
+                    continue;
+                }
+                // The chip listens for 2 * rx + sleep after it detects a preamble, less the 1 ms
+                // that it needs between the windows.
+                const auto listens =
+                    2 * cycle->rx_period + cycle->sleep_period - std::chrono::milliseconds{1};
+                TEST_ASSERT_TRUE(
+                    listens >= detail::preamble_stage_time(mod, {.preamble_length = preamble})
+                );
+            }
+        }
+    }
+}
+
+TEST_CASE("rx_duty_cycle_for listens until the end of a fixed-length packet", "[idfxx][radio]") {
+    const lora_modulation mod{.sf = spreading_factor::sf9, .bw = bandwidth::bw_125};
+    const lora_packet_params fixed{
+        .preamble_length = 100, .header = header_type::fixed, .payload_length = 50
+    };
+    auto cycle = rx_duty_cycle_for(mod, fixed);
+    TEST_ASSERT_TRUE(cycle.has_value());
+    const auto listens = 2 * cycle->rx_period + cycle->sleep_period - std::chrono::milliseconds{1};
+    TEST_ASSERT_TRUE(listens >= time_on_air(mod, fixed, 50));
+
+    // A variable-length header gives the windows of the preamble overload.
+    TEST_ASSERT_TRUE(
+        rx_duty_cycle_for(mod, lora_packet_params{.preamble_length = 100}) == rx_duty_cycle_for(mod, 100)
+    );
 }
 
 // =============================================================================

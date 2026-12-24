@@ -114,6 +114,27 @@ result<void> apply_rx_boost(sx126x::state& s) {
     return s.write_register(internal::reg_rx_gain, gain);
 }
 
+result<void> apply_default_config(sx126x::state& s);
+
+// Wakes a chip that the driver has put to sleep, before a command that needs it
+// awake, and records that it is in standby. After a cold sleep, it also writes
+// the driver's defaults again. No-op for a chip that does not sleep. Requires
+// `mode_mu` held.
+result<void> wake_chip(sx126x::state& s) {
+    if (s.mode != chip_mode::sleep && !s.config_lost) {
+        return {};
+    }
+    auto r = s.config_lost ? apply_default_config(s)
+                           : s.command1(internal::op_set_standby, internal::stdby_rc);
+    if (!r) {
+        return r;
+    }
+    s.config_lost = false;
+    std::lock_guard g(s.mu);
+    s.set_mode(chip_mode::stdby);
+    return {};
+}
+
 // Prepares the chip for an operation that is not a listen, when the chip can
 // still raise DIO1 only for rx_done. This is the case after a warm start, or
 // after an earlier restore of the DIO1 mask failed. The chip can still listen,
@@ -142,6 +163,31 @@ result<void> take_over_chip(sx126x::state& s) {
     return r;
 }
 
+// Stops the receive timer of an earlier duty-cycled listen (errata §15.3). The
+// chip does not stop it when a packet ends the listen, and the timer could then
+// end the next operation. §15.3 names only packets without a header, but Semtech's
+// driver does this after every receive with a timer. The pseudo-code in §15.3
+// gives another address for the RTC register. Its text and table 12-1 give the
+// address that is used here. Requires `mode_mu` held, and the chip in standby.
+result<void> stop_rx_timer(sx126x::state& s) {
+    if (!s.rx_timer_may_run) {
+        return {};
+    }
+    std::array<uint8_t, 1> value{0x00};
+    if (auto e = s.write_register(internal::reg_rtc_control, value); !e) {
+        return e;
+    }
+    if (auto e = s.read_register(internal::reg_event_mask, value); !e) {
+        return e;
+    }
+    value[0] |= internal::event_mask_timeout_bit;
+    if (auto e = s.write_register(internal::reg_event_mask, value); !e) {
+        return e;
+    }
+    s.rx_timer_may_run = false;
+    return {};
+}
+
 // Claims the data path for a new one-shot operation (idle -> `activity`) and
 // arms the operation latch, in a single critical section. When the caller
 // supplies a receive buffer, the latch records it. The single critical section
@@ -158,15 +204,24 @@ result<std::shared_ptr<internal::op_latch>> claim_data_path(
     if (auto e = take_over_chip(s); !e) {
         return error(e.error());
     }
-    std::lock_guard g(s.mu);
-    if (s.driver_state != internal::driver_activity::idle) {
-        return error(errc::invalid_state);
+    if (auto e = wake_chip(s); !e) {
+        return error(e.error());
     }
     auto latch = std::make_shared<internal::op_latch>();
     latch->rx_target = rx_target;
-    s.active_op = latch;
-    s.driver_state = activity;
-    s.set_mode(mode);
+    {
+        std::lock_guard g(s.mu);
+        if (s.driver_state != internal::driver_activity::idle) {
+            return error(errc::invalid_state);
+        }
+        s.active_op = latch;
+        s.driver_state = activity;
+        s.set_mode(mode);
+    }
+    if (auto e = stop_rx_timer(s); !e) {
+        abandon_op(s);
+        return error(e.error());
+    }
     return latch;
 }
 
@@ -177,9 +232,12 @@ result<std::shared_ptr<internal::op_latch>> claim_data_path(
 // that the receiver accepts, and a fixed-length header receives exactly that
 // length.
 result<void> write_rx_packet_params(sx126x::state& s) {
-    return s.write_command(
-        internal::op_set_packet_params, internal::pack_packet_params(s.last_packet_params)
-    );
+    lora_packet_params params;
+    {
+        std::lock_guard g(s.mu);
+        params = s.last_packet_params;
+    }
+    return s.write_command(internal::op_set_packet_params, internal::pack_packet_params(params));
 }
 
 // The IRQs that only the reception state uses.
@@ -192,7 +250,7 @@ constexpr uint16_t reception_irqs =
 // worker does not clear an IRQ that is not on DIO1 until its poll reads it. The
 // chip is not receiving, so it records no new IRQ before the receive command.
 // Holding `mu` keeps the worker from reading the old IRQs after the reset.
-result<void> reset_reception(sx126x::state& s, uint16_t mask = reception_irqs) {
+result<void> reset_reception(sx126x::state& s, uint16_t mask) {
     std::lock_guard g(s.mu);
     s.rx_progress = {};
     return s.clear_irq_status(mask);
@@ -217,6 +275,9 @@ result<void> arm_stream_receive(
     // Held until the receive command has been sent, so that a standby or sleep
     // waits for it.
     std::lock_guard mode_lock(s.mode_mu);
+    if (auto e = wake_chip(s); !e) {
+        return e;
+    }
     // Claim the data path, as claim_data_path() does for a one-shot
     // operation. A stream receive starts from idle, or replaces the listen
     // that is active.
@@ -280,6 +341,9 @@ result<void> arm_stream_receive(
         }
         s.resume_servicing();
     }
+    if (auto e = stop_rx_timer(s); !e) {
+        return fail(e.error());
+    }
     if (auto e = apply_rx_boost(s); !e) {
         return fail(e.error());
     }
@@ -312,6 +376,7 @@ result<void> arm_stream_receive(
             std::min<std::chrono::microseconds::rep>(sleep_period.count(), UINT32_MAX)
         );
         s.woke_chip = false;
+        s.rx_timer_may_run = sleep_period.count() != 0;
         started = s.write_command(opcode, params);
     }
     if (!started) {
@@ -328,12 +393,15 @@ result<void> arm_duty_cycle(
     std::chrono::microseconds sleep_period,
     bool leave_pending
 ) {
+    const auto windows = internal::duty_cycle_windows(
+        rx_period, sleep_period, s.cfg.tcxo ? s.cfg.tcxo->startup : std::chrono::microseconds{0}
+    );
     // The chip counts in steps of 15.625 us. A shorter window would be zero.
     if (internal::duty_cycle_steps(rx_period) == 0 ||
-        internal::duty_cycle_steps(sleep_period) == 0) {
+        internal::duty_cycle_steps(windows.sleep_period) == 0) {
         return error(errc::invalid_arg);
     }
-    auto params = internal::pack_rx_duty_cycle(rx_period, sleep_period);
+    auto params = internal::pack_rx_duty_cycle(windows.rx_period, windows.sleep_period);
     return arm_stream_receive(
         s, internal::op_set_rx_duty_cycle, params, sleep_period, leave_pending
     );
@@ -404,13 +472,14 @@ result<void> apply_default_config(sx126x::state& s) {
         return e;
     }
 
-    // PA config (SetPaConfig, §13.1.14) from the variant's maximum-power row.
+    // PA config (SetPaConfig, §13.1.14) that is safe at every frequency.
     // set_output_power re-issues it with SetTxParams for the requested power.
-    auto limits = internal::power_limits_for(s.cfg.variant);
-    auto pa = internal::tx_power_config_for(s.cfg.variant, limits.max_dbm).pa;
+    auto pa =
+        internal::tx_power_config_for(s.cfg.variant, internal::sx1261_max_dbm_any_frequency).pa;
     if (auto e = write_pa_config(s, pa); !e) {
         return e;
     }
+    s.high_pa_duty = false;
 
     // Errata §15.2: for the high-power PA (SX1262/SX1268), set the Tx-clamp bits
     // (reg_tx_clamp_config bits 4..1 = 1111) to improve resistance to antenna
@@ -1254,6 +1323,12 @@ result<sx126x> sx126x::make(spi::master_bus& bus, config cfg) {
     s->leave_pending = s->cfg.warm_start;
     // The previous driver can have left only rx_done on DIO1.
     s->dio1_rx_done_only = s->cfg.warm_start;
+    // The previous driver can have started a duty-cycled listen, or have set
+    // +15 dBm.
+    s->rx_timer_may_run = s->cfg.warm_start;
+    s->high_pa_duty = s->cfg.warm_start && s->cfg.variant == chip_variant::sx1261;
+    // Its frequency is unknown, so do not allow +15 dBm until it is set.
+    s->high_pa_duty_forbidden = s->high_pa_duty;
 
     // Spawn the worker task. The task body is in sx126x_isr.cpp.
     task::config tcfg{
@@ -1339,8 +1414,11 @@ result<void> stop_chip(sx126x::state& s, uint8_t clock) {
         // Clear all chip IRQs (ClearIrqStatus, §13.3.4) so that an operation
         // canceled while in flight can't leave a stale DIO1 edge for the next
         // operation to misread.
-        std::ignore = s.clear_irq_status(0xFFFF);
-        cmd = restore_dio1_mask(s);
+        cmd = s.clear_irq_status(0xFFFF);
+        auto restored = restore_dio1_mask(s);
+        if (cmd) {
+            cmd = restored;
+        }
     }
     return cmd;
 }
@@ -1361,6 +1439,7 @@ result<void> sx126x::try_standby(standby_clock clock) {
     // IRQ of the operation that ends here could complete the next operation.
     std::unique_lock service(_state->service_mu);
     uint8_t cfg = clock == standby_clock::xosc ? internal::stdby_xosc : internal::stdby_rc;
+    auto configured = _state->config_lost ? wake_chip(*_state) : result<void>{};
     auto cmd = stop_chip(*_state, cfg);
     // Reset the driver-side state and cancel any in-flight async operation
     // even when the standby command failed. Callers, including the base
@@ -1373,7 +1452,7 @@ result<void> sx126x::try_standby(standby_clock clock) {
     }
     service.unlock();
     _state->resume_servicing();
-    return cmd;
+    return configured ? cmd : configured;
 }
 
 result<void> sx126x::do_sleep() {
@@ -1406,8 +1485,17 @@ result<void> sx126x::try_sleep(sleep_mode mode) {
     }
     if (mode == sleep_mode::cold) {
         // Cold sleep loses the chip's calibration along with the rest of its
-        // configuration. The next set_frequency must recalibrate.
+        // configuration. The next command writes the driver's defaults again,
+        // and the next set_frequency must recalibrate.
+        _state->config_lost = true;
         _state->cal_band.reset();
+        if (cmd) {
+            // After a failure, the chip can still have its frequency.
+            _state->high_pa_duty_forbidden = false;
+        }
+        std::lock_guard g(_state->mu);
+        _state->last_packet_params = {};
+        _state->last_modulation.reset();
     }
     // As in try_standby: reset and cancel even on command failure, so that an
     // in-flight async operation can never leave its waiters blocked or write a
@@ -1497,27 +1585,60 @@ result<void> sx126x::do_set_frequency(quanta::frequency::hertz hz) {
     if (!_state) {
         return error(errc::invalid_state);
     }
+    auto& s = *_state;
+    const auto carrier = static_cast<uint64_t>(hz.count());
+    if (hz.count() < 0 || !internal::frequency_supported(s.cfg.variant, carrier)) {
+        ESP_LOGW(TAG, "frequency outside the range of the chip variant");
+        return error(errc::invalid_arg);
+    }
+    // Waits for a start of an operation that is in progress, so that the setting
+    // does not change between its commands.
+    std::lock_guard mode_lock(s.mode_mu);
+    if (auto e = wake_chip(s); !e) {
+        return e;
+    }
+    const bool forbidden =
+        s.cfg.variant == chip_variant::sx1261 && !internal::allows_high_pa_duty(carrier);
+    if (forbidden) {
+        // Lower the PA duty cycle of +15 dBm before the chip tunes to a
+        // frequency at which it can damage the PA.
+        if (s.high_pa_duty) {
+            ESP_LOGW(TAG, "output power limited to +14 dBm at 400 MHz and below");
+            auto safe = internal::tx_power_config_for(
+                s.cfg.variant, internal::sx1261_max_dbm_any_frequency
+            );
+            if (auto e = write_pa_config(s, safe.pa); !e) {
+                return e;
+            }
+            s.high_pa_duty = false;
+        }
+        s.high_pa_duty_forbidden = true;
+    }
     // Calibrate the image rejection for this frequency's band before tuning
     // (CalibrateImage, §13.1.13 / §9.2.1, band bytes from table 9-2), unless the
     // band is already calibrated. Frequency hops within one band then go
     // straight to SetRfFrequency.
-    auto band = internal::calibrate_image_bytes(static_cast<uint64_t>(hz.count()));
-    if (_state->cal_band != band) {
+    auto band = internal::calibrate_image_bytes(carrier);
+    if (s.cal_band != band) {
         std::array<uint8_t, 2> img{band.f1, band.f2};
-        if (auto e = _state->write_command(internal::op_calibrate_image, img); !e) {
+        if (auto e = s.write_command(internal::op_calibrate_image, img); !e) {
             return e;
         }
-        _state->cal_band = band;
+        s.cal_band = band;
     }
     // SetRfFrequency (§13.4.1): the 32-bit PLL word, MSB first.
-    uint32_t reg = internal::freq_to_register(static_cast<uint64_t>(hz.count()));
+    uint32_t reg = internal::freq_to_register(carrier);
     std::array<uint8_t, 4> params{
         static_cast<uint8_t>(reg >> 24),
         static_cast<uint8_t>(reg >> 16),
         static_cast<uint8_t>(reg >> 8),
         static_cast<uint8_t>(reg),
     };
-    return _state->write_command(internal::op_set_rf_frequency, params);
+    if (auto e = s.write_command(internal::op_set_rf_frequency, params); !e) {
+        return e;
+    }
+    s.high_pa_duty_forbidden = forbidden;
+    return {};
 }
 
 result<void> sx126x::do_set_output_power(quanta::electro::dbm power, ramp_time ramp) {
@@ -1535,14 +1656,28 @@ result<void> sx126x::do_set_output_power(quanta::electro::dbm power, ramp_time r
         );
         return error(errc::invalid_arg);
     }
+    std::lock_guard mode_lock(_state->mode_mu); // as in do_set_frequency()
+    if (auto e = wake_chip(*_state); !e) {
+        return e;
+    }
+    const bool high_pa_duty = _state->cfg.variant == chip_variant::sx1261 &&
+        power.count() > internal::sx1261_max_dbm_any_frequency;
+    if (high_pa_duty && _state->high_pa_duty_forbidden) {
+        ESP_LOGW(TAG, "+15 dBm needs a frequency above 400 MHz");
+        return error(errc::invalid_arg);
+    }
     // SetPaConfig (§13.1.14) for the requested power (the SX1261's +15 dBm needs
     // a different PA duty cycle and a +14 SetTxParams byte), then SetTxParams
     // (§13.4.4).
     auto txp =
         internal::tx_power_config_for(_state->cfg.variant, static_cast<int8_t>(power.count()));
+    // Record the higher duty cycle before the write, which can reach the chip even
+    // if it reports an error.
+    _state->high_pa_duty = _state->high_pa_duty || high_pa_duty;
     if (auto e = write_pa_config(*_state, txp.pa); !e) {
         return e;
     }
+    _state->high_pa_duty = high_pa_duty;
     std::array<uint8_t, 2> params{
         static_cast<uint8_t>(txp.power_byte), internal::ramp_time_byte(ramp)
     };
@@ -1552,6 +1687,10 @@ result<void> sx126x::do_set_output_power(quanta::electro::dbm power, ramp_time r
 result<void> sx126x::do_set_modulation(lora_modulation mod) {
     if (!_state) {
         return error(errc::invalid_state);
+    }
+    std::lock_guard mode_lock(_state->mode_mu); // as in do_set_frequency()
+    if (auto e = wake_chip(*_state); !e) {
+        return e;
     }
     // SetModulationParams (§13.4.5): SF (table 13-47), BW (table 13-48), CR
     // (table 13-49), LowDataRateOptimize (table 13-50).
@@ -1588,6 +1727,10 @@ result<void> sx126x::do_set_modulation(lora_modulation mod) {
 result<void> sx126x::do_set_packet_params(lora_packet_params params) {
     if (!_state) {
         return error(errc::invalid_state);
+    }
+    std::lock_guard mode_lock(_state->mode_mu); // as in do_set_frequency()
+    if (auto e = wake_chip(*_state); !e) {
+        return e;
     }
     // SetPacketParams (§13.4.6).
     auto packed = internal::pack_packet_params(params);
@@ -1626,6 +1769,10 @@ result<void> sx126x::try_set_sync_word(uint16_t sync_word) {
     if (!_state) {
         return error(errc::invalid_state);
     }
+    std::lock_guard mode_lock(_state->mode_mu); // as in do_set_frequency()
+    if (auto e = wake_chip(*_state); !e) {
+        return e;
+    }
     // LoRa sync-word register 0x0740/0x0741 (table 12-1).
     auto sync = internal::pack_sync_word(sync_word);
     return _state->write_register(internal::reg_lora_sync_word_msb, sync);
@@ -1657,7 +1804,11 @@ result<idfxx::future<void>> sx126x::do_start_transmit(byte_view data) {
         // payload's length, preserving the caller's header/CRC/IQ. Write directly
         // so that the cache itself is unchanged. The base class has checked that
         // the payload has 1 to 255 bytes.
-        lora_packet_params params = s.last_packet_params;
+        lora_packet_params params;
+        {
+            std::lock_guard g(s.mu);
+            params = s.last_packet_params;
+        }
         params.payload_length = static_cast<uint8_t>(data.size());
         auto packed = internal::pack_packet_params(params);
         if (auto e = s.write_command(internal::op_set_packet_params, packed); !e) {
@@ -1708,7 +1859,9 @@ result<idfxx::future<rx_info>> sx126x::do_start_receive(byte_span buffer) {
         if (auto e = write_rx_packet_params(s); !e) {
             return e;
         }
-        if (auto e = reset_reception(s); !e) {
+        // Clear every IRQ. An rx_done that is left from an earlier listen would
+        // end this receive.
+        if (auto e = reset_reception(s, 0xFFFF); !e) {
             return e;
         }
         // Start a single-shot receive (SetRx, §13.1.5) with no chip timeout. The
@@ -1783,6 +1936,10 @@ result<packet_status> sx126x::do_last_packet_status() {
     if (!_state) {
         return error(errc::invalid_state);
     }
+    std::lock_guard mode_lock(_state->mode_mu); // as in do_probe()
+    if (auto e = wake_chip(*_state); !e) {
+        return error(e.error());
+    }
     // GetPacketStatus (§13.5.3): rssi_pkt, snr_pkt, signal_rssi_pkt.
     std::array<uint8_t, 3> r{};
     if (auto e = _state->read_command(internal::op_get_packet_status, r); !e) {
@@ -1794,6 +1951,10 @@ result<packet_status> sx126x::do_last_packet_status() {
 result<quanta::electro::centi_dbm> sx126x::do_current_rssi() {
     if (!_state) {
         return error(errc::invalid_state);
+    }
+    std::lock_guard mode_lock(_state->mode_mu); // as in do_probe()
+    if (auto e = wake_chip(*_state); !e) {
+        return error(e.error());
     }
     // GetRssiInst (§13.5.4): instantaneous RSSI of the current channel.
     std::array<uint8_t, 1> r{};
@@ -1832,9 +1993,10 @@ result<reception> sx126x::do_reception_state() {
         return s.rx_progress.stage;
     }
     // The worker clears the IRQs and posts their events. Clear here only the
-    // preamble and header IRQs that are not routed to DIO1: the worker posts no
-    // event for them, and the state already holds them. Otherwise a preamble
-    // that a sleep window ended stays recorded, and every later read in a
+    // preamble, header and timeout IRQs that are not routed to DIO1: the worker
+    // posts no event for them, and the state already holds them. Otherwise a
+    // header error in a leave_pending listen hides every later packet, and a
+    // preamble that a sleep window ended stays recorded, and every later read in a
     // receive window would report it again. A bit that was recorded before a
     // sleep window is still reported once, by the first read after it. As a
     // result, the call can report a packet that is not arriving. A clear of the
@@ -1844,7 +2006,7 @@ result<reception> sx126x::do_reception_state() {
     // another task, and the call returns the state that it already tracks.
     // In a leave_pending listen, the worker clears no IRQ and only rx_done is on
     // DIO1.
-    const uint16_t stale = reception_irqs & ~s.routed_dio1_mask();
+    const uint16_t stale = internal::reception_clear_mask(s.routed_dio1_mask());
     if (auto r = s.observe_irqs(stale, internal::observe_busy_limit); !r) {
         return error(r.error());
     }
@@ -1937,12 +2099,20 @@ result<void> sx126x::try_set_cad_params(cad_params params) {
     if (!_state) {
         return error(errc::invalid_state);
     }
+    std::lock_guard mode_lock(_state->mode_mu); // as in do_set_frequency()
+    if (auto e = wake_chip(*_state); !e) {
+        return e;
+    }
     return write_cad_params(*_state, params);
 }
 
 result<flags<sx126x::irq_flag>> sx126x::try_irq_status() {
     if (!_state) {
         return error(errc::invalid_state);
+    }
+    std::lock_guard mode_lock(_state->mode_mu); // as in do_probe()
+    if (auto e = wake_chip(*_state); !e) {
+        return error(e.error());
     }
     std::array<uint8_t, 2> r{};
     if (auto e = _state->read_command(internal::op_get_irq_status, r); !e) {
@@ -1956,6 +2126,10 @@ result<void> sx126x::try_clear_irq_status(flags<irq_flag> mask) {
         return error(errc::invalid_state);
     }
     auto& s = *_state;
+    std::lock_guard mode_lock(s.mode_mu); // as in do_probe()
+    if (auto e = wake_chip(s); !e) {
+        return e;
+    }
     const uint16_t bits = idfxx::to_underlying(mask);
     // Read and clear in one hold of `spi_mu`, so that the call knows which of
     // the bits were set. `mu` is not held, because the wait can last a sleep
@@ -1993,12 +2167,20 @@ result<void> sx126x::try_write_command(uint8_t opcode, byte_view params) {
     if (!_state) {
         return error(errc::invalid_state);
     }
+    std::lock_guard mode_lock(_state->mode_mu); // as in do_probe()
+    if (auto e = wake_chip(*_state); !e) {
+        return e;
+    }
     return _state->write_command(opcode, params);
 }
 
 result<void> sx126x::try_read_command(uint8_t opcode, byte_span response) {
     if (!_state) {
         return error(errc::invalid_state);
+    }
+    std::lock_guard mode_lock(_state->mode_mu); // as in do_probe()
+    if (auto e = wake_chip(*_state); !e) {
+        return e;
     }
     return _state->read_command(opcode, response);
 }
@@ -2007,12 +2189,20 @@ result<void> sx126x::try_write_register(uint16_t addr, byte_view data) {
     if (!_state) {
         return error(errc::invalid_state);
     }
+    std::lock_guard mode_lock(_state->mode_mu); // as in do_probe()
+    if (auto e = wake_chip(*_state); !e) {
+        return e;
+    }
     return _state->write_register(addr, data);
 }
 
 result<void> sx126x::try_read_register(uint16_t addr, byte_span data) {
     if (!_state) {
         return error(errc::invalid_state);
+    }
+    std::lock_guard mode_lock(_state->mode_mu); // as in do_probe()
+    if (auto e = wake_chip(*_state); !e) {
+        return e;
     }
     return _state->read_register(addr, data);
 }
@@ -2021,12 +2211,20 @@ result<void> sx126x::try_write_buffer(uint8_t offset, byte_view data) {
     if (!_state) {
         return error(errc::invalid_state);
     }
+    std::lock_guard mode_lock(_state->mode_mu); // as in do_probe()
+    if (auto e = wake_chip(*_state); !e) {
+        return e;
+    }
     return _state->write_buffer(offset, data);
 }
 
 result<void> sx126x::try_read_buffer(uint8_t offset, byte_span data) {
     if (!_state) {
         return error(errc::invalid_state);
+    }
+    std::lock_guard mode_lock(_state->mode_mu); // as in do_probe()
+    if (auto e = wake_chip(*_state); !e) {
+        return e;
     }
     return _state->read_buffer(offset, data);
 }
