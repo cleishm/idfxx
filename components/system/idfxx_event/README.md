@@ -214,6 +214,7 @@ Event operations use error codes from `idfxx::errc` and ESP-IDF:
 
 - `invalid_arg` - Invalid handle or parameter
 - `invalid_state` - Loop not created or already destroyed
+- `not_found` - Listener already removed, or its loop destroyed
 
 All `try_*` methods return `idfxx::result<T>`. Exception-based methods throw `std::system_error`
 when `CONFIG_COMPILER_CXX_EXCEPTIONS` is enabled.

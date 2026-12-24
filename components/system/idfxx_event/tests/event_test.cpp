@@ -7,14 +7,17 @@
 #include "idfxx/event"
 #include "unity.h"
 
+#include <idfxx/chrono>
+#include <idfxx/sched>
+
 #include <atomic>
 #include <chrono>
 #include <esp_event.h>
+#include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
-#include <idfxx/chrono>
-#include <idfxx/sched>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <system_error>
 #include <tuple>
@@ -224,6 +227,206 @@ TEST_CASE("user_event_loop listener removal", "[idfxx][event]") {
     TEST_ASSERT_TRUE(loop.try_post(test_void_event_b));
     idfxx::delay(50ms);
     TEST_ASSERT_EQUAL(1, counter.load());
+}
+
+namespace {
+
+// Sets a flag when its last copy is destroyed. A listener captures it to show when the listener's
+// callback is destroyed.
+std::shared_ptr<void> flag_on_destroy(std::atomic<bool>& destroyed) {
+    return {nullptr, [&destroyed](void*) { destroyed = true; }};
+}
+
+} // namespace
+
+TEST_CASE(
+    "listener that removes itself is destroyed after its callback returns",
+    "[idfxx][event]"
+) {
+    auto loop = user_event_loop::make(16).value();
+
+    int calls = 0;
+    std::atomic<bool> destroyed{false};
+    bool removed = false;
+    bool destroyed_in_callback = true;
+    event_loop::listener_handle handle;
+    handle = loop.try_listener_add(
+                     test_void_event_b, [&, guard = flag_on_destroy(destroyed)]() {
+                         ++calls;
+                         removed = loop.try_listener_remove(handle).has_value();
+                         destroyed_in_callback = destroyed;
+                     }
+    ).value();
+
+    TEST_ASSERT_TRUE(loop.try_post(test_void_event_b));
+    TEST_ASSERT_TRUE(loop.try_post(test_void_event_b));
+    TEST_ASSERT_TRUE(loop.try_run(50ms));
+
+    TEST_ASSERT_TRUE(removed);
+    TEST_ASSERT_FALSE(destroyed_in_callback);
+    TEST_ASSERT_TRUE(destroyed);
+    TEST_ASSERT_EQUAL(1, calls);
+}
+
+TEST_CASE("listener that removes itself on a loop with a task", "[idfxx][event]") {
+    auto loop = event_loop::make({.name = "test_loop"}).value();
+
+    std::atomic<int> calls{0};
+    std::atomic<bool> destroyed{false};
+    std::atomic<bool> destroyed_in_callback{true};
+    event_loop::listener_handle handle;
+    handle = loop.try_listener_add(
+                     test_void_event_b, [&, guard = flag_on_destroy(destroyed)]() {
+                         std::ignore = loop.try_listener_remove(handle);
+                         destroyed_in_callback = destroyed.load();
+                         ++calls;
+                     }
+    ).value();
+
+    TEST_ASSERT_TRUE(loop.try_post(test_void_event_b));
+    TEST_ASSERT_TRUE(loop.try_post(test_void_event_b));
+    idfxx::delay(50ms);
+
+    TEST_ASSERT_EQUAL(1, calls.load());
+    TEST_ASSERT_FALSE(destroyed_in_callback.load());
+    TEST_ASSERT_TRUE(destroyed.load());
+}
+
+TEST_CASE(
+    "destroying an event loop destroys the callbacks of its listeners only",
+    "[idfxx][event]"
+) {
+    std::atomic<bool> destroyed{false};
+    std::atomic<bool> other_destroyed{false};
+    int other_calls = 0;
+    auto other = user_event_loop::make(16).value();
+    TEST_ASSERT_TRUE(other.try_listener_add(
+        test_void_event_b, [&, guard = flag_on_destroy(other_destroyed)]() { ++other_calls; }
+    ));
+
+    {
+        auto loop = user_event_loop::make(16).value();
+        TEST_ASSERT_TRUE(
+            loop.try_listener_add(test_void_event_b, [guard = flag_on_destroy(destroyed)]() {})
+        );
+        TEST_ASSERT_FALSE(destroyed);
+    }
+
+    TEST_ASSERT_TRUE(destroyed);
+    TEST_ASSERT_FALSE(other_destroyed);
+    TEST_ASSERT_TRUE(other.try_post(test_void_event_b));
+    TEST_ASSERT_TRUE(other.try_run(50ms));
+    TEST_ASSERT_EQUAL(1, other_calls);
+}
+
+TEST_CASE("destroying an event loop destroys a callback that removes another listener of the loop", "[idfxx][event]") {
+    auto other = user_event_loop::make(16).value();
+    std::atomic<bool> destroyed{false};
+    std::error_code removal_error;
+    {
+        auto loop = user_event_loop::make(16).value();
+        auto owned = loop.try_listener_add(test_void_event_c, [guard = flag_on_destroy(destroyed)]() {}).value();
+        TEST_ASSERT_TRUE(loop.try_listener_add(
+            test_void_event_b, [handle = event_loop::unique_listener_handle{owned}]() {}
+        ));
+
+        // The ESP-IDF loop is already deleted when this callback is destroyed
+        auto removed = loop.try_listener_add(test_void_event_c, []() {}).value();
+        std::shared_ptr<void> remover{nullptr, [&, removed](void*) {
+                                          auto result = other.try_listener_remove(removed);
+                                          removal_error = result ? std::error_code{} : result.error();
+                                      }};
+        TEST_ASSERT_TRUE(loop.try_listener_add(test_void_event_b, [remover]() {}));
+        remover.reset();
+        TEST_ASSERT_FALSE(removal_error);
+    }
+    TEST_ASSERT_TRUE(destroyed);
+    TEST_ASSERT_TRUE(removal_error == errc::not_found);
+    TEST_ASSERT_TRUE(heap_caps_check_integrity_all(true));
+}
+
+TEST_CASE("removing a listener twice does not affect later listeners", "[idfxx][event]") {
+    auto loop = user_event_loop::make(16).value();
+    int calls_a = 0;
+    int calls_b = 0;
+
+    auto a = loop.try_listener_add(test_void_event_b, [&]() { ++calls_a; }).value();
+    TEST_ASSERT_TRUE(loop.try_listener_remove(a));
+
+    // ESP-IDF can give one of these listeners the instance pointer that the first listener had
+    constexpr int later_listeners = 16;
+    for (int i = 0; i < later_listeners; ++i) {
+        TEST_ASSERT_TRUE(loop.try_listener_add(test_void_event_b, [&]() { ++calls_b; }));
+    }
+    auto second = loop.try_listener_remove(a);
+
+    TEST_ASSERT_TRUE(loop.try_post(test_void_event_b));
+    TEST_ASSERT_TRUE(loop.try_run(50ms));
+    TEST_ASSERT_EQUAL(0, calls_a);
+    TEST_ASSERT_EQUAL(later_listeners, calls_b);
+    TEST_ASSERT_FALSE(second);
+    TEST_ASSERT_TRUE(second.error() == errc::not_found);
+}
+
+TEST_CASE("removing a listener after its loop was destroyed returns not_found", "[idfxx][event]") {
+    auto other = user_event_loop::make(16).value();
+    event_loop::listener_handle handle;
+    {
+        auto loop = user_event_loop::make(16).value();
+        handle = loop.try_listener_add(test_void_event_b, []() {}).value();
+    }
+    auto result = other.try_listener_remove(handle);
+    TEST_ASSERT_FALSE(result);
+    TEST_ASSERT_TRUE(result.error() == errc::not_found);
+}
+
+TEST_CASE("removing an invalid listener handle returns invalid_arg", "[idfxx][event]") {
+    auto loop = user_event_loop::make(16).value();
+    auto result = loop.try_listener_remove(event_loop::listener_handle{});
+    TEST_ASSERT_FALSE(result);
+    TEST_ASSERT_TRUE(result.error() == errc::invalid_arg);
+}
+
+TEST_CASE("listener removes itself while the event queue is full", "[idfxx][event]") {
+    auto loop = user_event_loop::make(1).value();
+    int calls = 0;
+    std::atomic<bool> destroyed{false};
+    bool filled = false;
+    bool removed = false;
+    event_loop::listener_handle handle;
+    handle = loop.try_listener_add(
+                     test_void_event_b, [&, guard = flag_on_destroy(destroyed)]() {
+                         ++calls;
+                         // The queue holds one event, so this post fills it
+                         filled = loop.try_post(test_void_event_c, 0ms).has_value();
+                         removed = loop.try_listener_remove(handle).has_value();
+                     }
+    ).value();
+
+    TEST_ASSERT_TRUE(loop.try_post(test_void_event_b));
+    TEST_ASSERT_TRUE(loop.try_run(50ms));
+    TEST_ASSERT_TRUE(filled);
+    TEST_ASSERT_TRUE(removed);
+    TEST_ASSERT_TRUE(destroyed);
+
+    // The listener is not called again
+    TEST_ASSERT_TRUE(loop.try_post(test_void_event_b));
+    TEST_ASSERT_TRUE(loop.try_run(50ms));
+    TEST_ASSERT_EQUAL(1, calls);
+}
+
+TEST_CASE("destroying the system loop destroys the callbacks of its listeners", "[idfxx][event]") {
+    std::atomic<bool> destroyed{false};
+    TEST_ASSERT_TRUE(event_loop::try_create_system());
+    TEST_ASSERT_TRUE(
+        event_loop::system().try_listener_add(
+            test_void_event_b, [guard = flag_on_destroy(destroyed)]() {}
+        )
+    );
+    TEST_ASSERT_FALSE(destroyed);
+
+    TEST_ASSERT_TRUE(event_loop::try_destroy_system());
+    TEST_ASSERT_TRUE(destroyed);
 }
 
 TEST_CASE("unique_listener_handle RAII cleanup", "[idfxx][event]") {

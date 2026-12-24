@@ -26,10 +26,13 @@
 #include <idfxx/sched>
 
 #include <concepts>
+#include <cstdint>
 #include <esp_event.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <functional>
+#include <memory>
+#include <string>
 #include <type_traits>
 #include <utility>
 
@@ -360,6 +363,8 @@ public:
     /**
      * @brief Destroys the system (default) event loop.
      *
+     * Removes all listeners from the loop and destroys their callbacks.
+     *
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
      * @throws std::system_error on failure.
      */
@@ -379,6 +384,8 @@ public:
 
     /**
      * @brief Destroys the system (default) event loop.
+     *
+     * Removes all listeners from the loop and destroys their callbacks.
      *
      * @return Success or an error.
      */
@@ -541,9 +548,14 @@ public:
     /**
      * @brief Removes a listener by handle.
      *
+     * A listener can remove itself from inside its callback. The callback then runs to its end, and
+     * is destroyed afterward.
+     *
      * @param handle The listener handle to remove.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
-     * @throws std::system_error on failure.
+     * @throws std::system_error with idfxx::errc::invalid_arg if @p handle is an invalid handle,
+     *         with idfxx::errc::not_found if the listener was already removed or its loop was
+     *         destroyed, or with the error from ESP-IDF on another failure.
      */
     void listener_remove(listener_handle handle);
 #endif
@@ -551,8 +563,13 @@ public:
     /**
      * @brief Removes a listener by handle.
      *
+     * A listener can remove itself from inside its callback. The callback then runs to its end, and
+     * is destroyed afterward.
+     *
      * @param handle The listener handle to remove.
      * @return Success or an error.
+     * @retval invalid_arg @p handle is an invalid handle.
+     * @retval not_found The listener was already removed, or its loop was destroyed.
      */
     result<void> try_listener_remove(listener_handle handle);
 
@@ -840,6 +857,16 @@ public:
      */
     [[nodiscard]] esp_event_loop_handle_t idf_handle() const { return _handle; }
 
+    /**
+     * @brief Destroys the event loop.
+     *
+     * Removes all listeners from the loop and destroys their callbacks. This does not apply to the
+     * system loop, which destroy_system() destroys.
+     *
+     * Do not destroy the event loop in a callback that runs on the loop's own task. The destructor
+     * deletes that task. Do not destroy a user_event_loop in a callback that its run() calls,
+     * because run() continues to use the loop after the callback returns.
+     */
     ~event_loop();
 
     event_loop(const event_loop&) = delete;
@@ -879,12 +906,7 @@ private:
         opaque_event_handler<IdEnum> callback
     );
 
-    static result<void> unregister_listener(
-        esp_event_loop_handle_t loop,
-        esp_event_handler_instance_t instance,
-        esp_event_base_t base,
-        int32_t id
-    );
+    static result<void> unregister_listener(uint64_t id);
 
     void _delete() noexcept;
     result<void>
@@ -933,6 +955,9 @@ private:
 
     esp_event_loop_handle_t _handle = nullptr;
     bool _system = false;
+    // ESP-IDF keeps a pointer to the characters of the task's name, so they must stay at the same
+    // address until the loop is deleted, also when this object is moved
+    std::unique_ptr<const std::string> _task_name;
 };
 
 /**
@@ -954,21 +979,10 @@ public:
     listener_handle() = default;
 
 private:
-    listener_handle(
-        esp_event_loop_handle_t loop,
-        esp_event_handler_instance_t instance,
-        esp_event_base_t base,
-        int32_t id
-    )
-        : _loop(loop)
-        , _instance(instance)
-        , _base(base)
-        , _id(id) {}
+    explicit listener_handle(uint64_t id)
+        : _id(id) {}
 
-    esp_event_loop_handle_t _loop = nullptr;
-    esp_event_handler_instance_t _instance = nullptr;
-    esp_event_base_t _base = nullptr;
-    int32_t _id = 0;
+    uint64_t _id = 0; // 0 means "no listener"
 };
 
 /**
@@ -1028,6 +1042,8 @@ public:
 
     /**
      * @brief Removes the listener and resets to empty.
+     *
+     * This has no effect on a listener that was already removed, or whose loop was destroyed.
      */
     void reset() noexcept;
 
@@ -1035,7 +1051,7 @@ public:
      * @brief Checks if this handle owns a listener.
      * @return true if a listener is owned.
      */
-    [[nodiscard]] explicit operator bool() const noexcept { return _handle._instance != nullptr; }
+    [[nodiscard]] explicit operator bool() const noexcept { return _handle._id != 0; }
 
 private:
     listener_handle _handle;
