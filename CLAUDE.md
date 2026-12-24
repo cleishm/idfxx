@@ -214,6 +214,16 @@ long inline code) may run over. Trailing comments in a struct or enum share one 
 any trailing member doc (`///<`) can't fit in that column, document every member of the scope with
 leading `///` comments instead.
 
+### API Behavior
+
+- **Design for the typical user.** Decide what a typical user expects from the name and the docs of
+  an API, and make the API do that as closely as the implementation allows. Do not document
+  surprising behavior only because it is what the code easily provides. If the implementation
+  cannot do what the user expects, say so in the docs.
+- **A released API can change if the new behavior is right.** Judge the alternatives on their
+  merits. "It is already released" is not a reason to keep a worse API or to skip a fix. Give the
+  component the correct version bump, and add the change to `UPGRADING.md`.
+
 ### Naming Conventions
 
 - **Member variables**: underscore prefix (`_handle`, `_num`)
@@ -339,6 +349,8 @@ required.
 - Compile-time validation with `static_assert` for type properties and enum values
 - Runtime tests use ESP-IDF Unity framework: `TEST_CASE("name", "[tag]")`
 - Tests verify enum values match ESP-IDF constants
+- Every behavior change has a test for the new behavior, also for an edge case. A change without the
+  test is not finished
 - **Do not use GPIO 19 or GPIO 20 in tests** — these are the USB D-/D+ pins on ESP32-S3 and
   configuring them for peripheral output (e.g., LEDC) hangs when USB-JTAG/Serial is active
 - **Do not use GPIO 26–32 in tests on ESP32-S3 modules with embedded flash/PSRAM** — these pins are
@@ -346,3 +358,11 @@ required.
   lines; the next IROM fetch then reads 0xFF from the disabled flash, poisoning ICache and causing
   IllegalInstruction crashes that look like cache-coherency bugs (see espressif/esp-idf#18518). GPIO
   26 is the most commonly mistaken pin (it's the flash CS line)
+
+### Commits and Pull Requests
+
+- **Each commit is a finished change.** If a later change on the same branch fixes or replaces code
+  that an earlier commit on the branch added, fold it into that commit and force-push the branch. Do
+  not add a fix-up commit. Never rewrite `main`.
+- **Commit messages and PR descriptions state only what the change does.** Do not mention things
+  that stay the same, the work that led to the change, other branches, or the tests that were run.
