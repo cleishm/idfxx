@@ -7,6 +7,9 @@
 #include "idfxx/ds18x20"
 #include "unity.h"
 
+#include <algorithm>
+#include <ds18x20.h>
+#include <optional>
 #include <type_traits>
 
 using namespace idfxx::ds18x20;
@@ -104,6 +107,60 @@ TEST_CASE("try_measure_and_read_multi with empty span returns empty", "[idfxx][d
 TEST_CASE("try_scan_devices with NC pin returns error", "[idfxx][ds18x20]") {
     auto result = try_scan_devices(idfxx::gpio::nc());
     TEST_ASSERT_FALSE(result.has_value());
+}
+
+TEST_CASE("try_scan_devices with a max_devices of 0 returns invalid_arg", "[idfxx][ds18x20]") {
+    auto result = try_scan_devices(idfxx::gpio_4, 0);
+    TEST_ASSERT_FALSE(result.has_value());
+    TEST_ASSERT_TRUE(result.error() == idfxx::errc::invalid_arg);
+}
+
+namespace {
+
+// Number of devices on the simulated bus. If it is not set, scans go to the real driver.
+std::optional<size_t> simulated_devices;
+
+} // namespace
+
+// Replaces the driver's scan function (see link_options.cmake). Like the driver, it stores at most
+// addr_count addresses, but counts every device.
+extern "C" {
+esp_err_t __real_ds18x20_scan_devices(
+    gpio_num_t pin,
+    onewire_addr_t* addr_list,
+    size_t addr_count,
+    size_t* found
+);
+
+esp_err_t __wrap_ds18x20_scan_devices(
+    gpio_num_t pin,
+    onewire_addr_t* addr_list,
+    size_t addr_count,
+    size_t* found
+) {
+    if (!simulated_devices) {
+        return __real_ds18x20_scan_devices(pin, addr_list, addr_count, found);
+    }
+    *found = *simulated_devices;
+    for (size_t i = 0; i < std::min(*found, addr_count); ++i) {
+        addr_list[i] = (static_cast<onewire_addr_t>(i + 1) << 8) | DS18X20_FAMILY_DS18B20;
+    }
+    return ESP_OK;
+}
+}
+
+TEST_CASE("try_scan_devices returns at most max_devices devices", "[idfxx][ds18x20]") {
+    simulated_devices = 5;
+    auto limited = try_scan_devices(idfxx::gpio_4, 2);
+    auto all = try_scan_devices(idfxx::gpio_4, 8);
+    simulated_devices.reset();
+
+    TEST_ASSERT_TRUE(limited.has_value());
+    TEST_ASSERT_EQUAL(2, limited->size());
+    TEST_ASSERT_TRUE(all.has_value());
+    TEST_ASSERT_EQUAL(5, all->size());
+    TEST_ASSERT_TRUE((*limited)[0] == (*all)[0]);
+    TEST_ASSERT_TRUE((*limited)[1] == (*all)[1]);
 }
 
 TEST_CASE("to_string for family enum", "[idfxx][ds18x20]") {

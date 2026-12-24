@@ -3,6 +3,7 @@
 
 #include <idfxx/ds18x20>
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <ds18x20.h>
@@ -100,9 +101,11 @@ result<std::vector<device>> try_scan_devices(idfxx::gpio pin, size_t max_devices
     size_t found = 0;
     return wrap(ds18x20_scan_devices(pin.idf_num(), addrs.data(), max_devices, &found))
         .transform([&]() {
+            // The driver counts every device on the bus, but stores at most max_devices addresses
+            const size_t count = std::min(found, addrs.size());
             std::vector<device> devices;
-            devices.reserve(found);
-            for (size_t i = 0; i < found; ++i) {
+            devices.reserve(count);
+            for (size_t i = 0; i < count; ++i) {
                 devices.push_back(device(pin, onewire::address{addrs[i]}, device::validated{}));
             }
             return devices;
