@@ -341,6 +341,12 @@ esp_err_t server::_uri_handler_trampoline(httpd_req_t* req) {
     if (!res) {
         auto msg = res.error().message();
         ESP_LOGD(TAG, "URI handler for %s returned error: %s", req->uri, msg.c_str());
+        // Tell the client why its request failed if the handler has not responded. The connection
+        // closes even if an error handler sends the response, because httpd would otherwise read
+        // and discard the rest of the body.
+        if (r._body_too_large && !r._responded() && res.error() == idfxx::errc::invalid_size) {
+            std::ignore = _handle_error(r, status_code::content_too_large);
+        }
         return ESP_FAIL;
     }
 #ifdef CONFIG_HTTPD_WS_SUPPORT
@@ -760,6 +766,7 @@ result<void> server::try_unregister_error_handler(error_status status) {
 result<void> server::_handle_error(request& req, error_status status) {
     static_assert(_httpd_err_code_count == HTTPD_ERR_CODE_MAX);
 
+    req._error_handled = true;
     auto idf_code = to_httpd_err_code(status);
     auto* ctx = static_cast<server_ctx*>(httpd_get_global_user_ctx(req._req->handle));
     if (ctx) {
@@ -961,6 +968,8 @@ result<size_t> request::try_read(byte_span buf) {
         return http_server_error(ESP_ERR_HTTPD_INVALID_REQ);
     }
     _body_received += static_cast<size_t>(ret);
+    // The handler reads the body in parts, so a later error is not about its size
+    _body_too_large = false;
     return static_cast<size_t>(ret);
 }
 
@@ -976,6 +985,7 @@ result<std::string> request::try_read_body() {
     const size_t max_size = ctx->max_body_size;
     if (len > max_size) {
         ESP_LOGD(TAG, "Request body of %zu bytes exceeds the %zu-byte limit", len, max_size);
+        _body_too_large = true;
         return error(idfxx::errc::invalid_size);
     }
     std::string body(len, '\0');
@@ -1139,6 +1149,12 @@ result<void> request::try_send_error(status_code code, std::string_view message)
 // =============================================================================
 // Error Handling
 // =============================================================================
+
+bool request::_responded() const {
+    // httpd drops the request headers when a response starts, also for a response that is sent
+    // through idf_handle(). A request with a body always has a Content-Length header.
+    return _error_handled || httpd_req_get_hdr_value_len(_req, "Content-Length") == 0;
+}
 
 result<void> request::try_handle_error(error_status status) {
     return server::_handle_error(*this, status);

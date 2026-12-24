@@ -126,9 +126,10 @@ public:
          *
          * The client chooses the size of a body, and request::read_body() holds the whole body
          * in memory. If more bytes are left to read, request::read_body() fails with
-         * idfxx::errc::invalid_size. The limit does not apply to request::read(), with which a
-         * handler can read a body of any size in parts. A value of zero rejects every body that is
-         * not empty.
+         * idfxx::errc::invalid_size. If the handler returns or throws that error, the server
+         * responds with status_code::content_too_large. The limit does not apply to
+         * request::read(), with which a handler can read a body of any size in parts. A value of
+         * zero rejects every body that is not empty.
          */
         size_t max_body_size = 16 * 1024;
 

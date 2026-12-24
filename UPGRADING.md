@@ -42,9 +42,11 @@ not yet released are under Unreleased.
 - `request::read_body()` and `request::try_read_body()` read at most `config::max_body_size` bytes,
   which is a new field. The default is 16 KiB (16384 bytes). If more is left to read, they fail with
   `idfxx::errc::invalid_size`. Existing calls still compile, but they now reject a larger body when
-  the program runs. If a handler accepts larger bodies, set `config::max_body_size`, or read the
-  body in parts with `request::read()`. In 3.x, the calls allocated the size that the client sent in
-  `Content-Length`. As a result, one request could use up the heap and abort the program.
+  the program runs. If the handler returns that error or lets the exception escape, the server
+  responds with 413 (Content Too Large) and closes the connection. If a handler accepts larger
+  bodies, set `config::max_body_size`, or read the body in parts with `request::read()`. In 3.x, the
+  calls allocated the size that the client sent in `Content-Length`. As a result, one request could
+  use up the heap and abort the program.
 - `config::recv_wait_timeout` and `config::send_wait_timeout` are
   `std::optional<std::chrono::seconds>`. `std::nullopt` means no limit. A timeout of zero or less
   fails with `idfxx::errc::invalid_arg`. In 3.x, a timeout of 0 meant no limit.
@@ -65,9 +67,11 @@ not yet released are under Unreleased.
 - `request::read_body()` and `request::try_read_body()` read at most `config::max_body_size` bytes,
   which is a new field. The default is 16 KiB (16384 bytes). If more is left to read, they fail with
   `idfxx::errc::invalid_size`. Existing calls still compile, but they now reject a larger body when
-  the program runs. If a handler accepts larger bodies, set `config::max_body_size`, or read the
-  body in parts with `request::read()`. In 4.x, the calls allocated the size that the client sent in
-  `Content-Length`. As a result, one request could use up the heap and abort the program.
+  the program runs. If the handler returns that error or lets the exception escape, the server
+  responds with 413 (Content Too Large) and closes the connection. If a handler accepts larger
+  bodies, set `config::max_body_size`, or read the body in parts with `request::read()`. In 4.x, the
+  calls allocated the size that the client sent in `Content-Length`. As a result, one request could
+  use up the heap and abort the program.
 - `config::recv_wait_timeout` and `config::send_wait_timeout` are
   `std::optional<std::chrono::seconds>`. `std::nullopt` means no limit. A timeout of zero or less
   fails with `idfxx::errc::invalid_arg`. In 4.x, a timeout of 0 meant no limit.
