@@ -132,10 +132,10 @@ GitHub Actions (`.github/workflows/build.yml`) runs on every push and pull reque
   disabled, and IPv6 disabled
 - A compatibility build against ESP-IDF 5.5, and a canary build against the latest ESP-IDF 6.1
   release branch (allowed to fail)
-- A build of every component example
-- The software test suite in QEMU
+- A build of every component example, in batches of examples
+- The software test suite in QEMU, with one job for each test group
 
-Each build job builds every test group's app, one after another.
+Each build job builds every test group's app, one after another. The jobs run at the same time.
 
 ## Code Style
 

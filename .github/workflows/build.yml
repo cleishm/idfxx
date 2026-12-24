@@ -299,19 +299,23 @@ jobs:
           path: ~/.cache/ccache
           key: ccache-compat-${{ matrix.target }}-${{ github.run_id }}
 
-  discover-examples:
+  # Finds what the matrix jobs below run: the examples, in batches, and the test groups.
+  discover:
     needs: tested
     if: needs.tested.outputs.skip != 'true'
     runs-on: ubuntu-latest
     outputs:
-      matrix: ${{ steps.find.outputs.matrix }}
+      examples: ${{ steps.examples.outputs.matrix }}
+      groups: ${{ steps.groups.outputs.groups }}
     steps:
       - name: Checkout
         uses: actions/checkout@v5
 
       - name: Find examples
-        id: find
+        id: examples
         run: |
+          # The build-example job has this many steps that build an example.
+          batch_size=8
           examples='[]'
           # Examples are at components/<area>/<component>/examples/<example>/
           for dir in components/*/*/examples/*/; do
@@ -321,80 +325,135 @@ jobs:
             examples=$(echo "$examples" | jq -c --arg p "$dir" --arg c "$component" --arg e "$example" \
               '. + [{"path": $p, "component": $c, "example": $e}]')
           done
-          echo "matrix={\"include\":${examples}}" >> "$GITHUB_OUTPUT"
+          matrix=$(echo "$examples" | jq -c --argjson size "$batch_size" \
+            '{include: [range(0; length; $size) as $i
+                        | {batch: ($i / $size + 1), examples: .[$i:$i + $size]}]}')
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
-  # Waits for the main builds so a change that already fails them doesn't also
-  # spend a job per example. build-canary is left out, since it may fail.
+      - name: Find test groups
+        id: groups
+        run: |
+          groups=$(sed -n 's/^set(IDFXX_TEST_GROUPS \(.*\))$/\1/p' tests/groups.cmake)
+          [ -n "$groups" ] || { echo "::error::no groups found in tests/groups.cmake"; exit 1; }
+          echo "groups=$(jq -nc --arg g "$groups" '$g | split(" ")')" >> "$GITHUB_OUTPUT"
+
+  # Pulling the ESP-IDF image takes longer than building an example, so each job
+  # builds a batch of examples. An example that fails doesn't stop the rest of
+  # its batch. The jobs don't wait for the main builds, so that the examples add
+  # nothing to the length of the run.
   build-example:
-    needs: [discover-examples, format-check, build, build-compat]
+    needs: discover
     runs-on: ubuntu-latest
     container: espressif/idf:v6.1.1
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.discover-examples.outputs.matrix) }}
-    name: example (${{ matrix.component }}/${{ matrix.example }})
+      matrix: ${{ fromJSON(needs.discover.outputs.examples) }}
+    name: examples (batch ${{ matrix.batch }})
     steps:
       - name: Checkout
         uses: actions/checkout@v5
 
-      # Each example keeps a cache of its own. Every example has its own
-      # sdkconfig, and nearly every file includes the sdkconfig.h generated from
-      # it, so one project's cache gets no hits in another's.
-      - name: Restore ccache
-        uses: actions/cache/restore@v4
+      # One step for each example in a batch: batch_size in the discover
+      # job is the number of steps.
+      - name: ${{ matrix.examples[0].component }}/${{ matrix.examples[0].example }}
+        uses: ./.github/actions/example-build
         with:
-          path: ~/.cache/ccache
-          key: ccache-example-${{ matrix.component }}-${{ matrix.example }}-${{ github.run_id }}
-          restore-keys: ccache-example-${{ matrix.component }}-${{ matrix.example }}-
+          path: ${{ matrix.examples[0].path }}
+          component: ${{ matrix.examples[0].component }}
+          example: ${{ matrix.examples[0].example }}
 
-      - name: Build
+      - name: ${{ matrix.examples[1].component }}/${{ matrix.examples[1].example }}
+        if: ${{ !cancelled() && matrix.examples[1] }}
+        uses: ./.github/actions/example-build
+        with:
+          path: ${{ matrix.examples[1].path }}
+          component: ${{ matrix.examples[1].component }}
+          example: ${{ matrix.examples[1].example }}
+
+      - name: ${{ matrix.examples[2].component }}/${{ matrix.examples[2].example }}
+        if: ${{ !cancelled() && matrix.examples[2] }}
+        uses: ./.github/actions/example-build
+        with:
+          path: ${{ matrix.examples[2].path }}
+          component: ${{ matrix.examples[2].component }}
+          example: ${{ matrix.examples[2].example }}
+
+      - name: ${{ matrix.examples[3].component }}/${{ matrix.examples[3].example }}
+        if: ${{ !cancelled() && matrix.examples[3] }}
+        uses: ./.github/actions/example-build
+        with:
+          path: ${{ matrix.examples[3].path }}
+          component: ${{ matrix.examples[3].component }}
+          example: ${{ matrix.examples[3].example }}
+
+      - name: ${{ matrix.examples[4].component }}/${{ matrix.examples[4].example }}
+        if: ${{ !cancelled() && matrix.examples[4] }}
+        uses: ./.github/actions/example-build
+        with:
+          path: ${{ matrix.examples[4].path }}
+          component: ${{ matrix.examples[4].component }}
+          example: ${{ matrix.examples[4].example }}
+
+      - name: ${{ matrix.examples[5].component }}/${{ matrix.examples[5].example }}
+        if: ${{ !cancelled() && matrix.examples[5] }}
+        uses: ./.github/actions/example-build
+        with:
+          path: ${{ matrix.examples[5].path }}
+          component: ${{ matrix.examples[5].component }}
+          example: ${{ matrix.examples[5].example }}
+
+      - name: ${{ matrix.examples[6].component }}/${{ matrix.examples[6].example }}
+        if: ${{ !cancelled() && matrix.examples[6] }}
+        uses: ./.github/actions/example-build
+        with:
+          path: ${{ matrix.examples[6].path }}
+          component: ${{ matrix.examples[6].component }}
+          example: ${{ matrix.examples[6].example }}
+
+      - name: ${{ matrix.examples[7].component }}/${{ matrix.examples[7].example }}
+        if: ${{ !cancelled() && matrix.examples[7] }}
+        uses: ./.github/actions/example-build
+        with:
+          path: ${{ matrix.examples[7].path }}
+          component: ${{ matrix.examples[7].component }}
+          example: ${{ matrix.examples[7].example }}
+
+      - name: Check that every example has a step
+        if: ${{ !cancelled() && matrix.examples[8] }}
         run: |
-          . $IDF_PATH/export.sh
-          start=$(date +%s)
-          ccache -z
-          cd ${{ matrix.path }}
-          idf.py set-target esp32s3
-          idf.py build
-          ccache --evict-older-than "$(( $(date +%s) - start + 60 ))s"
-          ccache -sv
+          echo "::error::batch_size in the discover job is larger than the number of steps here"
+          exit 1
 
-      - name: Save ccache
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-        uses: actions/cache/save@v4
-        with:
-          path: ~/.cache/ccache
-          key: ccache-example-${{ matrix.component }}-${{ matrix.example }}-${{ github.run_id }}
-
-  # Runs every group's tests as config/sdkconfig.qemu builds them (with log v1, ESP-IDF's default).
-  # The second matrix entry runs idfxx_log's and idfxx_persistent_log's tests again under log v2,
+  # Runs each group's tests as config/sdkconfig.qemu builds them (with log v1, ESP-IDF's default),
+  # one job per group so that the groups run at the same time.
+  # The first extra entry runs idfxx_log's and idfxx_persistent_log's tests again under log v2,
   # because idfxx_log's sinks handle the lines of the two log versions differently. That entry runs
   # only those two components' tests, because under log v2, QEMU's console can't print every format
-  # that the other components log with (see config/sdkconfig.log-v2). The third entry runs the same
-  # two components' tests with CONFIG_IDFXX_LOG_ALL_LINES and
+  # that the other components log with (see config/sdkconfig.log-v2). The second runs the same two
+  # components' tests with CONFIG_IDFXX_LOG_ALL_LINES and
   # CONFIG_IDFXX_PERSISTENT_LOG_CAPTURE_ALL_LINES off, so that nothing wraps ESP-IDF's log (see
   # config/sdkconfig.no-all-lines).
   qemu-test:
-    needs: tested
-    if: needs.tested.outputs.skip != 'true'
+    needs: discover
     runs-on: ubuntu-latest
     container: espressif/idf:v6.1.1
     strategy:
       fail-fast: false
       matrix:
+        group: ${{ fromJSON(needs.discover.outputs.groups) }}
         include:
-          - name: qemu-test
-            id: qemu
-            tests: ''
-            extra_config: ''
-          - name: qemu-test (log v2)
-            id: qemu-logv2
+          - group: log v2
+            id: logv2
             tests: idfxx_log;idfxx_persistent_log
             extra_config: config/sdkconfig.log-v2
-          - name: qemu-test (no all_lines)
-            id: qemu-no-all-lines
+          - group: no all_lines
+            id: no-all-lines
             tests: idfxx_log;idfxx_persistent_log
             extra_config: config/sdkconfig.no-all-lines
-    name: ${{ matrix.name }}
+    name: qemu-test (${{ matrix.group }})
+    env:
+      # Names the job's ccache cache and its test output
+      JOB_ID: qemu-${{ matrix.id || matrix.group }}
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -426,18 +485,18 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/ccache
-          key: ccache-${{ matrix.id }}-${{ github.run_id }}
-          restore-keys: ccache-${{ matrix.id }}-
+          key: ccache-${{ env.JOB_ID }}-${{ github.run_id }}
+          restore-keys: ccache-${{ env.JOB_ID }}-
 
       - name: Build for QEMU
         env:
+          TEST_GROUP: ${{ matrix.group }}
           TESTS_SELECTED: ${{ matrix.tests }}
           EXTRA_CONFIG: ${{ matrix.extra_config }}
         run: |
           . $IDF_PATH/export.sh
-          groups=$(sed -n 's/^set(IDFXX_TEST_GROUPS \(.*\))$/\1/p' tests/groups.cmake)
-          [ -n "$groups" ] || { echo "::error::no groups found in tests/groups.cmake"; exit 1; }
-          # When components are selected, a single app with their tests replaces the groups' apps.
+          # When components are selected, an app with their tests replaces the group's app.
+          groups=$TEST_GROUP
           [ -z "$TESTS_SELECTED" ] || groups=selected
           echo "IDFXX_TEST_GROUPS=$groups" >> "$GITHUB_ENV"
           start=$(date +%s)
@@ -467,7 +526,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/ccache
-          key: ccache-${{ matrix.id }}-${{ github.run_id }}
+          key: ccache-${{ env.JOB_ID }}-${{ github.run_id }}
 
       - name: Create Flash Images for QEMU
         run: |
@@ -547,7 +606,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.id }}-test-output
+          name: ${{ env.JOB_ID }}-test-output
           path: qemu_output_*.log
 
   # Single check to require in branch protection. The example jobs come from a
@@ -561,7 +620,7 @@ jobs:
   # simply builds again.
   all-checks:
     if: always() && needs.tested.outputs.skip != 'true'
-    needs: [tested, format-check, build, build-compat, discover-examples, build-example, qemu-test]
+    needs: [tested, format-check, build, build-compat, discover, build-example, qemu-test]
     runs-on: ubuntu-latest
     steps:
       - name: Check that every required job succeeded

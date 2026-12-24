@@ -1,0 +1,52 @@
+name: Build example
+description: Builds one component example for esp32s3, with a ccache cache of its own
+
+inputs:
+  path:
+    description: The example's directory
+    required: true
+  component:
+    description: The component that the example belongs to
+    required: true
+  example:
+    description: The example's name
+    required: true
+
+# Each example keeps a cache of its own. Every example has its own sdkconfig, and nearly every file
+# includes the sdkconfig.h generated from it, so one project's cache gets no hits in another's. A job
+# builds several examples, so each build starts by removing the previous example's cache.
+runs:
+  using: composite
+  steps:
+    - name: Remove the previous example's ccache
+      shell: bash
+      run: rm -rf ~/.cache/ccache
+
+    - name: Restore ccache
+      uses: actions/cache/restore@v4
+      with:
+        path: ~/.cache/ccache
+        key: ccache-example-${{ inputs.component }}-${{ inputs.example }}-${{ github.run_id }}
+        restore-keys: ccache-example-${{ inputs.component }}-${{ inputs.example }}-
+
+    - name: Build
+      shell: bash
+      env:
+        EXAMPLE_PATH: ${{ inputs.path }}
+      run: |
+        . $IDF_PATH/export.sh
+        start=$(date +%s)
+        ccache -z
+        cd "$EXAMPLE_PATH"
+        idf.py set-target esp32s3
+        idf.py build
+        rm -rf build
+        ccache --evict-older-than "$(( $(date +%s) - start + 60 ))s"
+        ccache -sv
+
+    - name: Save ccache
+      if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+      uses: actions/cache/save@v4
+      with:
+        path: ~/.cache/ccache
+        key: ccache-example-${{ inputs.component }}-${{ inputs.example }}-${{ github.run_id }}
