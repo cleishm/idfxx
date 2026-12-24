@@ -144,12 +144,20 @@ public:
      */
     struct config {
         // Connection
-        std::string url = {};  ///< Full URL
-        std::string host = {}; ///< Host name
+        // The client is created only if the config names a server: either `url`, or both `host` and
+        // `path`. Text that is sent in the request must not contain a carriage return, line feed or
+        // null character.
+
+        /// Full URL. If `host` is also set, the URL can be only a path. The URL is not used if both
+        /// `host` and `path` are set. A malformed URL is rejected with `errc::invalid_arg` when the
+        /// client is created.
+        std::string url = {};
+        /// Host name. If `host` is set, set `path` or `url` too.
+        std::string host = {};
         /// Port number, or std::nullopt to let the driver choose based on the transport. An
         /// explicit value of 0 is rejected with `errc::invalid_arg` when the client is created.
         std::optional<uint16_t> port = std::nullopt;
-        /// URL path, or std::nullopt to let the driver choose. An explicit empty path is rejected
+        /// URL path, or std::nullopt to use the path in `url`. An explicit empty path is rejected
         /// with `errc::invalid_arg` when the client is created.
         std::optional<std::string> path = std::nullopt;
         std::string query = {};                             ///< URL query string
@@ -255,7 +263,7 @@ public:
      *
      * @param cfg Client configuration.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
-     * @throws std::system_error on failure.
+     * @throws std::system_error on failure, with the error codes listed for make().
      */
     [[nodiscard]] explicit client(config cfg);
 #endif
@@ -265,6 +273,10 @@ public:
      *
      * @param cfg Client configuration.
      * @return The new client, or an error.
+     * @retval idfxx::errc::invalid_arg The config has neither a `url` nor both a `host` and a
+     *         `path`, the `url` is malformed, a value is out of range, or the `url`, `host`,
+     *         `path`, `query`, `username` or `user_agent` contains a carriage return, line feed or
+     *         null character.
      */
     [[nodiscard]] static result<client> make(config cfg);
 
@@ -292,7 +304,7 @@ public:
      *
      * @param url The URL string.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
-     * @throws std::system_error on failure.
+     * @throws std::system_error on failure, with the error codes listed for try_set_url().
      */
     void set_url(std::string_view url) { unwrap(try_set_url(url)); }
 
@@ -303,6 +315,8 @@ public:
      *
      * @param url The URL string.
      * @return Success, or an error.
+     * @retval idfxx::errc::invalid_arg @p url is empty or malformed, or contains a carriage return,
+     *         line feed or null character.
      */
     [[nodiscard]] result<void> try_set_url(std::string_view url);
 
@@ -313,15 +327,39 @@ public:
      */
     void set_method(enum method m);
 
+#ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
     /**
      * @brief Sets a request header.
      *
-     * Throws std::bad_alloc (or aborts) on allocation failure.
+     * Replaces the value of a header that is already set.
+     *
+     * @code
+     * c.set_header("Content-Type", "application/json");
+     * @endcode
      *
      * @param key Header name.
      * @param value Header value.
+     * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
+     * @throws std::system_error on failure, with the error codes listed for try_set_header().
      */
-    void set_header(std::string_view key, std::string_view value);
+    void set_header(std::string_view key, std::string_view value) {
+        unwrap(try_set_header(key, value));
+    }
+#endif
+
+    /**
+     * @brief Sets a request header.
+     *
+     * Replaces the value of a header that is already set.
+     *
+     * @param key Header name: one or more letters, digits or any of
+     * ``!#$%&'*+-.^_`|~``.
+     * @param value Header value.
+     * @return Success, or an error.
+     * @retval idfxx::errc::invalid_arg @p key is empty or has a character not allowed in a header
+     *         name, or @p value contains a carriage return, line feed or null character.
+     */
+    [[nodiscard]] result<void> try_set_header(std::string_view key, std::string_view value);
 
     /**
      * @brief Deletes a request header.
@@ -370,12 +408,26 @@ public:
      */
     void set_post_field(byte_view data);
 
+#ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
     /**
      * @brief Sets the username for authentication.
      *
      * @param username The username.
+     * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
+     * @throws std::system_error on failure, with the error codes listed for try_set_username().
      */
-    void set_username(std::string_view username);
+    void set_username(std::string_view username) { unwrap(try_set_username(username)); }
+#endif
+
+    /**
+     * @brief Sets the username for authentication.
+     *
+     * @param username The username.
+     * @return Success, or an error.
+     * @retval idfxx::errc::invalid_arg @p username contains a carriage return, line feed or null
+     *         character.
+     */
+    [[nodiscard]] result<void> try_set_username(std::string_view username);
 
     /**
      * @brief Sets the password for authentication.
@@ -481,7 +533,7 @@ public:
      * client::fetch_headers().
      *
      * The writer refers to the client that created it. The client must outlive
-     * the writer and must not be moved while the writer is in use.
+     * the writer and must not be moved while the writer exists.
      *
      * If sending fails, the request body cannot be completed. The writer sends
      * nothing further. Later write() and finish() calls fail with
@@ -1057,7 +1109,8 @@ public:
     /**
      * @brief Retrieves the current effective URL.
      *
-     * May differ from the originally configured URL after redirects.
+     * May differ from the originally configured URL after redirects. The URL always has a port and
+     * does not include the query string.
      *
      * @return The current URL.
      */

@@ -21,9 +21,11 @@
 #include <esp_idf_version.h>
 #include <limits>
 #include <lwip/sockets.h>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -206,12 +208,131 @@ TEST_CASE("http client make rejects out-of-range config values", "[idfxx][http]"
     TEST_ASSERT_TRUE(zero_keep_alive_count.error() == idfxx::errc::invalid_arg);
 }
 
+TEST_CASE("http client make rejects a config that does not name a server", "[idfxx][http]") {
+    auto error_of = [](client::config cfg) {
+        auto c = client::make(std::move(cfg));
+        return c ? std::error_code{} : c.error();
+    };
+    TEST_ASSERT_TRUE(error_of({}) == idfxx::errc::invalid_arg);
+    TEST_ASSERT_TRUE(error_of({.url = "not a url"}) == idfxx::errc::invalid_arg);
+    TEST_ASSERT_TRUE(error_of({.url = "http://"}) == idfxx::errc::invalid_arg);
+    TEST_ASSERT_TRUE(error_of({.url = "http://127.0.0.1:99999/"}) == idfxx::errc::invalid_arg);
+    TEST_ASSERT_TRUE(error_of({.url = "/only/a/path"}) == idfxx::errc::invalid_arg);
+    TEST_ASSERT_TRUE(error_of({.host = "127.0.0.1"}) == idfxx::errc::invalid_arg);
+    TEST_ASSERT_TRUE(error_of({.path = "/"}) == idfxx::errc::invalid_arg);
+
+    TEST_ASSERT_FALSE(error_of({.url = "http://127.0.0.1"}));
+    TEST_ASSERT_FALSE(error_of({.host = "127.0.0.1", .path = "/"}));
+    TEST_ASSERT_FALSE(error_of({.url = "/only/a/path", .host = "127.0.0.1"}));
+}
+
+TEST_CASE("http client make rejects line breaks and nulls in request text", "[idfxx][http]") {
+    auto rejected = [](client::config cfg) {
+        auto c = client::make(std::move(cfg));
+        return !c && c.error() == idfxx::errc::invalid_arg;
+    };
+    const std::string url = "http://127.0.0.1/";
+    TEST_ASSERT_TRUE(rejected({.url = url + "\r\nX-Injected: 1"}));
+    TEST_ASSERT_TRUE(rejected({.url = url + std::string(1, '\0') + "x"}));
+    TEST_ASSERT_TRUE(rejected({.host = "127.0.0.1\r\nX-Injected: 1", .path = "/"}));
+    TEST_ASSERT_TRUE(rejected({.host = "127.0.0.1", .path = "/ HTTP/1.1\r\nX-Injected: 1"}));
+    TEST_ASSERT_TRUE(rejected({.host = "127.0.0.1", .path = "/", .query = "a\nb"}));
+    TEST_ASSERT_TRUE(rejected({.url = url, .username = "user\r\nX-Injected: 1"}));
+    TEST_ASSERT_TRUE(rejected({.url = url, .user_agent = "agent\r\nX-Injected: 1"}));
+}
+
+TEST_CASE("http client try_set_url rejects an invalid URL and keeps the current one", "[idfxx][http]") {
+    auto c = client::make({.url = "http://127.0.0.1/first"});
+    TEST_ASSERT_TRUE(c.has_value());
+
+    for (std::string_view url : {
+             std::string_view{""},
+             std::string_view{"not a url"},
+             std::string_view{"http://127.0.0.1/\r\nX-Injected: 1"},
+             std::string_view{"http://127.0.0.1/\0x", 19},
+         }) {
+        auto r = c->try_set_url(url);
+        TEST_ASSERT_FALSE(r.has_value());
+        TEST_ASSERT_TRUE(r.error() == idfxx::errc::invalid_arg);
+    }
+    TEST_ASSERT_EQUAL_STRING("http://127.0.0.1:80/first", c->get_url().c_str());
+
+    TEST_ASSERT_TRUE(c->try_set_url("http://127.0.0.1/second").has_value());
+    TEST_ASSERT_EQUAL_STRING("http://127.0.0.1:80/second", c->get_url().c_str());
+}
+
+TEST_CASE("http client get_url returns a long URL completely", "[idfxx][http]") {
+    auto c = client::make({.url = "http://127.0.0.1/"});
+    TEST_ASSERT_TRUE(c.has_value());
+
+    const std::string prefix = "http://127.0.0.1:80/";
+    // Lengths around the sizes of the buffer that get_url() grows, and a long URL
+    for (size_t length : {126, 127, 128, 129, 255, 256, 511, 512, 2000}) {
+        auto url = prefix + std::string(length - prefix.size(), 'a');
+        TEST_ASSERT_TRUE(c->try_set_url(url).has_value());
+        TEST_ASSERT_EQUAL_STRING(url.c_str(), c->get_url().c_str());
+    }
+}
+
+TEST_CASE("http client try_set_header rejects invalid names and values", "[idfxx][http]") {
+    auto c = client::make({.url = "http://127.0.0.1/"});
+    TEST_ASSERT_TRUE(c.has_value());
+    TEST_ASSERT_TRUE(c->try_set_header("X-Test", "before").has_value());
+
+    auto rejected = [&](std::string_view key, std::string_view value) {
+        auto r = c->try_set_header(key, value);
+        return !r && r.error() == idfxx::errc::invalid_arg;
+    };
+    TEST_ASSERT_TRUE(rejected("", "1"));
+    TEST_ASSERT_TRUE(rejected("X Test", "1"));
+    TEST_ASSERT_TRUE(rejected("X-Test:", "1"));
+    TEST_ASSERT_TRUE(rejected("X-Test\r\nX-Injected", "1"));
+    TEST_ASSERT_TRUE(rejected("X-Test", "1\r\nX-Injected: 2"));
+    TEST_ASSERT_TRUE(rejected("X-Test", "1\nX-Injected: 2"));
+    TEST_ASSERT_TRUE(rejected("X-Test", "1\rX-Injected: 2"));
+    TEST_ASSERT_TRUE(rejected("X-Test", std::string_view{"1\0X", 3}));
+
+    // A rejected value leaves the header as it was
+    TEST_ASSERT_EQUAL_STRING("before", c->get_header("X-Test").value_or("").c_str());
+    TEST_ASSERT_TRUE(c->try_set_header("X-Test", "").has_value());
+}
+
+TEST_CASE("http client try_set_username rejects line breaks and nulls", "[idfxx][http]") {
+    auto c = client::make({.url = "http://127.0.0.1/"});
+    TEST_ASSERT_TRUE(c.has_value());
+
+    TEST_ASSERT_TRUE(c->try_set_username("user").has_value());
+    for (std::string_view name : {std::string_view{"a\r\nX-Injected: 1"}, std::string_view{"a\0b", 3}}) {
+        auto r = c->try_set_username(name);
+        TEST_ASSERT_FALSE(r.has_value());
+        TEST_ASSERT_TRUE(r.error() == idfxx::errc::invalid_arg);
+    }
+}
+
+#ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
+TEST_CASE("http client throws invalid_arg for a bad URL or header", "[idfxx][http]") {
+    auto code_of = [](auto&& fn) {
+        try {
+            fn();
+        } catch (const std::system_error& e) {
+            return e.code();
+        }
+        return std::error_code{};
+    };
+    TEST_ASSERT_TRUE(code_of([] { client c({.url = "not a url"}); }) == idfxx::errc::invalid_arg);
+
+    client c({.url = "http://127.0.0.1/"});
+    TEST_ASSERT_TRUE(code_of([&] { c.set_header("X-Test", "1\r\n2"); }) == idfxx::errc::invalid_arg);
+    TEST_ASSERT_TRUE(code_of([&] { c.set_username("a\nb"); }) == idfxx::errc::invalid_arg);
+}
+#endif
+
 TEST_CASE("http client get_header returns request headers set with set_header", "[idfxx][http]") {
     auto c = client::make({.url = "http://127.0.0.1/"});
     TEST_ASSERT_TRUE(c.has_value());
 
     TEST_ASSERT_FALSE(c->get_header("X-Idfxx-Test").has_value());
-    c->set_header("X-Idfxx-Test", "abc");
+    TEST_ASSERT_TRUE(c->try_set_header("X-Idfxx-Test", "abc").has_value());
     auto value = c->get_header("X-Idfxx-Test");
     TEST_ASSERT_TRUE(value.has_value());
     TEST_ASSERT_EQUAL_STRING("abc", value->c_str());
@@ -241,7 +362,7 @@ TEST_CASE("http client set_post_field keeps a Content-Type set with set_header",
     auto c = client::make({.url = "http://127.0.0.1/", .method = method::post});
     TEST_ASSERT_TRUE(c.has_value());
 
-    c->set_header("Content-Type", "application/octet-stream");
+    TEST_ASSERT_TRUE(c->try_set_header("Content-Type", "application/octet-stream").has_value());
     const std::array<uint8_t, 3> bytes = {0x00, 0x01, 0xff};
     c->set_post_field(bytes);
     auto type = c->get_header("Content-Type");
@@ -254,7 +375,7 @@ TEST_CASE("http client get_response_header is empty before any response", "[idfx
     auto c = client::make({.url = "http://127.0.0.1/"});
     TEST_ASSERT_TRUE(c.has_value());
 
-    c->set_header("X-Idfxx-Test", "abc");
+    TEST_ASSERT_TRUE(c->try_set_header("X-Idfxx-Test", "abc").has_value());
     TEST_ASSERT_FALSE(c->get_response_header("X-Idfxx-Test").has_value());
     TEST_ASSERT_FALSE(c->get_response_header("Content-Type").has_value());
 }
@@ -838,6 +959,51 @@ TEST_CASE("http client try_open_chunked fails when the server is unreachable", "
     TEST_ASSERT_FALSE(w.has_value());
     TEST_ASSERT_TRUE(w.error() == client::errc::connect);
 }
+
+// -- TLS certificate bundle callback -------------------------------------------
+
+#if CONFIG_MBEDTLS_CERTIFICATE_BUNDLE
+TEST_CASE("http client keeps its TLS state when its event callback uses another client", "[idfxx][http]") {
+    test::ensure_event_loop();
+    auto tls_srv = make_test_listener();
+    auto closed_srv = make_test_listener();
+    auto closed_url = test_url(closed_srv);
+    closed_srv.close();
+
+    int attach_calls = 0;
+    bool nested_failed = false;
+    esp_http_client_handle_t handle = nullptr;
+    auto c = client::make({
+        .url = "https://127.0.0.1:" + std::to_string(tls_srv.local_endpoint().value().port()) + "/",
+        .timeout = std::chrono::seconds(2),
+        // Failing here ends the TLS connection before the handshake, so no TLS server is needed
+        .crt_bundle_attach =
+            [&](void*) {
+                ++attach_calls;
+                return ESP_FAIL;
+            },
+        .on_event =
+            [&](const event_data& ev) {
+                if (ev.id != event_id::error || nested_failed) {
+                    return;
+                }
+                auto nested = client::make({.url = closed_url});
+                nested_failed = nested && !nested->try_perform();
+                // Connect the outer client again while its try_perform() is still in progress, as
+                // the driver does when it follows a redirect
+                std::ignore = esp_http_client_open(handle, 0);
+            },
+    });
+    TEST_ASSERT_TRUE(c.has_value());
+    handle = c->idf_handle();
+
+    auto r = c->try_perform();
+    TEST_ASSERT_FALSE(r.has_value());
+    TEST_ASSERT_TRUE(r.error() == client::errc::connect);
+    TEST_ASSERT_TRUE(nested_failed);
+    TEST_ASSERT_EQUAL(2, attach_calls);
+}
+#endif
 
 // -- Formatter tests ---------------------------------------------------------
 

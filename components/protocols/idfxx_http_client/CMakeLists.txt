@@ -1,7 +1,7 @@
 idf_component_register(
     SRCS "src/client.cpp"
     INCLUDE_DIRS "include"
-    PRIV_REQUIRES esp_http_client
+    PRIV_REQUIRES esp_http_client http_parser
 )
 
 target_compile_features(${COMPONENT_LIB} PUBLIC cxx_std_23)

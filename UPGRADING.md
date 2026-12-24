@@ -36,6 +36,17 @@ not yet released are under Unreleased.
   (about 49.7 days). A longer combination is shortened: the idle time is kept, and the count is
   reduced first, then the interval. A value that is not set can also be shortened. In 3.x, each
   value was passed on alone, and a combination that was too long made the connection close early.
+- `set_header()` and `set_username()` throw `std::system_error` on failure and are available only
+  with `CONFIG_COMPILER_CXX_EXCEPTIONS`. The new `try_set_header()` and `try_set_username()` return
+  a result and are always available. In 3.x, `set_header()` and `set_username()` returned nothing
+  and were available without exceptions.
+- `set_header()` fails with `idfxx::errc::invalid_arg` if the header name is not valid. A carriage
+  return, line feed or null character in a header value, a URL, a username or the `host`, `path`,
+  `query` or `user_agent` setting also fails with `idfxx::errc::invalid_arg`. In 3.x, such text in
+  a header or a config setting was sent as given and could add headers to the request.
+- Creating a client with a malformed `url`, or with neither a `url` nor both a `host` and a `path`,
+  fails with `idfxx::errc::invalid_arg`. In 3.x, it threw `std::bad_alloc`, or aborted the program
+  when exceptions were disabled.
 
 ### idfxx_http_server 3.1.0 → 4.0.0
 
