@@ -200,12 +200,12 @@ idfxx::log::info("HTTP", "Status: {}", c.status_code());
 **Request Configuration:**
 - `set_url(url)` / `try_set_url(url)` - Set request URL
 - `set_method(m)` - Set HTTP method
-- `set_header(key, value)` - Set request header
+- `set_header(key, value)` / `try_set_header(key, value)` - Set request header
 - `delete_header(key)` - Remove request header
 - `get_header(key)` - Get request header (returns `std::optional`)
 - `set_post_field(data)` - Set POST body (text or bytes). Content-Type defaults to
   `application/x-www-form-urlencoded` unless set with `set_header()`
-- `set_username(user)` - Set auth username
+- `set_username(user)` / `try_set_username(user)` - Set auth username
 - `set_password(pass)` - Set auth password
 - `set_auth_type(type)` - Set auth type
 - `set_timeout(dur)` - Set request timeout
@@ -231,7 +231,7 @@ idfxx::log::info("HTTP", "Status: {}", c.status_code());
 - `is_chunked_response()` - Check chunked encoding
 - `get_response_header(key)` - Get response header (returns `std::optional`). Requires
   `CONFIG_ESP_HTTP_CLIENT_SAVE_RESPONSE_HEADERS` (ESP-IDF 6.0+)
-- `get_url()` - Get current effective URL
+- `get_url()` - Get current effective URL, without the query string
 
 **Redirect:**
 - `set_redirection()` / `try_set_redirection()` - Apply redirect URL
@@ -269,13 +269,20 @@ idfxx::log::info("HTTP", "Status: {}", c.status_code());
   `config` setting is given an out-of-range value: a `port` of 0, a `timeout`, buffer size, redirect
   count or keep-alive time of 0 or less, a `keep_alive_count` of 0, an empty `path`, or a negative
   `max_authorization_retries`
+- **Server address errors**: creating a client fails with `idfxx::errc::invalid_arg` when the `url`
+  is malformed, or when the config has neither a `url` nor both a `host` and a `path`. `set_url()`
+  fails with the same error for a malformed URL
+- **Invalid request text**: `set_header()` fails with `idfxx::errc::invalid_arg` for a header name
+  that is not valid. A carriage return, line feed or null character in a header value, a URL, a
+  username or the `host`, `path`, `query` or `user_agent` setting also fails with
+  `idfxx::errc::invalid_arg`. As a result, untrusted text cannot add headers to the request
 - **Dual API Pattern**: `try_*` methods return `idfxx::result<T>`. Throwing methods raise
   `std::system_error` and require `CONFIG_COMPILER_CXX_EXCEPTIONS`
 
 ## Important Notes
 
 - **Not thread-safe**: The client handle is not thread-safe. Callers must synchronize access
-- **Driver defaults**: Optional `config` settings left unset (`port`, `path`, `timeout`,
+- **Driver defaults**: Optional `config` settings left unset (`port`, `timeout`,
   `user_agent`, buffer sizes, redirect and authorization retry limits, keep-alive tuning) are chosen
   by the driver. Set `max_authorization_retries` to 0 to disable authorization retries. To stop
   following redirects, set `disable_auto_redirect`. The client then returns the 3xx response instead
@@ -300,7 +307,7 @@ idfxx::log::info("HTTP", "Status: {}", c.status_code());
   loop → `close()`
 - **Chunked upload workflow**: Call `open_chunked()` → `write()` on the returned writer → `finish()`
   → `fetch_headers()`. Fetching headers before `finish()` is a usage error. The writer refers to its
-  client, which must outlive it
+  client, which must outlive it and must not be moved while it exists
 - **Chunked write failures**: A `write()` or `finish()` that times out fails with `eagain`. Any
   other send failure is `write_data`. Either way, part of the chunk may already have been sent, so
   the writer sends nothing more, and later calls fail with `invalid_state`

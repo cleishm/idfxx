@@ -413,7 +413,7 @@ TEST_CASE("http server echoes a binary POST body sent with set_post_field", "[id
             },
     });
     TEST_ASSERT_TRUE(c.has_value());
-    c->set_header("Content-Type", "application/octet-stream");
+    TEST_ASSERT_TRUE(c->try_set_header("Content-Type", "application/octet-stream").has_value());
     c->set_post_field(bytes);
     TEST_ASSERT_TRUE(c->try_perform().has_value());
 
@@ -568,7 +568,7 @@ TEST_CASE("http server reads request headers", "[idfxx][http]") {
     auto url = "http://127.0.0.1:" + std::to_string(port) + "/read-hdr";
     auto c = client::make({.url = url});
     TEST_ASSERT_TRUE(c.has_value());
-    c->set_header("X-Test-Input", "from-client");
+    TEST_ASSERT_TRUE(c->try_set_header("X-Test-Input", "from-client").has_value());
     auto body = read_response_body(*c);
 
     TEST_ASSERT_EQUAL(200, c->status_code());

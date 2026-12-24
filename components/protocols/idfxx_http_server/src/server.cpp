@@ -3,6 +3,7 @@
 
 #include <idfxx/detail/function_ref.hpp>
 #include <idfxx/error>
+#include <idfxx/http/detail/header_text.hpp>
 #include <idfxx/http/detail/server_config.hpp>
 #include <idfxx/http/server>
 #include <idfxx/sched>
@@ -1008,27 +1009,8 @@ result<std::string> request::try_read_body() {
 // Response Setup
 // =============================================================================
 
-namespace {
-
-// Text for the status line or a header value. A line break would split the response. A null
-// character would truncate the C string that httpd receives.
-bool valid_header_text(std::string_view text) {
-    return text.find_first_of(std::string_view{"\r\n\0", 3}) == std::string_view::npos;
-}
-
-// A header name: a token (RFC 9110, section 5.6.2).
-bool valid_header_name(std::string_view name) {
-    constexpr std::string_view token_chars = "0123456789"
-                                             "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-                                             "abcdefghijklmnopqrstuvwxyz"
-                                             "!#$%&'*+-.^_`|~";
-    return !name.empty() && name.find_first_not_of(token_chars) == std::string_view::npos;
-}
-
-} // namespace
-
 result<void> request::try_set_status(std::string_view status) {
-    if (!valid_header_text(status)) {
+    if (!detail::valid_line_text(status)) {
         return error(idfxx::errc::invalid_arg);
     }
     _status_str.assign(status);
@@ -1052,7 +1034,7 @@ void request::set_status(status_code code) {
 }
 
 result<void> request::try_set_content_type(std::string_view content_type) {
-    if (!valid_header_text(content_type)) {
+    if (!detail::valid_line_text(content_type)) {
         return error(idfxx::errc::invalid_arg);
     }
     _content_type.assign(content_type);
@@ -1061,7 +1043,7 @@ result<void> request::try_set_content_type(std::string_view content_type) {
 }
 
 result<void> request::try_set_header(std::string_view field, std::string_view value) {
-    if (!valid_header_name(field) || !valid_header_text(value)) {
+    if (!detail::valid_header_name(field) || !detail::valid_line_text(value)) {
         return error(idfxx::errc::invalid_arg);
     }
     // httpd keeps the pointers until the response is sent, so the strings must not move.

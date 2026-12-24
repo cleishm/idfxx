@@ -3,6 +3,7 @@
 
 #include <idfxx/error>
 #include <idfxx/http/client>
+#include <idfxx/http/detail/header_text.hpp>
 #include <idfxx/http/detail/keepalive.hpp>
 
 #include <algorithm>
@@ -13,6 +14,7 @@
 #include <esp_http_client.h>
 #include <esp_idf_version.h>
 #include <esp_log.h>
+#include <http_parser.h>
 #include <limits>
 #include <optional>
 #include <utility>
@@ -316,6 +318,26 @@ static int timeout_ms(std::chrono::milliseconds timeout) {
     ));
 }
 
+// True when the config names a server that the driver accepts. The driver does not report why it
+// rejects a config, so this check separates a bad URL from a failed allocation.
+static bool valid_server(const client::config& cfg) {
+    // The driver ignores the URL when both the host and the path are set
+    if (!cfg.host.empty() && cfg.path) {
+        return true;
+    }
+    // The parser accepts an empty URL
+    if (cfg.url.empty()) {
+        return false;
+    }
+    http_parser_url parsed;
+    http_parser_url_init(&parsed);
+    if (http_parser_parse_url(cfg.url.data(), cfg.url.size(), 0, &parsed) != 0) {
+        return false;
+    }
+    // A URL that is only a path is used with the configured host
+    return !cfg.host.empty() || parsed.field_data[UF_HOST].len > 0;
+}
+
 esp_err_t client::_crt_bundle_trampoline(void* conf) {
     auto res = invoke_guarded(TAG, "Certificate bundle attach callback", [&] {
         return tls_active_client->_crt_bundle_attach(conf);
@@ -339,6 +361,12 @@ result<esp_http_client_handle_t> client::_init_client(
         set_and_not_positive(cfg.keep_alive_idle) ||
         set_and_not_positive(cfg.keep_alive_interval) ||
         set_and_not_positive(cfg.keep_alive_count)) {
+        return error(idfxx::errc::invalid_arg);
+    }
+    if (!detail::valid_line_text(cfg.url) || !detail::valid_line_text(cfg.host) ||
+        !detail::valid_line_text(cfg.path.value_or("")) || !detail::valid_line_text(cfg.query) ||
+        !detail::valid_line_text(cfg.username) ||
+        !detail::valid_line_text(cfg.user_agent.value_or("")) || !valid_server(cfg)) {
         return error(idfxx::errc::invalid_arg);
     }
 
@@ -530,6 +558,9 @@ result<void> client::try_set_url(std::string_view url) {
     if (!_handle) {
         return error(idfxx::errc::invalid_state);
     }
+    if (url.empty() || !detail::valid_line_text(url)) {
+        return error(idfxx::errc::invalid_arg);
+    }
     std::string url_str{url};
     esp_err_t err = esp_http_client_set_url(_handle, url_str.c_str());
     if (err != ESP_OK) {
@@ -546,16 +577,21 @@ void client::set_method(enum method m) {
     esp_http_client_set_method(_handle, static_cast<esp_http_client_method_t>(m));
 }
 
-void client::set_header(std::string_view key, std::string_view value) {
+result<void> client::try_set_header(std::string_view key, std::string_view value) {
     if (!_handle) {
-        return;
+        return error(idfxx::errc::invalid_state);
+    }
+    if (!detail::valid_header_name(key) || !detail::valid_line_text(value)) {
+        return error(idfxx::errc::invalid_arg);
     }
     std::string key_str{key};
     std::string value_str{value};
     esp_err_t err = esp_http_client_set_header(_handle, key_str.c_str(), value_str.c_str());
     if (err != ESP_OK) {
-        idfxx::raise_no_mem();
+        ESP_LOGD(TAG, "Failed to set header: %s", esp_err_to_name(err));
+        return http_client_error(err);
     }
+    return {};
 }
 
 void client::delete_header(std::string_view key) {
@@ -607,12 +643,21 @@ void client::set_post_field(byte_view data) {
     }
 }
 
-void client::set_username(std::string_view username) {
+result<void> client::try_set_username(std::string_view username) {
     if (!_handle) {
-        return;
+        return error(idfxx::errc::invalid_state);
+    }
+    // Digest authentication sends the username as text in the Authorization header
+    if (!detail::valid_line_text(username)) {
+        return error(idfxx::errc::invalid_arg);
     }
     std::string username_str{username};
-    esp_http_client_set_username(_handle, username_str.c_str());
+    esp_err_t err = esp_http_client_set_username(_handle, username_str.c_str());
+    if (err != ESP_OK) {
+        ESP_LOGD(TAG, "Failed to set username: %s", esp_err_to_name(err));
+        return http_client_error(err);
+    }
+    return {};
 }
 
 void client::set_password(std::string_view password) {
@@ -643,12 +688,17 @@ void client::_set_timeout(std::chrono::milliseconds timeout) {
 
 namespace {
 
-/// RAII guard that sets tls_active_client for the duration of a scope.
+/// RAII guard that sets tls_active_client for the duration of a scope. It restores the previous
+/// client, because an event callback of one client can use another client.
 struct tls_client_guard {
-    explicit tls_client_guard(client* c) { tls_active_client = c; }
-    ~tls_client_guard() { tls_active_client = nullptr; }
+    explicit tls_client_guard(client* c)
+        : _previous(std::exchange(tls_active_client, c)) {}
+    ~tls_client_guard() { tls_active_client = _previous; }
     tls_client_guard(const tls_client_guard&) = delete;
     tls_client_guard& operator=(const tls_client_guard&) = delete;
+
+private:
+    client* _previous;
 };
 
 } // namespace
@@ -951,9 +1001,20 @@ std::string client::get_url() const {
     if (!_handle) {
         return "";
     }
-    char buf[512];
-    esp_http_client_get_url(_handle, buf, sizeof(buf));
-    return std::string(buf);
+    // The driver truncates a URL that does not fit, without an error. Grow the buffer until the
+    // URL leaves part of it unused.
+    std::string url(128, '\0');
+    while (true) {
+        if (esp_http_client_get_url(_handle, url.data(), static_cast<int>(url.size())) != ESP_OK) {
+            return "";
+        }
+        size_t len = std::string_view{url}.find('\0');
+        if (len + 1 < url.size()) {
+            url.resize(len);
+            return url;
+        }
+        url.assign(url.size() * 2, '\0');
+    }
 }
 
 // =========================================================================
@@ -987,6 +1048,8 @@ result<void> client::try_cancel_request() {
     if (!_handle) {
         return error(idfxx::errc::invalid_state);
     }
+    // The driver opens a new connection, which can start a TLS handshake
+    tls_client_guard guard(this);
     esp_err_t err = esp_http_client_cancel_request(_handle);
     if (err != ESP_OK) {
         ESP_LOGD(TAG, "cancel_request failed: %s", esp_err_to_name(err));
