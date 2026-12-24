@@ -11,6 +11,7 @@
 #include <cstring>
 #include <esp_netif.h>
 #include <esp_netif_sntp.h>
+#include <esp_sntp.h>
 #include <limits>
 #include <memory>
 
@@ -630,7 +631,29 @@ std::optional<interface> find_by_key(const char* key) {
 
 namespace sntp {
 
+namespace {
+
+// The names of the servers that lwIP uses. lwIP keeps pointers to these strings, so they must stay
+// in place until the pointers are cleared.
+std::vector<std::string> server_names;
+
+} // namespace
+
 result<void> try_init(const config& cfg) {
+#if !CONFIG_LWIP_DHCP_GET_NTP_SRV
+    // ESP-IDF also rejects this, but only after it has passed the server names to lwIP. When
+    // esp_netif_sntp_init() fails for any other reason, lwIP has not received the names.
+    if (cfg.server_from_dhcp) {
+        return netif_error(ESP_ERR_INVALID_ARG);
+    }
+#endif
+
+    std::vector<std::string> names(
+        cfg.servers.begin(),
+        cfg.servers.begin() +
+            std::min(cfg.servers.size(), static_cast<size_t>(CONFIG_LWIP_SNTP_MAX_SERVERS))
+    );
+
     esp_sntp_config_t native = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
     native.smooth_sync = cfg.smooth_sync;
     native.server_from_dhcp = cfg.server_from_dhcp;
@@ -638,15 +661,16 @@ result<void> try_init(const config& cfg) {
     native.start = cfg.start;
     native.renew_servers_after_new_IP = cfg.renew_servers_after_new_ip;
     native.ip_event_to_renew = static_cast<ip_event_t>(std::to_underlying(cfg.renew_event_id));
-    native.num_of_servers =
-        std::min(cfg.servers.size(), static_cast<size_t>(CONFIG_LWIP_SNTP_MAX_SERVERS));
-    for (size_t i = 0; i < native.num_of_servers; ++i) {
-        native.servers[i] = cfg.servers[i].c_str();
+    native.num_of_servers = names.size();
+    for (size_t i = 0; i < names.size(); ++i) {
+        native.servers[i] = names[i].c_str();
     }
     auto err = esp_netif_sntp_init(&native);
     if (err != ESP_OK) {
         return netif_error(err);
     }
+    // Moving the vector does not move the strings, so the pointers stay valid
+    server_names = std::move(names);
     return {};
 }
 
@@ -660,6 +684,12 @@ result<void> try_start() {
 
 void deinit() {
     esp_netif_sntp_deinit();
+    // ESP-IDF stops the client, but lwIP keeps its pointers to the names. A later start, or an init
+    // with fewer servers, would use them.
+    for (size_t i = 0; i < server_names.size(); ++i) {
+        esp_sntp_setserver(static_cast<uint8_t>(i), nullptr);
+    }
+    server_names.clear();
 }
 
 esp_err_t detail::sync_wait_ticks(TickType_t ticks) {
