@@ -6,9 +6,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <esp_idf_version.h>
 #include <esp_log.h>
 #include <esp_partition.h>
+#include <tuple>
 #include <utility>
 
 // Verify type enum values match ESP-IDF constants
@@ -165,17 +167,23 @@ namespace idfxx {
 // Discovery
 // =========================================================================
 
+// A null-terminated copy of a label. An empty label gives a null c_str, which matches all labels.
 struct label_buf {
     std::array<char, 17> buf; // ESP-IDF labels are max 16 chars + null
     const char* c_str;
+
+    // No partition has a label that does not fit. A shortened copy could match another partition.
+    static bool fits(std::string_view label) {
+        return label.size() < std::tuple_size_v<decltype(buf)>;
+    }
 
     explicit label_buf(std::string_view label) {
         if (label.empty()) {
             c_str = nullptr;
         } else {
-            auto n = std::min(label.size(), buf.size() - 1);
-            std::copy_n(label.data(), n, buf.data());
-            buf[n] = '\0';
+            assert(fits(label));
+            std::copy_n(label.data(), label.size(), buf.data());
+            buf[label.size()] = '\0';
             c_str = buf.data();
         }
     }
@@ -191,6 +199,9 @@ static result<void> checked(esp_err_t err, const char* op) {
 
 static const esp_partition_t*
 find_first(enum partition::type pt, enum partition::subtype ps, std::string_view label) {
+    if (!label_buf::fits(label)) {
+        return nullptr;
+    }
     label_buf lb{label};
     return esp_partition_find_first(
         static_cast<esp_partition_type_t>(pt), static_cast<esp_partition_subtype_t>(ps), lb.c_str
@@ -220,6 +231,9 @@ result<partition> partition::try_find(std::string_view label) {
 }
 
 std::vector<partition> partition::find_all(enum type pt, enum subtype ps, std::string_view label) {
+    if (!label_buf::fits(label)) {
+        return {};
+    }
     label_buf lb{label};
 
     struct iterator_guard {

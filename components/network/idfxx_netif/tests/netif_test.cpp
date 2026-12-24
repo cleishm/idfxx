@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Chris Leishman
 
+#include <idfxx/chrono>
 #include <idfxx/netif>
 
 #include <chrono>
 #include <esp_netif.h>
+#include <esp_sntp.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
-#include <idfxx/chrono>
 #include <limits>
 #include <string>
 #include <type_traits>
@@ -107,6 +108,39 @@ TEST_CASE("sntp sync_wait with a short timeout waits until the timeout has passe
     }
 
     idfxx::netif::sntp::deinit();
+}
+
+TEST_CASE("sntp keeps its own copies of the server names", "[netif]") {
+    TEST_ASSERT_TRUE(idfxx::netif::try_init().has_value());
+    idfxx::netif::sntp::deinit();
+
+    // This name is on the heap, and the one below is short enough to be in the string object itself
+    const std::string long_name = "a-long-server-name.pool.example.com";
+    const char* caller_name = nullptr;
+    {
+        idfxx::netif::sntp::config cfg{.start = false, .servers = {long_name}};
+        caller_name = cfg.servers[0].c_str();
+        TEST_ASSERT_TRUE(idfxx::netif::sntp::try_init(cfg).has_value());
+        TEST_ASSERT_TRUE(esp_sntp_getservername(0) != caller_name);
+        cfg.servers[0].assign(long_name.size(), 'x');
+    }
+    TEST_ASSERT_EQUAL_STRING(long_name.c_str(), esp_sntp_getservername(0));
+
+    // A second init fails and leaves the names in place
+    auto again = idfxx::netif::sntp::try_init({.start = false, .servers = {"192.0.2.1"}});
+    TEST_ASSERT_FALSE(again.has_value());
+    TEST_ASSERT_EQUAL_STRING(long_name.c_str(), esp_sntp_getservername(0));
+
+    // lwIP must not keep a pointer to a name that deinit frees
+    idfxx::netif::sntp::deinit();
+    TEST_ASSERT_NULL(esp_sntp_getservername(0));
+
+    TEST_ASSERT_TRUE(
+        idfxx::netif::sntp::try_init({.start = false, .servers = {"192.0.2.1"}}).has_value()
+    );
+    TEST_ASSERT_EQUAL_STRING("192.0.2.1", esp_sntp_getservername(0));
+    idfxx::netif::sntp::deinit();
+    TEST_ASSERT_NULL(esp_sntp_getservername(0));
 }
 
 TEST_CASE("sntp sync_wait with a zero timeout returns at once", "[netif]") {

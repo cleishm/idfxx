@@ -173,6 +173,9 @@ not yet released are under Unreleased.
 ### idfxx_partition 2.0.1 → 3.0.0
 
 - `app_ota()` takes the OTA slot index as a `uint8_t`. In 2.x, it took an `unsigned`.
+- A label of more than 16 characters matches no partition. `find()` and `try_find()` fail with
+  `idfxx::errc::not_found`, and `find_all()` returns an empty vector. In 2.x, the label was
+  shortened to 16 characters and could match another partition.
 
 ### idfxx_pwm 3.1.1 → 4.0.0
 
@@ -227,6 +230,19 @@ not yet released are under Unreleased.
 
 - `master_device::config::queue_size` is a `uint16_t`. In 3.x, it was an `int`. A queue size of 0
   fails with `idfxx::errc::invalid_arg`. In 3.x, a queue size below 1 made FreeRTOS abort.
+- Blocking transactions count toward `master_device::config::queue_size`. In 3.x, only transactions
+  from `queue_trans()` did.
+- `queue_trans()` and the blocking calls wait while another task holds the device's `lock()`, or
+  runs a polling transaction on the device. The timeout of `queue_trans()` covers this wait. In 3.x,
+  they did not wait for the lock, and failed with `idfxx::errc::invalid_state` during a polling
+  transaction.
+- `lock()` and the polling calls wait, and `try_lock()` returns false, while another task starts a
+  transaction on the device. If the queue is full, this lasts until a transaction has finished. In
+  3.x, they did not wait for a task that called `queue_trans()` or a blocking call.
+- While a task holds the `lock()` of a device, it must not call `queue_trans()` on another device of
+  the same bus. The call waits forever if a different task is waiting for the bus to start a polling
+  transaction on that other device, or if the queue of that device is full. In 3.x, it waited
+  forever only if the queue was full.
 
 ### idfxx_task 3.0.0 → 4.0.0
 
@@ -246,6 +262,8 @@ not yet released are under Unreleased.
 - `set_csi_config()` and `try_set_csi_config()` fail with `idfxx::errc::invalid_arg` for a field
   value that is out of range. In 4.x, the driver received the value and kept only its low bits.
 - `ap_config::ssid_hidden` is a `bool`. In 4.x, it was a `uint8_t`.
+- `set_country_code()` and `try_set_country_code()` fail with `idfxx::errc::invalid_arg` unless the
+  country code has two or three characters. In 4.x, they did not check the length.
 
 ## v2026.12.06
 

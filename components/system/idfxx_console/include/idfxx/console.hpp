@@ -106,6 +106,9 @@ void register_command(const command& cmd, handler callback);
 /**
  * @brief Deregisters a previously registered command.
  *
+ * A command can deregister itself from inside its handler. The handler then runs to its end, and is
+ * destroyed afterward.
+ *
  * @param name The command name to deregister.
  * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
  * @throws std::system_error on failure.
@@ -149,6 +152,9 @@ void deregister_help_command();
 /**
  * @brief Deregisters a previously registered command.
  *
+ * A command can deregister itself from inside its handler. The handler then runs to its end, and is
+ * destroyed afterward.
+ *
  * @param name The command name to deregister.
  * @return Success, or an error.
  * @retval invalid_arg If the command is not registered.
@@ -169,6 +175,7 @@ result<void> try_deregister_command(std::string_view name);
  * @brief Deregisters the built-in 'help' command.
  *
  * @return Success, or an error.
+ * @retval invalid_arg If the command is not registered.
  */
 result<void> try_deregister_help_command();
 
@@ -204,6 +211,9 @@ void init(const config& cfg = {});
 
 /**
  * @brief Deinitializes the console module.
+ *
+ * Deregisters all commands and destroys their handlers. Do not call this from inside a command
+ * handler.
  *
  * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
  * @throws std::system_error on failure.
@@ -241,7 +251,7 @@ int run(std::string_view cmdline);
  *
  * @param cfg Console configuration.
  * @return Success, or an error.
- * @retval invalid_state If already initialized.
+ * @retval invalid_state If already initialized, or if a repl exists.
  * @retval invalid_arg If the configuration is invalid.
  */
 [[nodiscard]] result<void> try_init(const config& cfg = {});
@@ -249,8 +259,11 @@ int run(std::string_view cmdline);
 /**
  * @brief Deinitializes the console module.
  *
+ * Deregisters all commands and destroys their handlers. Do not call this from inside a command
+ * handler.
+ *
  * @return Success, or an error.
- * @retval invalid_state If not initialized.
+ * @retval invalid_state If not initialized, or if a repl exists.
  */
 result<void> try_deinit();
 
@@ -287,6 +300,9 @@ result<void> try_deinit();
  * so it selects UART with default settings. Which transports are available
  * depends on the ESP-IDF console configuration.
  *
+ * Only one repl can exist at a time, and not while the console is initialized
+ * with init().
+ *
  * This type is non-copyable and move-only. A moved-from
  * object must not be used: any operation other than destruction or
  * assignment is undefined behavior.
@@ -296,9 +312,8 @@ result<void> try_deinit();
  * idfxx::console::register_command(
  *     {.name = "hello", .help = "Say hello"},
  *     [](int, char**) { std::printf("Hello!\n"); return 0; });
- * idfxx::console::register_help_command();
  *
- * // Create UART REPL (starts accepting input immediately)
+ * // Create UART REPL (starts accepting input immediately). It has a 'help' command.
  * idfxx::console::repl console({}, {});
  *
  * // Or, with ESP-IDF 6.1 or later, a REPL on the active stdio transport
@@ -386,6 +401,7 @@ public:
      * @param cfg REPL configuration.
      * @param uart UART-specific configuration.
      * @return The new running REPL, or an error.
+     * @retval invalid_state If another repl exists, or init() has initialized the console.
      */
     [[nodiscard]] static result<repl> make(const config& cfg, const uart_config& uart);
 #endif // UART
@@ -448,6 +464,7 @@ public:
      * @param cfg REPL configuration.
      * @param transport The @ref usb_cdc tag.
      * @return The new running REPL, or an error.
+     * @retval invalid_state If another repl exists, or init() has initialized the console.
      * @note Only available when CONFIG_ESP_CONSOLE_USB_CDC is enabled.
      */
     [[nodiscard]] static result<repl> make(const config& cfg, usb_cdc_t transport);
@@ -511,6 +528,7 @@ public:
      * @param cfg REPL configuration.
      * @param transport The @ref usb_serial_jtag tag.
      * @return The new running REPL, or an error.
+     * @retval invalid_state If another repl exists, or init() has initialized the console.
      * @note Only available when CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG is enabled.
      */
     [[nodiscard]] static result<repl> make(const config& cfg, usb_serial_jtag_t transport);
@@ -578,6 +596,7 @@ public:
      * @param cfg REPL configuration.
      * @param transport The @ref stdio tag.
      * @return The new running REPL, or an error.
+     * @retval invalid_state If another repl exists, or init() has initialized the console.
      * @note Only available when building with ESP-IDF 6.1 or later.
      */
     [[nodiscard]] static result<repl> make(const config& cfg, stdio_t transport);
@@ -591,6 +610,9 @@ public:
      * @brief Destroys the REPL.
      *
      * Stops the REPL task and releases all resources.
+     *
+     * Do not destroy the REPL in a command handler that runs on the REPL's own task. The destructor
+     * waits for that task to finish, so it would wait forever.
      */
     ~repl();
 

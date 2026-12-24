@@ -2516,11 +2516,13 @@ void set_country(const country_config& cfg);
 /**
  * @brief Sets the country code.
  *
- * @param cc Two-character country code string.
+ * @param cc Country code of two characters. An optional third character selects the environment:
+ *           ' ' (any), 'O' (outdoor), 'I' (indoor) or 'X' (noncountry entity).
  * @param ieee80211d_enabled Whether to enable IEEE 802.11d.
  *
  * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled.
- * @throws std::system_error on failure.
+ * @throws std::system_error on failure. The error is `errc::invalid_arg` if @p cc is shorter than
+ *         two characters or longer than three.
  */
 void set_country_code(std::string_view cc, bool ieee80211d_enabled);
 
@@ -2553,9 +2555,11 @@ void set_country_code(std::string_view cc, bool ieee80211d_enabled);
 /**
  * @brief Sets the country code.
  *
- * @param cc Two-character country code string.
+ * @param cc Country code of two characters. An optional third character selects the environment:
+ *           ' ' (any), 'O' (outdoor), 'I' (indoor) or 'X' (noncountry entity).
  * @param ieee80211d_enabled Whether to enable IEEE 802.11d.
  * @return Success, or an error.
+ * @retval invalid_arg If @p cc is shorter than two characters or longer than three.
  */
 [[nodiscard]] result<void> try_set_country_code(std::string_view cc, bool ieee80211d_enabled);
 

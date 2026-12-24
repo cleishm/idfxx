@@ -202,7 +202,7 @@ idfxx::panel_io panel_io(
 - `transmit(transaction)` / `polling_transmit(transaction)` - Command, address, dummy and data
   phases, with lengths in bits. An unset `length` or `rx_length` is derived from the buffers (and
   the device's duplex mode)
-- `queue_trans(transaction)` - Queue asynchronously. Returns an `idfxx::future<void>`
+- `queue_trans(transaction[, timeout])` - Queue asynchronously. Returns an `idfxx::future<void>`
 
 **Bus exclusivity:**
 - `lock()`, `try_lock()`, `unlock()` - Lockable, for use with `std::lock_guard`
@@ -249,6 +249,10 @@ the chip's DMA controller. The value is ignored on chips whose burst size is not
 - With DMA, transfer size is limited by `max_transfer_sz` in config. If it is not set, the driver
   default applies
 - GPIO pins must not be used by other peripherals
+- Several tasks can use one device at the same time. A transaction waits to start while another task
+  holds the device's `lock()` or runs a polling transaction on the device
+- While a task holds the `lock()` of a device, it must not start transactions on other devices of the
+  same bus. The call can wait forever, because the other device cannot use the bus
 
 ## License
 

@@ -31,7 +31,6 @@
 #include <idfxx/intr_alloc>
 
 #include <array>
-#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -424,9 +423,15 @@ private:
  * API for overlapping transfers with other work.
  *
  * All transaction APIs are thread-safe and may be called concurrently from
- * multiple tasks. Individual polling calls are serialized against each other
- * and against lock(). To keep a multi-transaction sequence atomic, hold the
- * device lock (e.g. via std::lock_guard) across the sequence.
+ * multiple tasks. A transaction waits to start while another task holds the
+ * device lock or runs a polling transaction on this device. A blocking or
+ * queued transaction also waits while config::queue_size transactions are in
+ * flight. To keep a multi-transaction sequence atomic, hold the device lock
+ * (e.g. via std::lock_guard) across the sequence.
+ *
+ * If ESP-IDF detects that the DMA transfer of a transaction failed, the call
+ * or the future reports errc::invalid_state. This can happen when the DMA
+ * controller reads or writes a buffer in PSRAM directly.
  *
  * Satisfies the Lockable named requirement, so it can be used directly with
  * std::lock_guard and similar standard RAII wrappers. Locking provides mutual
@@ -480,8 +485,8 @@ public:
         idfxx::gpio cs = gpio::nc();
         /// Device capability flags.
         idfxx::flags<device_flags> flags = {};
-        /// Transaction queue depth for the async API, at least 1. A value of 0 is rejected with
-        /// `errc::invalid_arg` when the device is created.
+        /// Largest number of blocking and queued transactions in flight at once, at least 1. A
+        /// value of 0 is rejected with `errc::invalid_arg` when the device is created.
         uint16_t queue_size = 1;
     };
 
@@ -786,8 +791,9 @@ public:
      *
      * @param tx_data Data to transmit.
      *
-     * @note Serialized against other polling calls and lock(). Hold the
-     * device lock across multi-transaction sequences that must be atomic.
+     * @note Waits while another task starts a transaction on this device or holds
+     * its lock. Hold the device lock across multi-transaction sequences that must
+     * be atomic.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error on failure.
      */
@@ -798,8 +804,9 @@ public:
      *
      * @param tx_data Bytes to transmit.
      *
-     * @note Serialized against other polling calls and lock(). Hold the
-     * device lock across multi-transaction sequences that must be atomic.
+     * @note Waits while another task starts a transaction on this device or holds
+     * its lock. Hold the device lock across multi-transaction sequences that must
+     * be atomic.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error on failure.
      *
@@ -816,8 +823,9 @@ public:
      *
      * @param rx_data Buffer to receive into. Every byte of it is written.
      *
-     * @note Serialized against other polling calls and lock(). Hold the
-     * device lock across multi-transaction sequences that must be atomic.
+     * @note Waits while another task starts a transaction on this device or holds
+     * its lock. Hold the device lock across multi-transaction sequences that must
+     * be atomic.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error on failure.
      */
@@ -830,8 +838,9 @@ public:
      *
      * @return The received bytes.
      *
-     * @note Serialized against other polling calls and lock(). Hold the
-     * device lock across multi-transaction sequences that must be atomic.
+     * @note Waits while another task starts a transaction on this device or holds
+     * its lock. Hold the device lock across multi-transaction sequences that must
+     * be atomic.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error on failure.
      *
@@ -852,8 +861,9 @@ public:
      * @param rx_data Buffer for received data (must be same size as tx_data). Every byte of it is
      *                written.
      *
-     * @note Serialized against other polling calls and lock(). Hold the
-     * device lock across multi-transaction sequences that must be atomic.
+     * @note Waits while another task starts a transaction on this device or holds
+     * its lock. Hold the device lock across multi-transaction sequences that must
+     * be atomic.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error on failure.
      */
@@ -868,8 +878,9 @@ public:
      * @param rx_data Buffer for received data (must be same size as tx_data). Every byte of it is
      *                written.
      *
-     * @note Serialized against other polling calls and lock(). Hold the
-     * device lock across multi-transaction sequences that must be atomic.
+     * @note Waits while another task starts a transaction on this device or holds
+     * its lock. Hold the device lock across multi-transaction sequences that must
+     * be atomic.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error on failure.
      *
@@ -887,8 +898,9 @@ public:
      *
      * @param trans Transaction descriptor (lengths in bits).
      *
-     * @note Serialized against other polling calls and lock(). Hold the
-     * device lock across multi-transaction sequences that must be atomic.
+     * @note Waits while another task starts a transaction on this device or holds
+     * its lock. Hold the device lock across multi-transaction sequences that must
+     * be atomic.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error on failure.
      */
@@ -900,8 +912,9 @@ public:
      *
      * @param tx_data Data to transmit.
      *
-     * @note Serialized against other polling calls and lock(). Hold the
-     * device lock across multi-transaction sequences that must be atomic.
+     * @note Waits while another task starts a transaction on this device or holds
+     * its lock. Hold the device lock across multi-transaction sequences that must
+     * be atomic.
      *
      * @return Success, or an error.
      */
@@ -912,8 +925,9 @@ public:
      *
      * @param tx_data Bytes to transmit.
      *
-     * @note Serialized against other polling calls and lock(). Hold the
-     * device lock across multi-transaction sequences that must be atomic.
+     * @note Waits while another task starts a transaction on this device or holds
+     * its lock. Hold the device lock across multi-transaction sequences that must
+     * be atomic.
      *
      * @return Success, or an error.
      */
@@ -926,8 +940,9 @@ public:
      *
      * @param rx_data Buffer to receive into. Every byte of it is written on success.
      *
-     * @note Serialized against other polling calls and lock(). Hold the
-     * device lock across multi-transaction sequences that must be atomic.
+     * @note Waits while another task starts a transaction on this device or holds
+     * its lock. Hold the device lock across multi-transaction sequences that must
+     * be atomic.
      *
      * @return Success, or an error.
      */
@@ -938,8 +953,9 @@ public:
      *
      * @tparam N Number of bytes to receive (at least 1).
      *
-     * @note Serialized against other polling calls and lock(). Hold the
-     * device lock across multi-transaction sequences that must be atomic.
+     * @note Waits while another task starts a transaction on this device or holds
+     * its lock. Hold the device lock across multi-transaction sequences that must
+     * be atomic.
      *
      * @return The received bytes, or an error.
      */
@@ -957,8 +973,9 @@ public:
      * @param rx_data Buffer for received data (must be same size as tx_data). Every byte of it is
      *                written on success.
      *
-     * @note Serialized against other polling calls and lock(). Hold the
-     * device lock across multi-transaction sequences that must be atomic.
+     * @note Waits while another task starts a transaction on this device or holds
+     * its lock. Hold the device lock across multi-transaction sequences that must
+     * be atomic.
      *
      * @return Success, or an error.
      */
@@ -972,8 +989,9 @@ public:
      * @param rx_data Buffer for received data (must be same size as tx_data). Every byte of it is
      *                written on success.
      *
-     * @note Serialized against other polling calls and lock(). Hold the
-     * device lock across multi-transaction sequences that must be atomic.
+     * @note Waits while another task starts a transaction on this device or holds
+     * its lock. Hold the device lock across multi-transaction sequences that must
+     * be atomic.
      *
      * @return Success, or an error.
      */
@@ -987,8 +1005,9 @@ public:
      *
      * @param trans Transaction descriptor (lengths in bits).
      *
-     * @note Serialized against other polling calls and lock(). Hold the
-     * device lock across multi-transaction sequences that must be atomic.
+     * @note Waits while another task starts a transaction on this device or holds
+     * its lock. Hold the device lock across multi-transaction sequences that must
+     * be atomic.
      *
      * @return Success, or an error.
      */
@@ -1003,8 +1022,10 @@ public:
      * @brief Queues a transaction for asynchronous execution.
      *
      * Submits @p trans to the device and returns a future that signals
-     * completion. Blocks indefinitely if the device's transaction queue is
-     * full. The queue depth is set by @c config::queue_size.
+     * completion. If the transaction queue is full, the call waits until a
+     * transaction finishes. The queue depth is set by @c config::queue_size.
+     * The call also waits while another task holds the device lock or runs a
+     * polling transaction on this device. The wait has no time limit.
      *
      * @param trans Transaction descriptor.
      *
@@ -1015,9 +1036,9 @@ public:
      * the returned future signals completion.
      * @note The parent master_device must outlive every future that it produces.
      * @note Dropping an in-flight future (without waiting) is safe. The
-     * transaction continues to occupy a queue slot until a later wait() call
-     * drains it or the device is destroyed. Until then, later queue_trans()
-     * calls may block if the queue fills up.
+     * transaction still runs, and its place in the queue is free again once it
+     * has finished. Its buffers must remain valid until the device is destroyed
+     * or a transaction that was queued later on this device signals completion.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error on failure.
      */
@@ -1031,7 +1052,9 @@ public:
      * @tparam Rep     Duration arithmetic type.
      * @tparam Period  Duration period type.
      * @param trans   Transaction descriptor.
-     * @param timeout Maximum time to wait for space in the transaction queue.
+     * @param timeout Maximum time to wait until the transaction can start. This
+     * covers the wait for space in the transaction queue, and the wait for
+     * other tasks to finish a polling transaction or release the device lock.
      *
      * @return A future tracking the queued transaction.
      *
@@ -1050,8 +1073,10 @@ public:
      * @brief Queues a transaction for asynchronous execution.
      *
      * Submits @p trans to the device and returns a future that signals
-     * completion. Blocks indefinitely if the device's transaction queue is
-     * full. The queue depth is set by @c config::queue_size.
+     * completion. If the transaction queue is full, the call waits until a
+     * transaction finishes. The queue depth is set by @c config::queue_size.
+     * The call also waits while another task holds the device lock or runs a
+     * polling transaction on this device. The wait has no time limit.
      *
      * @param trans Transaction descriptor.
      *
@@ -1070,7 +1095,9 @@ public:
      * @tparam Rep     Duration arithmetic type.
      * @tparam Period  Duration period type.
      * @param trans   Transaction descriptor.
-     * @param timeout Maximum time to wait for space in the transaction queue.
+     * @param timeout Maximum time to wait until the transaction can start. This
+     * covers the wait for space in the transaction queue, and the wait for
+     * other tasks to finish a polling transaction or release the device lock.
      *
      * @return A future tracking the queued transaction, or an error.
      */
@@ -1087,10 +1114,15 @@ public:
     /**
      * @brief Acquires exclusive access to this device and its bus.
      *
-     * Provides mutual exclusion against other threads locking or issuing
-     * polling transactions on this device. While the lock is held,
+     * Provides mutual exclusion against other threads that lock or start
+     * transactions on this device. While the lock is held,
      * transactions to all other devices on the same bus are also deferred.
      * Blocks indefinitely until the device and bus are available.
+     *
+     * While a task holds the lock, it must not start transactions on other
+     * devices of the same bus. Such a transaction cannot run until the lock is
+     * released, and the call can wait for it forever. This also applies to
+     * queue_trans().
      *
      * The lock is recursive: a thread that already holds the lock may lock the
      * device again.
@@ -1122,9 +1154,9 @@ public:
     /**
      * @brief Tries to acquire exclusive access without waiting for the device.
      *
-     * Returns false immediately if another thread holds the device lock. On
-     * success, exclusive bus access is also acquired. This may block briefly
-     * while in-flight transactions of other devices on the bus complete.
+     * Returns false immediately if another thread holds the device lock or is
+     * starting a transaction on this device. On success, exclusive bus access is also acquired.
+     * This may block briefly while in-flight transactions of other devices on the bus complete.
      *
      * @return true if the device and bus were acquired, false otherwise.
      */
@@ -1139,10 +1171,10 @@ public:
 
 private:
     // Opaque async state, defined in the .cpp. master_device keeps a single
-    // unique_ptr to it. The class is then cheap to move, and the mutexes,
-    // condition variable, and slot pool keep a stable address for the
-    // device's lifetime.
+    // unique_ptr to it. The class is then cheap to move, and the mutexes and
+    // the slot pool keep a stable address for the device's lifetime.
     struct async_state;
+    struct completion;
 
     explicit master_device(
         master_bus* bus,
@@ -1153,7 +1185,13 @@ private:
 
     void _delete() noexcept;
 
-    using _trans_fn = esp_err_t (*)(spi_device_handle_t, spi_transaction_t*);
+    // Runs a prepared transaction and waits for it to finish.
+    using _trans_fn = result<void> (*)(master_device& dev, spi_transaction_ext_t& trans);
+
+    [[nodiscard]] static result<void>
+    _run_blocking(master_device& dev, spi_transaction_ext_t& trans);
+    [[nodiscard]] static result<void>
+    _run_polling(master_device& dev, spi_transaction_ext_t& trans);
 
     [[nodiscard]] result<void>
     _simple_trans(idfxx::byte_view tx, idfxx::byte_span rx, _trans_fn fn);
@@ -1161,13 +1199,9 @@ private:
 
     [[nodiscard]] result<idfxx::future<void>>
     _try_queue_trans(const transaction& trans, std::optional<std::chrono::milliseconds> timeout);
-    [[nodiscard]] result<void> _try_wait_for(
-        const std::shared_ptr<std::atomic<bool>>& done_flag,
-        std::optional<std::chrono::milliseconds> timeout
-    );
-
-    [[nodiscard]] result<uint16_t> _acquire_slot(std::optional<std::chrono::milliseconds> timeout);
-    void _release_slot(uint16_t slot_idx) noexcept;
+    [[nodiscard]] result<void>
+    _try_wait_for(const completion& comp, std::optional<std::chrono::milliseconds> timeout);
+    [[nodiscard]] bool _is_finished(const completion& comp) noexcept;
 
     [[nodiscard]] size_t _data_bits(const transaction& trans) const;
     [[nodiscard]] size_t _rx_bits(const transaction& trans) const;

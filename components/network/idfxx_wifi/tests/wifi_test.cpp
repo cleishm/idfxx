@@ -408,6 +408,29 @@ TEST_CASE("wifi try_init rejects out-of-range rmac interval", "[idfxx][wifi]") {
 }
 #endif
 
+TEST_CASE("wifi set country code rejects a code of the wrong length", "[idfxx][wifi]") {
+    for (std::string_view cc : {"", "U", "US I"}) {
+        auto r = try_set_country_code(cc, true);
+        TEST_ASSERT_FALSE(r.has_value());
+        TEST_ASSERT_TRUE(r.error() == idfxx::errc::invalid_arg);
+    }
+}
+
+TEST_CASE("wifi set country code from a view that is not null-terminated", "[idfxx][wifi][hw]") {
+    ensure_nvs_init();
+    TEST_ASSERT_TRUE(try_init().has_value());
+
+    // The 'O' after the view must not become the third character
+    auto set_result = try_set_country_code(std::string_view("JPO").substr(0, 2), true);
+    auto get_result = try_get_country_code();
+    TEST_ASSERT_TRUE(try_deinit().has_value());
+
+    TEST_ASSERT_TRUE(set_result.has_value());
+    TEST_ASSERT_TRUE(get_result.has_value());
+    TEST_ASSERT_TRUE(get_result->starts_with("JP"));
+    TEST_ASSERT_FALSE(get_result->ends_with('O'));
+}
+
 TEST_CASE("wifi get and set country", "[idfxx][wifi][hw]") {
     ensure_nvs_init();
     auto init_result = try_init();

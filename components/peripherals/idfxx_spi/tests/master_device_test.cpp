@@ -783,6 +783,50 @@ TEST_CASE("master_device dropped future slot is eventually reclaimed", "[idfxx][
     }
 }
 
+TEST_CASE(
+    "master_device blocking, polling and queued transactions from several tasks",
+    "[idfxx][spi][hw]"
+) {
+    auto& bus = make_test_bus();
+    auto& device = held_device().emplace(master_device::make(bus, default_device_config()));
+    TEST_ASSERT_TRUE(device.has_value());
+
+    std::array<int, 2> failures{};
+    const auto transmit_many = [&](int& failed) {
+        for (int i = 0; i < 100; ++i) {
+            if (!device->try_transmit({0x01, 0x02, 0x03, 0x04})) {
+                ++failed;
+            }
+        }
+    };
+    std::thread first([&]() { transmit_many(failures[0]); });
+    std::thread second([&]() { transmit_many(failures[1]); });
+    int polling_failures = 0;
+    std::thread poller([&]() {
+        for (int i = 0; i < 100; ++i) {
+            if (!device->try_polling_transmit({0x01, 0x02, 0x03, 0x04})) {
+                ++polling_failures;
+            }
+        }
+    });
+
+    uint8_t data[] = {0x55, 0xAA};
+    int queue_failures = 0;
+    for (int i = 0; i < 100; ++i) {
+        auto f = device->try_queue_trans(transaction{.tx_buffer = data});
+        if (!f || !f->try_wait()) {
+            ++queue_failures;
+        }
+    }
+    first.join();
+    second.join();
+    poller.join();
+    TEST_ASSERT_EQUAL(0, failures[0]);
+    TEST_ASSERT_EQUAL(0, failures[1]);
+    TEST_ASSERT_EQUAL(0, queue_failures);
+    TEST_ASSERT_EQUAL(0, polling_failures);
+}
+
 TEST_CASE("master_device wait with a negative timeout returns at once while another task waits", "[idfxx][spi][hw]") {
     auto& bus = make_test_bus();
     auto dev_cfg = default_device_config();

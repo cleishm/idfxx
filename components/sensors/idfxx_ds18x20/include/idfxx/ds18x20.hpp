@@ -76,10 +76,13 @@ class device;
  * Discovers all DS18x20-family devices connected to the specified GPIO pin.
  *
  * @param pin GPIO pin connected to the 1-Wire bus.
- * @param max_devices Maximum number of devices to discover.
+ * @param max_devices Maximum number of devices to return, at least 1. Further devices on the bus
+ * are left out.
  * @return A vector of discovered devices.
  * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
- * @throws std::system_error on failure.
+ * @throws std::system_error with `idfxx::errc::invalid_state` if the pin is not connected, with
+ *         `idfxx::errc::invalid_arg` if @p max_devices is 0, or with another error on bus
+ *         communication failure.
  */
 [[nodiscard]] inline std::vector<device> scan_devices(idfxx::gpio pin, size_t max_devices = 8);
 
@@ -105,9 +108,11 @@ measure_and_read_multi(std::span<const device> devices);
  * Discovers all DS18x20-family devices connected to the specified GPIO pin.
  *
  * @param pin GPIO pin connected to the 1-Wire bus.
- * @param max_devices Maximum number of devices to discover.
+ * @param max_devices Maximum number of devices to return, at least 1. Further devices on the bus
+ * are left out.
  * @return A vector of discovered devices, or an error on bus communication failure.
  * @retval invalid_state If the pin is not connected.
+ * @retval invalid_arg If @p max_devices is 0.
  */
 [[nodiscard]] result<std::vector<device>> try_scan_devices(idfxx::gpio pin, size_t max_devices = 8);
 

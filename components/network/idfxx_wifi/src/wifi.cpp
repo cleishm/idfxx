@@ -1118,9 +1118,14 @@ result<country_config> try_get_country() {
 }
 
 result<void> try_set_country_code(std::string_view cc, bool ieee80211d_enabled) {
-    return check(
-        esp_wifi_set_country_code(cc.data(), ieee80211d_enabled), "Failed to set country code"
-    );
+    // The driver takes a pointer without a length, and the view need not be null-terminated. The
+    // third character is optional.
+    char buf[4]{};
+    if (cc.size() < 2 || cc.size() >= sizeof(buf)) {
+        return wifi_error(ESP_ERR_INVALID_ARG);
+    }
+    std::copy(cc.begin(), cc.end(), buf);
+    return check(esp_wifi_set_country_code(buf, ieee80211d_enabled), "Failed to set country code");
 }
 
 result<std::string> try_get_country_code() {
