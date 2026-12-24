@@ -133,6 +133,9 @@ start_repl(const repl::config& cfg, esp_console_repl_config_t& idf_cfg, Create c
 // The task takes the mutex right after it takes the notification that starts it, and does not block
 // in between. It therefore holds the mutex once it is blocked. A task that never blocks holds the
 // mutex if it has run for a few ticks after it took the notification.
+//
+// ESP-IDF 6.2 always waits for the end of a started task (espressif/esp-idf@4532e7e8c84). When the
+// minimum is ESP-IDF 6.2, remove this function and its call.
 void wait_for_repl_task() {
     // ESP-IDF gives the task this name, and does not give access to the task's handle
     const std::string name{"console_repl", 0, configMAX_TASK_NAME_LEN - 1};
