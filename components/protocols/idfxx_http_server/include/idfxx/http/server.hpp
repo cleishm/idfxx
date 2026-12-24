@@ -359,10 +359,13 @@ public:
      * Reads the body data not yet read, up to content_length() bytes in all.
      * Fails if the connection closes before the whole body has arrived.
      *
-     * The client chooses the size of the body. server::config::max_body_size limits the memory that
-     * the call allocates for it. If more bytes are left to read, the call fails before it allocates
-     * memory or reads any data. The handler can then respond with status_code::content_too_large,
-     * or read the body in parts into its own buffer with read().
+     * The client chooses the size of the body. If more than server::config::max_body_size bytes are
+     * left to read, the call fails before it allocates memory or reads any data. The handler can
+     * then do one of these:
+     * - Let the exception escape. The server then responds with status_code::content_too_large, as
+     *   server::handler_type describes.
+     * - Read the body in parts into its own buffer with read().
+     * - Send a different response.
      *
      * @return The request body string.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
@@ -416,10 +419,13 @@ public:
      * Reads the body data not yet read, up to content_length() bytes in all.
      * Fails if the connection closes before the whole body has arrived.
      *
-     * The client chooses the size of the body. server::config::max_body_size limits the memory that
-     * the call allocates for it. If more bytes are left to read, the call fails before it allocates
-     * memory or reads any data. The handler can then respond with status_code::content_too_large,
-     * or read the body in parts into its own buffer with try_read().
+     * The client chooses the size of the body. If more than server::config::max_body_size bytes are
+     * left to read, the call fails before it allocates memory or reads any data. The handler can
+     * then do one of these:
+     * - Return the error. The server then responds with status_code::content_too_large, as
+     *   server::handler_type describes.
+     * - Read the body in parts into its own buffer with try_read().
+     * - Send a different response.
      *
      * @return The request body string, or an error.
      * @retval idfxx::errc::invalid_size More than server::config::max_body_size bytes are left
@@ -1239,6 +1245,9 @@ private:
     // The status line for code. A code without a reason phrase uses _status_str.
     const char* _status_line(status_code code);
 
+    // Whether a response to a request that has a body has started
+    bool _responded() const;
+
     httpd_req_t* _req;
     // Wildcard shape of the route that the request matched, if the server matches wildcards and
     // the route ends with one. Only set for a call from the URI handler trampoline.
@@ -1250,6 +1259,8 @@ private:
     mutable bool _query_fetched = false;
     mutable std::optional<std::string> _query_cache;
     size_t _body_received = 0;      // request body bytes read so far
+    bool _body_too_large = false;   // the last read was rejected because of the body size
+    bool _error_handled = false;    // try_handle_error() has been called
     bool _close_connection = false; // an error response requires the connection to close
 #ifdef CONFIG_HTTPD_WS_SUPPORT
     bool _ws_payload_unread = false; // frame payload was left unread; the connection must close
@@ -1284,6 +1295,19 @@ public:
      *
      * A handler returns success once it has handled the request. Returning an
      * error closes the connection.
+     *
+     * The server sends no response for a returned error, with one exception.
+     * request::read_body() and request::try_read_body() fail with
+     * idfxx::errc::invalid_size if the body is too large. If the handler
+     * returns that error and has not sent any part of a response, the server
+     * responds with status_code::content_too_large:
+     * - It calls the handler registered with on_error() for that status, or
+     *   sends the default error response if there is none.
+     * - The response includes the headers that the URI handler has already set
+     *   with request::set_header().
+     * - The server closes the connection and does not read the rest of the
+     *   body. As a result, a client can see a connection reset instead of the
+     *   response.
      *
      * When exceptions are enabled, a handler may also throw, for example by
      * using the throwing request methods. A thrown std::system_error has the
@@ -1389,9 +1413,10 @@ public:
          *
          * The client chooses the size of a body, and request::read_body() holds the whole body
          * in memory. If more bytes are left to read, request::read_body() fails with
-         * idfxx::errc::invalid_size. The limit does not apply to request::read(), with which a
-         * handler can read a body of any size in parts. A value of zero rejects every body that is
-         * not empty.
+         * idfxx::errc::invalid_size. If the handler returns or throws that error, the server
+         * responds with status_code::content_too_large. The limit does not apply to
+         * request::read(), with which a handler can read a body of any size in parts. A value of
+         * zero rejects every body that is not empty.
          */
         size_t max_body_size = 16 * 1024;
 

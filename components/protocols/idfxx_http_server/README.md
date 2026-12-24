@@ -298,12 +298,15 @@ idfxx::http::server srv({.server_port = 80, .bind_to_device = "st1"});
   HTTP token. The string forms throw, so without exceptions use `try_set_status()`,
   `try_set_content_type()` and `try_set_header()`. `set_status(status_code)` and `set_status(int)`
   can't fail and are always available
-- **Request body size**: The client chooses the size of the body, so `config::max_body_size` limits
-  what `read_body()` reads. The default is 16 KiB. A larger body fails with `invalid_size` before
-  any memory is allocated for it. To tell the client, call
-  `handle_error(status_code::content_too_large)`. A handler that returns the error, or lets the
-  exception escape, closes the connection without a response. The limit does not apply to `read()`.
-  Use it to read a larger body in parts into a buffer of your own
+- **Request body size**: The client chooses the size of the body. `read_body()` fails with
+  `invalid_size`, before it allocates memory, if more than `config::max_body_size` bytes are left to
+  read. The default is 16 KiB. If the handler returns the error or lets the exception escape, the
+  server responds with 413 (Content Too Large) and closes the connection. To customize the response,
+  register an error handler with `on_error(status_code::content_too_large, handler)`. The server
+  sends no 413 if the handler has already sent part of a response. The 413 includes the headers that
+  the handler has already set with `set_header()`. The server does not read the rest of the body. As
+  a result, a client can see a connection reset instead of the 413. The limit does not apply to
+  `read()`. Use it to read a larger body in parts into a buffer of your own
 - **Percent-encoding**: `path()`, `wildcard()` and `query_param()` return the text as it is in the
   request URI. They do not percent-decode it
 - **WebSocket**: WebSocket support requires `CONFIG_HTTPD_WS_SUPPORT` to be enabled in menuconfig

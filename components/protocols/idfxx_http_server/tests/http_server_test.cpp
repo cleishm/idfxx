@@ -1129,6 +1129,17 @@ public:
         return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK);
     }
 
+    /// Appends everything that the server sends to @p data, until the server closes the connection.
+    /// Returns false if the connection is still open after the receive timeout.
+    bool receive_until_closed(std::string& data) {
+        char buf[64];
+        int n;
+        while ((n = recv(_fd, buf, sizeof(buf), 0)) > 0) {
+            data.append(buf, static_cast<size_t>(n));
+        }
+        return n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK);
+    }
+
 private:
     int _fd = -1;
 };
@@ -1305,6 +1316,177 @@ TEST_CASE("http server read_body applies the limit to the body left to read", "[
     auto resp = conn.get_response();
     TEST_ASSERT_EQUAL(200, resp.status);
     TEST_ASSERT_EQUAL_STRING("0|123456789", resp.body.c_str());
+}
+
+namespace {
+
+/// Sends a POST request whose body is one byte larger than a limit of 8 bytes.
+void send_too_large_post(http_test_conn& conn, std::string_view uri) {
+    TEST_ASSERT_TRUE(conn.send_raw(
+        "POST " + std::string(uri) +
+        " HTTP/1.1\r\n"
+        "Host: 127.0.0.1\r\n"
+        "Content-Length: 9\r\n"
+        "\r\n"
+        "012345678"
+    ));
+}
+
+} // namespace
+
+TEST_CASE("http server responds with 413 when a handler returns the read_body size error", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({.server_port = port, .ctrl_port = alloc_ctrl_port(), .max_body_size = 8});
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    auto r = srv->try_on_post("/echo", [](request& req) -> result<void> {
+        auto body = req.try_read_body();
+        if (!body) return idfxx::error(body.error());
+        return req.try_send(*body);
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+
+    http_test_conn conn{port};
+    send_too_large_post(conn, "/echo");
+    TEST_ASSERT_EQUAL(413, conn.get_response().status);
+    TEST_ASSERT_TRUE(conn.closed());
+}
+
+TEST_CASE("http server passes a body that is too large to the 413 error handler", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({.server_port = port, .ctrl_port = alloc_ctrl_port(), .max_body_size = 8});
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    auto r = srv->try_on_error(status_code::content_too_large, [](request& req, status_code code) -> result<void> {
+        req.set_status(code);
+        return req.try_send("at most 8 bytes");
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+    r = srv->try_on_post("/echo", [](request& req) -> result<void> {
+        auto body = req.try_read_body();
+        if (!body) return idfxx::error(body.error());
+        return req.try_send(*body);
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+
+    http_test_conn conn{port};
+    send_too_large_post(conn, "/echo");
+    auto resp = conn.get_response();
+    TEST_ASSERT_EQUAL(413, resp.status);
+    TEST_ASSERT_EQUAL_STRING("at most 8 bytes", resp.body.c_str());
+    // The connection closes although the error handler succeeded
+    TEST_ASSERT_TRUE(conn.closed());
+}
+
+TEST_CASE("http server calls the 413 error handler once per request", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({.server_port = port, .ctrl_port = alloc_ctrl_port(), .max_body_size = 8});
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    // The error handler fails before it sends a response
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    auto r = srv->try_on_error(status_code::content_too_large, [calls](request&, status_code) -> result<void> {
+        calls->fetch_add(1);
+        return idfxx::error(idfxx::errc::fail);
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+    r = srv->try_on_post("/echo", [](request& req) -> result<void> {
+        auto body = req.try_read_body();
+        if (body) return req.try_send(*body);
+        if (auto res = req.try_handle_error(status_code::content_too_large); !res) return res;
+        return idfxx::error(body.error());
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+
+    http_test_conn conn{port};
+    send_too_large_post(conn, "/echo");
+    TEST_ASSERT_TRUE(conn.closed());
+    TEST_ASSERT_EQUAL(1, calls->load());
+}
+
+TEST_CASE("http server sends no 413 for other handler errors", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({.server_port = port, .ctrl_port = alloc_ctrl_port(), .max_body_size = 8});
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    // The size error does not come from read_body()
+    auto r = srv->try_on_post("/own-error", [](request&) -> result<void> {
+        return idfxx::error(idfxx::errc::invalid_size);
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+    // The handler replaces the error of read_body()
+    r = srv->try_on_post("/replaced", [](request& req) -> result<void> {
+        TEST_ASSERT_FALSE(req.try_read_body().has_value());
+        return idfxx::error(idfxx::errc::invalid_state);
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+
+    // The handler reads the body in parts after read_body() fails, and then fails for another reason
+    r = srv->try_on_post("/read-in-parts", [](request& req) -> result<void> {
+        TEST_ASSERT_FALSE(req.try_read_body().has_value());
+        std::array<char, 16> buf;
+        while (true) {
+            auto n = req.try_read(buf);
+            if (!n) return idfxx::error(n.error());
+            if (*n == 0) break;
+        }
+        return idfxx::error(idfxx::errc::invalid_size);
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+
+    for (auto uri : {"/own-error", "/replaced", "/read-in-parts"}) {
+        http_test_conn conn{port};
+        send_too_large_post(conn, uri);
+        TEST_ASSERT_TRUE(conn.closed());
+    }
+}
+
+TEST_CASE("http server sends no 413 after the handler has responded", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({.server_port = port, .ctrl_port = alloc_ctrl_port(), .max_body_size = 8});
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    // Each handler responds and then returns the error of read_body()
+    const auto add_route = [&srv](std::string uri, result<void> (*respond)(request&)) {
+        auto r = srv->try_on_post(std::move(uri), [respond](request& req) -> result<void> {
+            if (auto res = respond(req); !res) return res;
+            return req.try_read_body().transform([](const std::string&) {});
+        });
+        TEST_ASSERT_TRUE(r.has_value());
+    };
+    add_route("/send", [](request& req) { return req.try_send("sent"); });
+    add_route("/send-error", [](request& req) {
+        return req.try_send_error(status_code::bad_request, "sent");
+    });
+    add_route("/handle-error", [](request& req) {
+        return req.try_handle_error(status_code::bad_request);
+    });
+
+    add_route("/idf-handle", [](request& req) {
+        return idfxx::wrap(httpd_resp_send_err(req.idf_handle(), HTTPD_400_BAD_REQUEST, "sent"));
+    });
+
+    for (auto [uri, status] :
+         {std::pair{"/send", 200}, {"/send-error", 400}, {"/handle-error", 400}, {"/idf-handle", 400}}) {
+        http_test_conn conn{port};
+        send_too_large_post(conn, uri);
+        TEST_ASSERT_EQUAL(status, conn.get_response().status);
+        TEST_ASSERT_TRUE(conn.closed());
+    }
+
+    // The first chunk starts the response. The server adds nothing after it.
+    add_route("/chunk", [](request& req) { return req.try_send_chunk("part"); });
+    http_test_conn conn{port};
+    send_too_large_post(conn, "/chunk");
+    TEST_ASSERT_EQUAL(200, conn.get_response().status);
+    std::string rest;
+    TEST_ASSERT_TRUE(conn.receive_until_closed(rest));
+    TEST_ASSERT_EQUAL_STRING("4\r\npart\r\n", rest.c_str());
 }
 
 TEST_CASE("http server error handler serves a custom not-found response", "[idfxx][http]") {
@@ -2329,6 +2511,24 @@ TEST_CASE("http server closes the connection when a handler throws std::system_e
     TEST_ASSERT_EQUAL(1, calls->load());
 
     assert_serves_ok(port);
+}
+
+TEST_CASE("http server responds with 413 when read_body throws the size error", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({.server_port = port, .ctrl_port = alloc_ctrl_port(), .max_body_size = 8});
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    auto r = srv->try_on_post("/echo", [](request& req) -> result<void> {
+        req.send(req.read_body());
+        return {};
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+
+    http_test_conn conn{port};
+    send_too_large_post(conn, "/echo");
+    TEST_ASSERT_EQUAL(413, conn.get_response().status);
+    TEST_ASSERT_TRUE(conn.closed());
 }
 
 TEST_CASE("http server closes the connection when a handler throws another exception", "[idfxx][http]") {
