@@ -15,12 +15,15 @@
 #include <idfxx/radio/events>
 #include <idfxx/sched>
 #include <idfxx/spi/master>
+#include <idfxx/task>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <driver/gpio.h>
+#include <freertos/FreeRTOS.h>
 #include <optional>
 #include <soc/gpio_struct.h>
 #include <system_error>
@@ -1040,6 +1043,70 @@ TEST_CASE("sx126x adopts no packet while it services the chip", "[idfxx][radio][
     auto sent = transmit->try_wait_for(past_poll);
     lower_dio1();
     TEST_ASSERT_TRUE(sent.has_value());
+}
+
+TEST_CASE(
+    "sx126x finishes the start of a transmit before a standby",
+    "[idfxx][radio][sx126x][hw]"
+) {
+    isr_service_guard isr;
+    auto& bus = make_unpopulated_bus();
+    auto cfg = no_chip_config();
+    cfg.warm_start = true;
+    cfg.busy_timeout = std::chrono::milliseconds{500};
+    auto& radio = held_radio().emplace(sx126x::make(bus, cfg));
+    TEST_ASSERT_TRUE(radio.has_value());
+    lower_dio1();
+    // The driver controls the chip from here on, so the transmit needs no other commands first.
+    TEST_ASSERT_TRUE(radio->try_standby().has_value());
+
+    // Count the SPI frames: each one starts with a falling edge on CS.
+    static std::atomic<int> frames;
+    frames = 0;
+    idfxx::gpio cs = idfxx::gpio_10;
+    TEST_ASSERT_EQUAL(ESP_OK, gpio_input_enable(static_cast<gpio_num_t>(cs.num())));
+    cs.set_intr_type(idfxx::gpio::intr_type::negedge);
+    auto handler = cs.try_isr_handler_add([](void*) { frames.fetch_add(1); }, nullptr);
+    TEST_ASSERT_TRUE(handler.has_value());
+    idfxx::gpio::unique_isr_handle counter{*handler};
+
+    // BUSY is high, so the first command of the transmit waits.
+    idfxx::gpio busy = idfxx::gpio_4;
+    TEST_ASSERT_TRUE(busy.try_set_pull_mode(idfxx::gpio::pull_mode::pullup).has_value());
+    static std::atomic<int> at_standby;
+    at_standby = -1;
+    // The priority is higher than that of this task, so that the standby takes the first chance to
+    // run between two commands of the transmit.
+    auto stopper = idfxx::task::make(
+        {
+            .name = "stopper",
+            .priority = 10,
+            .core_affinity = static_cast<idfxx::core_id>(xPortGetCoreID()),
+        },
+        [&radio](idfxx::task::self&) {
+            idfxx::delay(std::chrono::milliseconds{50});
+            idfxx::gpio busy = idfxx::gpio_4;
+            busy.try_set_pull_mode(idfxx::gpio::pull_mode::pulldown);
+            if (radio->try_standby()) {
+                at_standby = frames.load();
+            }
+        }
+    );
+    std::array<std::byte, 16> buf{};
+    auto transmit = radio->try_start_transmit(buf);
+    const bool joined =
+        stopper.has_value() && stopper->try_join(std::chrono::seconds{2}).has_value();
+    const int total = frames;
+    TEST_ASSERT_TRUE(joined);
+
+    // The standby came last, and it canceled the transmit.
+    TEST_ASSERT_TRUE(transmit.has_value());
+    TEST_ASSERT_GREATER_THAN_INT(0, at_standby.load());
+    TEST_ASSERT_EQUAL_INT(at_standby.load(), total);
+    TEST_ASSERT_TRUE(radio->current_mode() == chip_mode::stdby);
+    auto sent = transmit->try_wait_for(std::chrono::milliseconds{0});
+    TEST_ASSERT_FALSE(sent.has_value());
+    TEST_ASSERT_TRUE(sent.error() == std::errc::operation_canceled);
 }
 
 TEST_CASE("sx126x does not wake a sleeping chip when destroyed", "[idfxx][radio][sx126x][hw]") {

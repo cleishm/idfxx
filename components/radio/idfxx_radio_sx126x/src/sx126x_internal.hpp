@@ -310,15 +310,17 @@ struct sx126x::state {
     // reports as new, and every clear of a bit removes it.
     uint16_t uncleared = 0;
 
-    // Held across a whole start of a stream receive (arm_stream_receive) and
-    // across standby and sleep, so that neither can come between the claim and
-    // the receive command of the other. Taken before `mu`. The worker never
-    // waits for it: it only tries to take it.
+    // Held across a whole start of an operation or a listen, and across standby,
+    // sleep, a probe and try_adopt_pending(), so that none of them can come
+    // between the commands of another. Taken before `service_mu` and `mu`. The worker never takes
+    // it.
     std::mutex mode_mu;
 
     // Held by the worker from its read of the IRQs until it has handled them,
     // but not while it posts their events. A post can wait for the task that
-    // waits for this mutex. Taken after `mode_mu` and before `mu`.
+    // waits for this mutex. Standby and sleep hold it too, so that the worker
+    // sends no command between or after theirs for IRQs that it read before.
+    // Taken after `mode_mu` and before `mu`.
     std::mutex service_mu;
 
     // Whether the worker leaves the chip alone, so that a received packet
@@ -333,7 +335,7 @@ struct sx126x::state {
 
     // Whether the chip raises DIO1 only for rx_done, as in a leave_pending
     // listen, rather than for the IRQs in dio1_mask(). Written under `mode_mu`.
-    // The start of an operation reads it without the mutex.
+    // The worker and reception_state() read it without the mutex.
     std::atomic<bool> dio1_rx_done_only{false};
 
     // Whether wait_busy_waking() has woken the chip since the warm start, since
@@ -364,7 +366,7 @@ struct sx126x::state {
     /// that is already on DIO1 raises no new edge.
     void resume_servicing();
 
-    // Read lock-free by current_mode(). Written under `mu` with driver_state.
+    // Read lock-free by current_mode(). Written only by set_mode().
     std::atomic<chip_mode> mode{chip_mode::stdby};
     sx126x_internal::driver_activity driver_state = sx126x_internal::driver_activity::idle;
 
@@ -372,6 +374,10 @@ struct sx126x::state {
     // `mu`. Valid only while `mode` is rx: every start of a receive resets it.
     // observe_irqs() updates it, for the worker and for reception_state().
     sx126x_internal::reception_progress rx_progress{};
+
+    /// Records the chip mode and drives the RF-switch pins to match it. Requires
+    /// `mu` held.
+    void set_mode(chip_mode new_mode) noexcept;
 
     /// IRQs that raise DIO1: config::dio1_mask, or the driver default. The
     /// worker posts the preamble_detected event only when that IRQ is in this
@@ -564,10 +570,10 @@ struct sx126x::state {
     [[nodiscard]] result<std::optional<irq_observation>>
     observe_irqs(uint16_t clear_mask, std::chrono::microseconds limit);
 
-    /// Whether the chip has started a receive, as a quick look tells: BUSY
-    /// high (a sleep window of a duty-cycled listen, or a command in
-    /// progress), or a status byte that reports RX. A read that fails also
-    /// counts as receiving. Requires `mu` held. Does not wake the chip.
+    /// Whether the chip has started a receive: BUSY stays high for longer than
+    /// awake_busy_limit() (a sleep window of a duty-cycled listen), or the
+    /// status byte reports RX. A read that fails also counts as receiving.
+    /// Requires `mu` held. Does not wake the chip.
     [[nodiscard]] bool chip_listening();
 };
 
@@ -587,7 +593,7 @@ void sx126x_dio1_isr_thunk(void* arg);
 
 // Reads one received packet out of the chip. Defined in sx126x_isr.cpp.
 [[nodiscard]] result<rx_info>
-sx126x_drain_received(sx126x::state& s, bool crc_failed, int64_t edge_us, bool mode_held);
+sx126x_drain_received(sx126x::state& s, bool crc_failed, int64_t edge_us);
 
 // Stops the worker's servicing of the chip, until state::resume_servicing().
 // Waits for the worker to handle the IRQs that it has read, then handles the

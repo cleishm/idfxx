@@ -41,8 +41,7 @@ void park_and_complete(sx126x::state& s, internal::driver_activity expected, Fil
     if (s.driver_state != expected) {
         return;
     }
-    s.mode = chip_mode::stdby;
-    sx126x_set_rf_switch(s, chip_mode::stdby);
+    s.set_mode(chip_mode::stdby);
     s.driver_state = internal::driver_activity::idle;
     if (auto latch = std::move(s.active_op)) {
         fill(*latch);
@@ -77,10 +76,7 @@ void post_event(event_loop* loop, const Args&... args) {
 // its event. `edge_us` is the time of the DIO1 edge that rx_done raised, or
 // no_edge if the caller does not know it. External linkage: this is also the
 // recovery path of sx126x::try_adopt_pending().
-// `mode_held` tells whether the caller has held `mode_mu` since before it read
-// rx_done.
-result<rx_info>
-sx126x_drain_received(sx126x::state& s, bool crc_failed, int64_t edge_us, bool mode_held) {
+result<rx_info> sx126x_drain_received(sx126x::state& s, bool crc_failed, int64_t edge_us) {
     rx_info info{};
     uint8_t rx_offset = 0;
     // The time of GetRxBufferStatus, which tells which packet this drain reads.
@@ -128,22 +124,19 @@ sx126x_drain_received(sx126x::state& s, bool crc_failed, int64_t edge_us, bool m
     // completed below with the payload, or with an error.
     std::shared_ptr<internal::op_latch> single;
     if (s.driver_state == internal::driver_activity::rx_single) {
-        s.mode = chip_mode::stdby;
-        sx126x_set_rf_switch(s, chip_mode::stdby);
+        s.set_mode(chip_mode::stdby);
         s.driver_state = internal::driver_activity::idle;
         single = std::move(s.active_op);
     } else if (s.driver_state == internal::driver_activity::rx_continuous &&
                s.duty_sleep_us.load(std::memory_order_relaxed) != 0) {
         // A duty-cycled listen also ends with its first packet (§13.1.7): the
         // chip goes to standby. Park the bookkeeping to match, unless a new
-        // listen has started since the packet ended. A caller that holds
-        // mode_mu since its read of rx_done excludes that. Otherwise a start
-        // that is in progress holds mode_mu, and a chip that has started a new
-        // listen is receiving or in a sleep window.
-        std::unique_lock arm(s.mode_mu, std::defer_lock);
-        if (mode_held || (arm.try_lock() && !s.chip_listening())) {
-            s.mode = chip_mode::stdby;
-            sx126x_set_rf_switch(s, chip_mode::stdby);
+        // listen has started since the packet ended. The chip is then receiving
+        // or in a sleep window. A start of a listen that is in progress does not
+        // reach this code, because it sets `duty_sleep_us` and sends the
+        // receive command in one hold of `mu`.
+        if (!s.chip_listening()) {
+            s.set_mode(chip_mode::stdby);
             s.driver_state = internal::driver_activity::idle;
             s.duty_sleep_us = 0;
         }
@@ -213,10 +206,8 @@ namespace {
 
 // Completes the operations that the IRQs in `mask` end, and reads a received
 // packet out of the chip. Posts no event: post_irq_events() does. `rx_edge_us`
-// is the time of the DIO1 edge that rx_done raised, or no_edge. `mode_held`
-// tells whether the caller holds `mode_mu`.
-internal::handled_irqs
-handle_irqs(sx126x::state& s, uint16_t mask, int64_t rx_edge_us, bool mode_held) {
+// is the time of the DIO1 edge that rx_done raised, or no_edge.
+internal::handled_irqs handle_irqs(sx126x::state& s, uint16_t mask, int64_t rx_edge_us) {
     const flags<sx126x::irq_flag> irqs{static_cast<sx126x::irq_flag>(mask)};
     internal::handled_irqs handled{.mask = mask, .on_dio1 = s.routed_dio1_mask()};
 
@@ -229,7 +220,7 @@ handle_irqs(sx126x::state& s, uint16_t mask, int64_t rx_edge_us, bool mode_held)
     // single-shot receive.
     if (irqs.contains(sx126x::irq_flag::rx_done)) {
         const bool crc_failed = irqs.contains(sx126x::irq_flag::crc_err);
-        auto drained = sx126x_drain_received(s, crc_failed, rx_edge_us, mode_held);
+        auto drained = sx126x_drain_received(s, crc_failed, rx_edge_us);
         if (!drained) {
             ESP_LOGW(TAG, "a received packet was lost: %s", drained.error().message().c_str());
             handled.drain_error = drained.error();
@@ -346,7 +337,7 @@ result<void> sx126x_stop_servicing(sx126x::state& s) {
         seen = **read;
     }
     if (seen.fresh != 0) {
-        const auto handled = handle_irqs(s, seen.fresh, seen.rx_edge_us, /*mode_held=*/true);
+        const auto handled = handle_irqs(s, seen.fresh, seen.rx_edge_us);
         defer_irq_events(s, handled);
         if (handled.drain_error) {
             return error(handled.drain_error);
@@ -520,7 +511,7 @@ void sx126x_worker_fn(task::self& self, sx126x::state& s) {
                 break;
             }
 
-            const auto handled = handle_irqs(s, seen.fresh, seen.rx_edge_us, /*mode_held=*/false);
+            const auto handled = handle_irqs(s, seen.fresh, seen.rx_edge_us);
             service.unlock();
             post_irq_events(s, handled);
         }
