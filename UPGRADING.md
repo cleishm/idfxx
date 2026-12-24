@@ -208,6 +208,121 @@ not yet released are under Unreleased.
   which changed their duty cycle. Destroy the outputs or stop them with the free function `stop()`,
   configure the timer, and start the outputs again.
 
+### idfxx_radio 3.0.1 → 4.0.0
+
+- The future of an operation that `standby()`, `sleep()` or the destruction of the driver cancels
+  completes with `std::errc::operation_canceled`. In 3.x, it completed with
+  `idfxx::errc::not_finished`.
+- `start_listening()` fails with `idfxx::errc::invalid_state` while a transmit, a channel scan or a
+  single-shot receive is in progress. In 3.x, it replaced the operation. Call `standby()` first to
+  end the operation.
+- `rx_duty_cycle_for()` returns longer listen windows. After the radio detects a preamble, it now
+  listens at least until the end of the header. As a result, the radio uses more power. In 3.x, the
+  radio could miss a packet.
+- For packets with a fixed-length header, pass the `lora_packet_params` to the free function
+  `rx_duty_cycle_for()` in place of the preamble length. The radio then listens at least until the
+  end of the packet. The `rx_duty_cycle_for()` member uses the packet parameters of the radio.
+- The `crc_error` event also reports a packet that the driver could not read from the chip.
+- The setters, such as `set_frequency()` and `configure()`, fail with `idfxx::errc::invalid_state`
+  while an operation or a listen is in progress. Call `standby()` first, change the settings, and
+  start the listen again. In 3.x, they reported success, with no defined effect.
+- `lora_modulation::low_data_rate_optimize` is a `std::optional<bool>`. When it is not set, the
+  optimization is on if a symbol takes 16.38 ms or longer, for example at SF11 and SF12 with 125
+  kHz. In 3.x, it was off unless set. Both ends of a link must use the same setting. For a link with
+  a 3.x node at such a modulation, set it to `false`.
+- Read the optimization in effect with `lora_modulation::is_low_data_rate_optimized()`. Code such as
+  `if (mod.low_data_rate_optimize)` still compiles, but it now tests whether the field is set.
+- `time_on_air()` is exact for SF5 and SF6. In 3.x, the result was approximate.
+- `rx_duty_cycle_for()` takes `min_symbols` as a `std::optional<uint16_t>`. When it is not set, the
+  radio observes 12 symbols at SF5 and SF6. In 3.x, it observed 8.
+- Transceiver implementations:
+  - Implement the new pure virtuals `do_reception_state()`, `do_output_power()` and `do_network()`.
+  - Report `idfxx::errc::invalid_state` from the setters while an operation or a listen is in
+    progress.
+  - Complete the future of a canceled operation with `std::errc::operation_canceled`. The blocking
+    calls with a timeout depend on this code.
+  - Set `rx_info::received_at` if the driver knows when the packet ended.
+
+### idfxx_radio_sx126x 3.0.1 → 4.0.0
+
+See also idfxx_radio 4.0.0.
+
+- After a warm start, the driver reads no packet and posts no events until one of these calls:
+  - `adopt_pending()`, if it finds a packet. Call it to get a packet that the chip already holds. If
+    it finds no packet, call `start_listening()` to receive later packets.
+  - A start of a listen, receive, transmit or channel scan. A packet that the chip holds goes into
+    the receive FIFO.
+  - A setter. It ends the listen. A packet that the chip holds goes into the receive FIFO.
+  - `standby()` or `sleep()`. They discard a packet that the chip holds.
+
+  In 3.x, the driver read packets and posted events directly after a warm start.
+- `adopt_pending()` fails with `idfxx::errc::invalid_crc` if the chip neither listens nor holds a
+  packet, because a corrupt header can end a listen. It fails with `idfxx::errc::fail` if the packet
+  could not be read. After both, start a new listen before the host sleeps. In 3.x, it returned
+  `std::nullopt` for a chip that no longer listened. It still does so for a chip in sleep mode,
+  which it cannot tell from a chip in a sleep window of a duty-cycled listen.
+- `adopt_pending()` returns `std::nullopt` while the driver reads the packets itself, which it does
+  after any of these calls. Use `read_received()` then. In 3.x, `adopt_pending()` read the chip at
+  any time.
+- After a warm start, call `set_packet_params()` before `start_receive()` or `receive()`. They write
+  the packet parameters that the driver holds, as `start_listening()` and `transmit()` do. In 3.x,
+  they used the parameters that the chip already had.
+- A warm-started driver that the application does not use leaves the chip as it is when it is
+  destroyed, and holds the CS pin high until the next driver starts. In 3.x, the destructor put the
+  chip to sleep. Call `sleep()` to put it to sleep.
+- After a duty-cycled listen receives a packet, the driver is in standby and `current_mode()`
+  returns `chip_mode::stdby`. In 3.x, the chip also stopped listening, but `current_mode()` returned
+  `chip_mode::rx`. Call `start_listening()` again after each packet, and after each `crc_error`
+  event.
+- The sleep window of a duty-cycled listen includes the time that the chip needs to go to sleep and
+  to wake: 1 ms plus the TCXO start-up time. In 3.x, the chip added this time to the sleep window.
+  Do not subtract it from windows that you calculate.
+- A duty-cycled listen fails with `idfxx::errc::invalid_arg` if its sleep window is shorter than
+  1016 µs plus the TCXO start-up time, or if its listen window is shorter than 16 µs. In 3.x, any
+  window above 0 was accepted. If the radio has a TCXO, use the `rx_duty_cycle_for()` member, or
+  pass this shortest sleep window to the free function as `min_sleep`.
+- A status call or a register access fails with `idfxx::errc::timeout` in a sleep window of a
+  duty-cycled listen that is longer than `config::busy_timeout`. In 3.x, it woke the chip.
+- After `sleep(sleep_mode::cold)`, the driver restores all its settings on the next use. In 3.x, the
+  application had to set them again. Remove that code. Values that were written with
+  `write_register()` or `write_command()` are still lost.
+- A cold start sets the modulation `lora_modulation{}`. In 3.x, the chip kept its own reset values
+  until `set_modulation()`.
+- `cad_params::det_peak` and `cad_params::det_min` are `std::optional<uint8_t>`. When they are not
+  set, the driver selects them from the modulation. In 3.x, the defaults were 22 and 10 for every
+  modulation.
+- The SPI bus must transfer at least 260 bytes at once. Otherwise, construction fails with
+  `idfxx::errc::invalid_arg`. Do not disable the DMA of the bus. In 3.x, long packets failed.
+- A `tcxo_config::voltage` outside 1600 to 3300 mV fails with `idfxx::errc::invalid_arg`. In 3.x,
+  the driver used the nearest voltage.
+- A receive whose packet cannot be read from the chip completes with the SPI error, or with
+  `idfxx::errc::fail` if BUSY stays high. In 3.x, it always completed with `idfxx::errc::fail`. A
+  receive that ends with a header error completes with `idfxx::errc::invalid_crc`. In 3.x, it could
+  wait without end.
+- `set_frequency()` fails with `idfxx::errc::invalid_arg` for a frequency outside the range of the
+  chip: 150–960 MHz for the SX1261 and SX1262, and 410–810 MHz for the SX1268. In 3.x, the chip
+  received the value.
+- On the SX1261, `set_output_power()` fails with `idfxx::errc::invalid_arg` for +15 dBm at 400 MHz
+  and below, where this power can damage the chip. `set_frequency()` to such a frequency lowers
+  +15 dBm to +14 dBm. After a warm start, call `set_frequency()` before you set +15 dBm. In 3.x,
+  +15 dBm was accepted at every frequency.
+- The driver keeps up to 8 events while the event queue is full, and then drops events. In 3.x, the
+  driver waited until the queue had space. During a listen, a dropped `rx_done` event leaves its
+  packet in the receive FIFO. To get such a packet, call `read_received()` until it fails with
+  `idfxx::errc::not_found`.
+- `config::dio1_mask` selects only the IRQs that raise DIO1. The driver also handles the other IRQs,
+  up to 1 second late, and posts their `tx_done`, `rx_done` and `cad_done` events. `irq_status()`
+  can return them. A packet that fails its CRC check is discarded with a `crc_error` event, whatever
+  the mask is. In 3.x, the chip recorded only the IRQs in the mask, and a mask without `crc_err`
+  delivered such a packet as `rx_done`.
+- The driver holds the `rxen` and `txen` pins with the GPIO hold in every mode except transmit. A
+  held pin does not change its level. The hold stays in effect after a reset, and after the
+  destruction of a warm-started driver that the application did not use. To drive such a pin without
+  the driver, first release it with `hold_disable()`. In 3.x, the driver did not hold the pins.
+- `current_mode()` returns `chip_mode::stdby` after a setter, a status call or a register access
+  wakes a sleeping chip. In 3.x, it returned `chip_mode::sleep`, although the chip was awake. Call
+  `sleep()` again after such a call.
+
 ### idfxx_spi 3.0.1 → 4.0.0
 
 - `master_device::config::queue_size` is a `uint16_t`. In 3.x, it was an `int`. A queue size of 0
