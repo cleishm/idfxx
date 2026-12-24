@@ -645,6 +645,7 @@ TEST_CASE("http server config defaults", "[idfxx][http]") {
     server::config cfg{};
     TEST_ASSERT_EQUAL(CONFIG_HTTPD_MAX_REQ_HDR_LEN, cfg.max_req_hdr_len);
     TEST_ASSERT_EQUAL(CONFIG_HTTPD_MAX_URI_LEN, cfg.max_uri_len);
+    TEST_ASSERT_EQUAL(16 * 1024, cfg.max_body_size);
     TEST_ASSERT_TRUE(cfg.recv_wait_timeout == std::chrono::seconds{5});
     TEST_ASSERT_TRUE(cfg.send_wait_timeout == std::chrono::seconds{5});
     TEST_ASSERT_FALSE(cfg.keep_alive_idle.has_value());
@@ -1233,6 +1234,77 @@ TEST_CASE("http server read_body returns the body left after a partial read", "[
     auto resp = conn.get_response();
     TEST_ASSERT_EQUAL(200, resp.status);
     TEST_ASSERT_EQUAL_STRING("0123|456789|0", resp.body.c_str());
+}
+
+TEST_CASE("http server read_body rejects a body larger than the limit", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({.server_port = port, .ctrl_port = alloc_ctrl_port(), .max_body_size = 8});
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    auto r = srv->try_on_post("/limited", [](request& req) -> result<void> {
+        auto body = req.try_read_body();
+        if (!body && body.error() == idfxx::errc::invalid_size) {
+            return req.try_handle_error(status_code::content_too_large);
+        }
+        if (!body) return idfxx::error(body.error());
+        return req.try_send(*body);
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+
+    const auto post = [port](std::string_view content_length, std::string_view body) {
+        http_test_conn conn{port};
+        TEST_ASSERT_TRUE(conn.send_raw(
+            "POST /limited HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "Content-Length: " +
+            std::string(content_length) + "\r\n\r\n" + std::string(body)
+        ));
+        return conn.get_response();
+    };
+
+    // ESP-IDF calls the handler once the first byte of the body has arrived, so send at least one.
+    // One byte over the limit
+    TEST_ASSERT_EQUAL(413, post("9", "012345678").status);
+    // More than the heap holds. Allocating this much would abort.
+    TEST_ASSERT_EQUAL(413, post("2000000000", "0").status);
+
+    // The server still runs, and a body of exactly the limit is accepted
+    auto resp = post("8", "01234567");
+    TEST_ASSERT_EQUAL(200, resp.status);
+    TEST_ASSERT_EQUAL_STRING("01234567", resp.body.c_str());
+}
+
+TEST_CASE("http server read_body applies the limit to the body left to read", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({.server_port = port, .ctrl_port = alloc_ctrl_port(), .max_body_size = 9});
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    // A rejected read leaves the body unread, so the handler can still read it in parts
+    auto r = srv->try_on_post("/rest", [](request& req) -> result<void> {
+        auto rejected = req.try_read_body();
+        if (rejected || rejected.error() != idfxx::errc::invalid_size) {
+            return req.try_send("not rejected");
+        }
+        std::array<char, 1> head;
+        auto n = req.try_read(head);
+        if (!n) return idfxx::error(n.error());
+        auto rest = req.try_read_body();
+        if (!rest) return idfxx::error(rest.error());
+        return req.try_send(std::string(head.data(), *n) + "|" + *rest);
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+
+    http_test_conn conn{port};
+    TEST_ASSERT_TRUE(conn.send_raw("POST /rest HTTP/1.1\r\n"
+                                   "Host: 127.0.0.1\r\n"
+                                   "Content-Length: 10\r\n"
+                                   "\r\n"
+                                   "0123456789"));
+    auto resp = conn.get_response();
+    TEST_ASSERT_EQUAL(200, resp.status);
+    TEST_ASSERT_EQUAL_STRING("0|123456789", resp.body.c_str());
 }
 
 TEST_CASE("http server error handler serves a custom not-found response", "[idfxx][http]") {

@@ -359,11 +359,18 @@ public:
      * Reads the body data not yet read, up to content_length() bytes in all.
      * Fails if the connection closes before the whole body has arrived.
      *
+     * The client chooses the size of the body. server::config::max_body_size limits the memory that
+     * the call allocates for it. If more bytes are left to read, the call fails before it allocates
+     * memory or reads any data. The handler can then respond with status_code::content_too_large,
+     * or read the body in parts into its own buffer with read().
+     *
      * @return The request body string.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
-     * @throws std::system_error with idfxx::errc::timeout if no data arrived within the
-     *         server's `recv_wait_timeout`, or server::errc::invalid_request if receiving failed
-     *         or the connection closed before content_length() bytes of body arrived.
+     * @throws std::system_error with idfxx::errc::invalid_size if more than
+     *         server::config::max_body_size bytes are left to read, idfxx::errc::timeout if no
+     *         data arrived within the server's `recv_wait_timeout`, or
+     *         server::errc::invalid_request if receiving failed or the connection closed before
+     *         content_length() bytes of body arrived.
      */
     [[nodiscard]] std::string read_body() { return unwrap(try_read_body()); }
 #endif
@@ -409,7 +416,14 @@ public:
      * Reads the body data not yet read, up to content_length() bytes in all.
      * Fails if the connection closes before the whole body has arrived.
      *
+     * The client chooses the size of the body. server::config::max_body_size limits the memory that
+     * the call allocates for it. If more bytes are left to read, the call fails before it allocates
+     * memory or reads any data. The handler can then respond with status_code::content_too_large,
+     * or read the body in parts into its own buffer with try_read().
+     *
      * @return The request body string, or an error.
+     * @retval idfxx::errc::invalid_size More than server::config::max_body_size bytes are left
+     *         to read.
      * @retval idfxx::errc::timeout No data arrived within the server's `recv_wait_timeout`.
      * @retval server::errc::invalid_request Receiving failed, or the connection closed before
      *         content_length() bytes of body arrived.
@@ -1370,6 +1384,16 @@ public:
          * rejected with idfxx::errc::invalid_arg.
          */
         size_t max_uri_len = CONFIG_HTTPD_MAX_URI_LEN;
+        /**
+         * @brief Largest request body that request::read_body() reads, in bytes.
+         *
+         * The client chooses the size of a body, and request::read_body() holds the whole body
+         * in memory. If more bytes are left to read, request::read_body() fails with
+         * idfxx::errc::invalid_size. The limit does not apply to request::read(), with which a
+         * handler can read a body of any size in parts. A value of zero rejects every body that is
+         * not empty.
+         */
+        size_t max_body_size = 16 * 1024;
 
         // Timeouts
         /**
@@ -2091,6 +2115,7 @@ protected:
         // returns.
         std::array<std::shared_ptr<error_handler_type>, _httpd_err_code_count> error_handlers = {};
         // Set from the config before the server starts
+        size_t max_body_size = 0;
         std::move_only_function<result<void>(int) const> on_session_open = {};
         std::move_only_function<void(int) const> on_session_close = {};
     };

@@ -193,6 +193,7 @@ idfxx::http::server srv({.server_port = 80, .bind_to_device = "st1"});
   the connection closes before then. `try_read(idfxx::byte_span)` makes the request an
   `idfxx::byte_source`
 - `read_body()` / `try_read_body()` - Read the rest of the body as a string. Fails with
+  `invalid_size` if more than `config::max_body_size` bytes are left to read, and with
   `invalid_request` if the connection closes before the whole body arrives
 
 **Response:**
@@ -232,6 +233,7 @@ idfxx::http::server srv({.server_port = 80, .bind_to_device = "st1"});
 - `server(cfg)` - Constructor (exception-based, if enabled)
 - `make(cfg)` - Create server (result-based)
 - `config::bind_to_device` - Accept connections on one network interface only (ESP-IDF 6.1+)
+- `config::max_body_size` - Largest body that `request::read_body()` reads (default 16 KiB)
 - `config::wildcard_uri_match` - Match routes that end with `*` (any trailing characters), `?` (the
   character before it is optional) or `?*` (both). `request::wildcard()` returns the part of the
   path that the `*` matched
@@ -296,6 +298,12 @@ idfxx::http::server srv({.server_port = 80, .bind_to_device = "st1"});
   HTTP token. The string forms throw, so without exceptions use `try_set_status()`,
   `try_set_content_type()` and `try_set_header()`. `set_status(status_code)` and `set_status(int)`
   can't fail and are always available
+- **Request body size**: The client chooses the size of the body, so `config::max_body_size` limits
+  what `read_body()` reads. The default is 16 KiB. A larger body fails with `invalid_size` before
+  any memory is allocated for it. To tell the client, call
+  `handle_error(status_code::content_too_large)`. A handler that returns the error, or lets the
+  exception escape, closes the connection without a response. The limit does not apply to `read()`.
+  Use it to read a larger body in parts into a buffer of your own
 - **Percent-encoding**: `path()`, `wildcard()` and `query_param()` return the text as it is in the
   request URI. They do not percent-decode it
 - **WebSocket**: WebSocket support requires `CONFIG_HTTPD_WS_SUPPORT` to be enabled in menuconfig

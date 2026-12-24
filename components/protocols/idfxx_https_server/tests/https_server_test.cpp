@@ -325,6 +325,7 @@ TEST_CASE("https server config defaults", "[idfxx][https]") {
     ssl_server::config cfg{};
     TEST_ASSERT_EQUAL(CONFIG_HTTPD_MAX_REQ_HDR_LEN, cfg.max_req_hdr_len);
     TEST_ASSERT_EQUAL(CONFIG_HTTPD_MAX_URI_LEN, cfg.max_uri_len);
+    TEST_ASSERT_EQUAL(16 * 1024, cfg.max_body_size);
     TEST_ASSERT_TRUE(cfg.recv_wait_timeout == std::chrono::seconds{5});
     TEST_ASSERT_TRUE(cfg.send_wait_timeout == std::chrono::seconds{5});
     TEST_ASSERT_FALSE(cfg.keep_alive_idle.has_value());
@@ -344,6 +345,45 @@ TEST_CASE("https server rejects a zero handshake_timeout", "[idfxx][https]") {
     });
     TEST_ASSERT_FALSE(srv.has_value());
     TEST_ASSERT_TRUE(srv.error() == idfxx::errc::invalid_arg);
+}
+
+TEST_CASE("https server applies max_body_size to read_body", "[idfxx][https]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = ssl_server::make({
+        .server_port = port,
+        .ctrl_port = alloc_ctrl_port(),
+        .max_body_size = 4,
+        .server_cert = test_server_cert,
+        .private_key = test_server_key,
+    });
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    auto r = srv->try_on_post("/limited", [](request& req) -> result<void> {
+        auto body = req.try_read_body();
+        const bool rejected = !body && body.error() == idfxx::errc::invalid_size;
+        return req.try_send(rejected ? "rejected" : "not rejected");
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+
+    auto url = "https://127.0.0.1:" + std::to_string(port) + "/limited";
+    auto c = client::make({
+        .url = url,
+        .method = method::post,
+        .cert_pem = test_server_cert,
+        .skip_cert_common_name_check = true,
+    });
+    TEST_ASSERT_TRUE(c.has_value());
+
+    std::string_view payload = "tls payload";
+    TEST_ASSERT_TRUE(c->try_open(payload.size()).has_value());
+    TEST_ASSERT_TRUE(c->try_write(payload).has_value());
+    TEST_ASSERT_TRUE(c->try_fetch_headers().has_value());
+    std::array<char, 32> buf;
+    auto n = c->try_read(buf);
+    TEST_ASSERT_TRUE(n.has_value());
+    TEST_ASSERT_EQUAL_STRING("rejected", std::string(buf.data(), *n).c_str());
+    TEST_ASSERT_TRUE(c->try_close().has_value());
 }
 
 TEST_CASE("https server rejects a zero max_uri_len", "[idfxx][https]") {

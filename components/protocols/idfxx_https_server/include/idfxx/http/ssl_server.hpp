@@ -121,6 +121,16 @@ public:
          * rejected with idfxx::errc::invalid_arg.
          */
         size_t max_uri_len = CONFIG_HTTPD_MAX_URI_LEN;
+        /**
+         * @brief Largest request body that request::read_body() reads, in bytes.
+         *
+         * The client chooses the size of a body, and request::read_body() holds the whole body
+         * in memory. If more bytes are left to read, request::read_body() fails with
+         * idfxx::errc::invalid_size. The limit does not apply to request::read(), with which a
+         * handler can read a body of any size in parts. A value of zero rejects every body that is
+         * not empty.
+         */
+        size_t max_body_size = 16 * 1024;
 
         // Timeouts
         /**
