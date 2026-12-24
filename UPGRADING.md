@@ -162,6 +162,9 @@ not yet released are under Unreleased.
 ### idfxx_partition 2.0.1 → 3.0.0
 
 - `app_ota()` takes the OTA slot index as a `uint8_t`. In 2.x, it took an `unsigned`.
+- A label of more than 16 characters matches no partition. `find()` and `try_find()` fail with
+  `idfxx::errc::not_found`, and `find_all()` returns an empty vector. In 2.x, the label was
+  shortened to 16 characters and could match another partition.
 
 ### idfxx_pwm 3.1.1 → 4.0.0
 

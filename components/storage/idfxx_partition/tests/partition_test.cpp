@@ -10,6 +10,8 @@
 #include <array>
 #include <cstddef>
 #include <cstring>
+#include <esp_flash.h>
+#include <esp_partition.h>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -88,6 +90,37 @@ TEST_CASE("partition try_find nonexistent returns not_found", "[idfxx][partition
     auto result = partition::try_find(partition::type::data, partition::subtype::any, "nonexistent_label_xyz");
     TEST_ASSERT_FALSE(result.has_value());
     TEST_ASSERT_EQUAL(std::to_underlying(errc::not_found), result.error().value());
+}
+
+TEST_CASE("partition lookup with a label that is too long finds nothing", "[idfxx][partition]") {
+    // A label of 16 characters, the maximum. The region before the partition table is not in any
+    // partition. The test does not write to it.
+    const esp_partition_t* external = nullptr;
+    TEST_ASSERT_EQUAL(
+        ESP_OK,
+        esp_partition_register_external(
+            esp_flash_default_chip,
+            0x1000,
+            0x1000,
+            "sixteen_chars_ok",
+            ESP_PARTITION_TYPE_DATA,
+            ESP_PARTITION_SUBTYPE_DATA_UNDEFINED,
+            &external
+        )
+    );
+    auto exact = partition::try_find("sixteen_chars_ok");
+    auto too_long = partition::try_find("sixteen_chars_ok_not");
+    auto all_exact =
+        partition::find_all(partition::type::data, partition::subtype::any, "sixteen_chars_ok");
+    auto all_too_long =
+        partition::find_all(partition::type::data, partition::subtype::any, "sixteen_chars_ok_not");
+    TEST_ASSERT_EQUAL(ESP_OK, esp_partition_deregister_external(external));
+
+    TEST_ASSERT_TRUE(exact.has_value());
+    TEST_ASSERT_EQUAL(1, all_exact.size());
+    TEST_ASSERT_FALSE(too_long.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(errc::not_found), too_long.error().value());
+    TEST_ASSERT_TRUE(all_too_long.empty());
 }
 
 TEST_CASE("partition try_find by label", "[idfxx][partition]") {
