@@ -105,6 +105,42 @@ public:
      */
     [[nodiscard]] lora_packet_params packet_params() const noexcept { return _packet_params; }
 
+    /**
+     * @brief Returns the RF carrier frequency that was last set.
+     *
+     * @return The frequency, or `std::nullopt` if this object has not set it.
+     */
+    [[nodiscard]] std::optional<quanta::frequency::hertz> frequency() const noexcept {
+        return _frequency;
+    }
+
+    /**
+     * @brief Returns the transmit output power in effect.
+     *
+     * A driver can lower the power that was set, if the chip does not allow it at
+     * the current frequency. The result is then the lower power.
+     *
+     * @return The output power, or `std::nullopt` if this object has not set it.
+     */
+    [[nodiscard]] std::optional<quanta::electro::dbm> output_power() const noexcept {
+        return do_output_power();
+    }
+
+    /**
+     * @brief Returns the output-power ramp-up time that was last set.
+     *
+     * @return The ramp-up time, or `std::nullopt` if this object has not set it.
+     */
+    [[nodiscard]] std::optional<ramp_time> output_ramp() const noexcept { return _ramp; }
+
+    /**
+     * @brief Returns the LoRa network that the sync word selects.
+     *
+     * @return The network, or `std::nullopt` if the driver does not know the sync
+     *         word, or if it is not the sync word of a standard network.
+     */
+    [[nodiscard]] std::optional<lora_network> network() const noexcept { return do_network(); }
+
     // =========================================================================
     // Link calculations
     // =========================================================================
@@ -113,8 +149,7 @@ public:
      * @brief Computes the time-on-air of a packet under the configured link parameters.
      *
      * Equivalent to the free function @ref idfxx::radio::time_on_air called
-     * with @ref modulation and @ref packet_params. The result therefore always
-     * matches the parameters that the radio is configured with.
+     * with @ref modulation and @ref packet_params.
      *
      * @param payload_length Number of payload bytes that the packet carries. A length
      *                       above @ref max_payload_length gives the air time that
@@ -147,7 +182,8 @@ public:
      * uses continuous receive.
      *
      * @param min_symbols Minimum preamble symbols that the radio must observe to
-     *                    detect a packet. Must be at least 1.
+     *                    detect a packet. Must be at least 1. Leave unset for 12 at
+     *                    SF5 and SF6, and 8 at other spreading factors.
      * @return The listen/sleep windows, or `std::nullopt` if duty-cycling
      *         cannot reliably detect packets.
      *
@@ -156,7 +192,7 @@ public:
      * @endcode
      */
     [[nodiscard]] std::optional<rx_duty_cycle>
-    rx_duty_cycle_for(uint16_t min_symbols = 8) const noexcept {
+    rx_duty_cycle_for(std::optional<uint16_t> min_symbols = std::nullopt) const noexcept {
         return idfxx::radio::rx_duty_cycle_for(
             _modulation, _packet_params, min_symbols, do_rx_duty_cycle_min_sleep()
         );
@@ -297,10 +333,13 @@ public:
      * returns whether activity was detected. Intended for listen-before-talk:
      * scan, then transmit only if the channel is clear.
      *
+     * Waits at most the time of 17 symbols at the configured modulation plus
+     * @ref scan_guard_window.
+     *
      * @return The scan result (whether activity was detected).
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error on failure, including `errc::timeout` if the
-     *         scan does not complete within @ref scan_guard_window.
+     *         scan does not complete in time.
      */
     [[nodiscard]] cad_info scan_channel() { return unwrap(try_scan_channel()); }
 
@@ -308,12 +347,13 @@ public:
      * @brief Returns whether LoRa activity is currently detected on the channel.
      *
      * A convenience form of @ref scan_channel for listen-before-talk: scan,
-     * then transmit only if the channel is clear.
+     * then transmit only if the channel is clear. It waits at most as long as
+     * @ref scan_channel.
      *
      * @return true if LoRa activity was detected on the channel.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error on failure, including `errc::timeout` if the
-     *         scan does not complete within @ref scan_guard_window.
+     *         scan does not complete in time.
      *
      * @code
      * if (radio.channel_busy()) {
@@ -436,12 +476,13 @@ public:
      * @brief Scans the channel for LoRa activity, blocking until the result is known.
      *
      * Equivalent to @ref try_start_channel_scan followed by a wait on the
-     * returned future. If the scan does not complete within
-     * @ref scan_guard_window the radio is returned to standby and
+     * returned future. The wait lasts at most the time of 17 symbols at the
+     * configured modulation plus @ref scan_guard_window. If the scan does not
+     * complete in that time, the radio is returned to standby and
      * `errc::timeout` is reported.
      *
      * @return The scan result, or an error.
-     * @retval timeout The scan did not complete within @ref scan_guard_window.
+     * @retval timeout The scan did not complete in time.
      * @retval invalid_state Another transmit, receive, or scan is already in progress.
      */
     [[nodiscard]] result<cad_info> try_scan_channel() {
@@ -449,17 +490,23 @@ public:
         if (!f) {
             return error(f.error());
         }
-        return _await(*f, scan_guard_window);
+        const auto scan_time = detail::symbols_duration(
+            _modulation, uint64_t{_max_scan_symbols} * 4, detail::rounding::up
+        );
+        return _await(
+            *f, idfxx::chrono::detail::timeout_milliseconds(scan_time + scan_guard_window)
+        );
     }
 
     /**
      * @brief Returns whether LoRa activity is currently detected on the channel.
      *
      * A convenience form of @ref try_scan_channel for listen-before-talk:
-     * scan, then transmit only if the channel is clear.
+     * scan, then transmit only if the channel is clear. It waits at most as
+     * long as @ref try_scan_channel.
      *
      * @return true if LoRa activity was detected on the channel, or an error.
-     * @retval timeout The scan did not complete within @ref scan_guard_window.
+     * @retval timeout The scan did not complete in time.
      * @retval invalid_state Another transmit, receive, or scan is already in progress.
      */
     [[nodiscard]] result<bool> try_channel_busy() {
@@ -486,7 +533,8 @@ public:
      * @param link Link configuration.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error on failure, including `errc::invalid_arg` if
-     *         `link.frequency` is zero.
+     *         `link.frequency` is zero, and `errc::invalid_state` while an
+     *         operation or a listen is in progress.
      *
      * @code
      * radio.configure({
@@ -500,9 +548,11 @@ public:
 
     /**
      * @brief Sets the RF carrier frequency.
-     * @param hz Carrier frequency.
+     * @param hz Carrier frequency. The valid range depends on the chip variant.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
-     * @throws std::system_error on failure.
+     * @throws std::system_error on failure, including `errc::invalid_arg` if
+     *         @p hz is outside the chip variant's supported range, and
+     *         `errc::invalid_state` while an operation or a listen is in progress.
      */
     void set_frequency(quanta::frequency::hertz hz) { unwrap(try_set_frequency(hz)); }
 
@@ -513,7 +563,8 @@ public:
      *              their supported range.
      * @param ramp  Output-power ramp-up time (driver maps to nearest supported value).
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
-     * @throws std::system_error on failure.
+     * @throws std::system_error on failure, including `errc::invalid_state` while an operation
+     *         or a listen is in progress.
      */
     void set_output_power(quanta::electro::dbm power, ramp_time ramp = ramp_time::us_200) {
         unwrap(try_set_output_power(power, ramp));
@@ -521,9 +572,11 @@ public:
 
     /**
      * @brief Configures the LoRa modulation parameters.
-     * @param mod Spreading factor, bandwidth, coding rate.
+     * @param mod Spreading factor, bandwidth, coding rate and low-data-rate
+     *            optimization.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
-     * @throws std::system_error on failure.
+     * @throws std::system_error on failure, including `errc::invalid_state` while an operation
+     *         or a listen is in progress.
      */
     void set_modulation(lora_modulation mod) { unwrap(try_set_modulation(mod)); }
 
@@ -531,7 +584,8 @@ public:
      * @brief Configures the LoRa packet framing.
      * @param params Preamble, header type, CRC, IQ inversion, etc.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
-     * @throws std::system_error on failure.
+     * @throws std::system_error on failure, including `errc::invalid_state` while an operation
+     *         or a listen is in progress.
      */
     void set_packet_params(lora_packet_params params) { unwrap(try_set_packet_params(params)); }
 
@@ -545,7 +599,8 @@ public:
      *
      * @param network Network whose sync word to use.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
-     * @throws std::system_error on failure.
+     * @throws std::system_error on failure, including `errc::invalid_state` while an operation
+     *         or a listen is in progress.
      */
     void set_sync_word(lora_network network) { unwrap(try_set_sync_word(network)); }
 #endif
@@ -562,6 +617,7 @@ public:
      * @return Success, or the first setter's error.
      * @retval invalid_arg `link.frequency` is zero, or a field is
      *         outside the driver's supported range.
+     * @retval invalid_state An operation or a listen is in progress. Call @ref try_standby first.
      */
     [[nodiscard]] result<void> try_configure(const lora_link& link) {
         if (link.frequency->count() == 0) {
@@ -584,11 +640,17 @@ public:
 
     /**
      * @brief Sets the RF carrier frequency.
-     * @param hz Carrier frequency.
+     * @param hz Carrier frequency. The valid range depends on the chip variant.
      * @return Success, or an error.
+     * @retval invalid_arg @p hz is outside the chip variant's supported range.
+     * @retval invalid_state An operation or a listen is in progress. Call @ref try_standby first.
      */
     [[nodiscard]] result<void> try_set_frequency(quanta::frequency::hertz hz) {
-        return do_set_frequency(hz);
+        if (auto r = do_set_frequency(hz); !r) {
+            return r;
+        }
+        _frequency = hz;
+        return {};
     }
 
     /**
@@ -597,16 +659,23 @@ public:
      * @param ramp  Output-power ramp-up time.
      * @return Success, or an error.
      * @retval invalid_arg The requested power is outside the chip variant's supported range.
+     * @retval invalid_state An operation or a listen is in progress. Call @ref try_standby first.
      */
     [[nodiscard]] result<void>
     try_set_output_power(quanta::electro::dbm power, ramp_time ramp = ramp_time::us_200) {
-        return do_set_output_power(power, ramp);
+        if (auto r = do_set_output_power(power, ramp); !r) {
+            return r;
+        }
+        _ramp = ramp;
+        return {};
     }
 
     /**
      * @brief Configures the LoRa modulation parameters.
-     * @param mod Spreading factor, bandwidth, coding rate.
+     * @param mod Spreading factor, bandwidth, coding rate and low-data-rate
+     *            optimization.
      * @return Success, or an error.
+     * @retval invalid_state An operation or a listen is in progress. Call @ref try_standby first.
      */
     [[nodiscard]] result<void> try_set_modulation(lora_modulation mod) {
         if (auto r = do_set_modulation(mod); !r) {
@@ -620,6 +689,7 @@ public:
      * @brief Configures the LoRa packet framing.
      * @param params Preamble, header type, CRC, IQ inversion, etc.
      * @return Success, or an error.
+     * @retval invalid_state An operation or a listen is in progress. Call @ref try_standby first.
      */
     [[nodiscard]] result<void> try_set_packet_params(lora_packet_params params) {
         if (auto r = do_set_packet_params(params); !r) {
@@ -638,6 +708,7 @@ public:
      *
      * @param network Network whose sync word to use.
      * @return Success, or an error.
+     * @retval invalid_state An operation or a listen is in progress. Call @ref try_standby first.
      */
     [[nodiscard]] result<void> try_set_sync_word(lora_network network) {
         return do_set_sync_word(network);
@@ -755,7 +826,9 @@ public:
      * @return Information about the received packet (its length is the number of bytes written
      *         to the start of @p buffer), or an error.
      * @retval timeout No packet arrived within the timeout.
-     * @retval invalid_crc The received packet failed its CRC check.
+     * @retval invalid_crc The received packet, or its header, failed its CRC check.
+     * @retval fail The packet could not be read from the chip. The error can also be the
+     *         driver's bus error.
      * @retval invalid_size The packet was larger than @p buffer. Nothing was
      *         written and the packet is discarded.
      * @retval invalid_state Another transmit, receive, or scan is already in progress.
@@ -903,7 +976,9 @@ public:
      * It then copies the payload into @p buffer, completes the returned future
      * with the packet's @ref rx_info, and returns to standby. The future
      * completes with an error in these cases:
-     * - `errc::invalid_crc` if the packet failed its CRC check.
+     * - `errc::invalid_crc` if the packet, or its header, failed its CRC check.
+     * - `errc::fail`, or the driver's bus error, if the packet could not be read from
+     *   the chip.
      * - `errc::invalid_size` if the packet was larger than @p buffer. Nothing
      *   is written and the packet is discarded. Size the buffer for the
      *   largest packet expected (at most @ref max_payload_length bytes).
@@ -979,7 +1054,7 @@ public:
 
     /**
      * @brief Returns detailed status for the most recent packet.
-     * @return Packet status (RSSI, SNR, signal RSSI).
+     * @return Packet status (RSSI and SNR).
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error on failure.
      */
@@ -987,6 +1062,10 @@ public:
 
     /**
      * @brief Returns the instantaneous RSSI on the configured channel.
+     *
+     * The value is meaningful only while the radio receives. The call can wake a
+     * sleeping chip. The chip is then in standby.
+     *
      * @return The RSSI.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error on failure.
@@ -1052,6 +1131,10 @@ public:
 
     /**
      * @brief Returns the instantaneous RSSI on the configured channel.
+     *
+     * The value is meaningful only while the radio receives. The call can wake a
+     * sleeping chip. The chip is then in standby.
+     *
      * @return The RSSI, or an error.
      */
     [[nodiscard]] result<quanta::electro::centi_dbm> try_current_rssi() {
@@ -1091,10 +1174,11 @@ public:
     /// time-on-air itself.
     static constexpr std::chrono::milliseconds transmit_timeout_margin{250};
 
-    /// Guard window for the blocking @ref scan_channel. Channel-activity
-    /// detection completes within a few symbol times even at the slowest
-    /// modulation, so @ref scan_channel has no timeout parameter. It waits at
-    /// most this long, then cancels the scan and reports `errc::timeout`.
+    /// Margin that the blocking @ref scan_channel and @ref channel_busy add to
+    /// the time of the longest channel scan, which is 17 symbols at the
+    /// configured modulation. They wait at most for the sum, then cancel the scan
+    /// and report `errc::timeout`. The margin covers the start of the scan and
+    /// scheduling latency.
     static constexpr std::chrono::milliseconds scan_guard_window{1000};
 
 protected:
@@ -1137,7 +1221,15 @@ protected:
     /// operation is canceled (standby, sleep, or driver teardown).
     [[nodiscard]] virtual result<idfxx::future<cad_info>> do_start_channel_scan() = 0;
 
-    /// Hook for @ref try_set_frequency.
+    /// Hook for @ref output_power. Report the power that the chip uses, or
+    /// `std::nullopt` if the driver has not set it.
+    [[nodiscard]] virtual std::optional<quanta::electro::dbm> do_output_power() const noexcept = 0;
+    /// Hook for @ref network. Report `std::nullopt` if the driver does not know the
+    /// sync word, or if it selects no standard network.
+    [[nodiscard]] virtual std::optional<lora_network> do_network() const noexcept = 0;
+
+    /// Hook for @ref try_set_frequency. This and the other setters report
+    /// `errc::invalid_state` while an operation or a listen is in progress.
     [[nodiscard]] virtual result<void> do_set_frequency(quanta::frequency::hertz hz) = 0;
     /// Hook for @ref try_set_output_power.
     [[nodiscard]] virtual result<void>
@@ -1162,7 +1254,8 @@ protected:
     /// (standby, sleep, or driver teardown). On CRC failure it completes with
     /// `errc::invalid_crc`. If the packet is larger than the buffer, it
     /// completes with `errc::invalid_size`. Never truncate. The buffer must
-    /// never be written after the future completes. Set
+    /// never be written after the future completes. Never complete with
+    /// `errc::timeout`, which means that the operation is still pending. Set
     /// @ref rx_info::received_at as its documentation describes.
     [[nodiscard]] virtual result<idfxx::future<rx_info>> do_start_receive(byte_span buffer) = 0;
     /// Hook for @ref try_read_received. Must pop the oldest queued packet.
@@ -1201,11 +1294,19 @@ protected:
     }
 
 private:
+    // Longest channel scan, in symbols. A scan listens for at most 16 symbols.
+    // The chip then processes the result for about half a symbol.
+    static constexpr uint32_t _max_scan_symbols = 17;
+
     // Link parameters applied by the last successful try_set_modulation /
     // try_set_packet_params. modulation()/packet_params() return them, and
     // the time_on_air/rx_duty_cycle_for members use them.
     lora_modulation _modulation{};
     lora_packet_params _packet_params{};
+
+    // Applied by the last successful try_set_frequency / try_set_output_power.
+    std::optional<quanta::frequency::hertz> _frequency;
+    std::optional<ramp_time> _ramp;
 
     // Common final step of the blocking methods (try_transmit / try_receive /
     // try_scan_channel). It waits for the operation's future. If the

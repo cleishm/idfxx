@@ -2,6 +2,8 @@
 
 Abstract LoRa radio transceiver interface and shared types.
 
+📚 **[Full API Documentation](https://cleishm.github.io/idfxx/group__idfxx__radio.html)**
+
 ## Features
 
 - Abstract `idfxx::radio::lora_transceiver` base class. Drivers for any LoRa chip (such as SX126x,
@@ -11,6 +13,8 @@ Abstract LoRa radio transceiver interface and shared types.
   `set_packet_params`.
 - Semantic LoRa types (spreading factor, bandwidth, coding rate, ramp time, packet parameters) that
   map to each chip's own register encoding.
+- Automatic low-data-rate optimization, selected from the spreading factor and the bandwidth, with
+  an explicit setting for a peer that differs.
 - Chip-agnostic event base for `tx_done`, `rx_done`, `crc_error`, `cad_done`, and
   `preamble_detected`.
 - Three coordinated API styles for every concrete driver: blocking calls, future-based one-shot
@@ -20,8 +24,12 @@ Abstract LoRa radio transceiver interface and shared types.
   an event loop.
 - Low-power operation: duty-cycled listening (`start_listening(rx, sleep)`) and channel-activity
   detection (`scan_channel` / `start_channel_scan`) for listen-before-talk.
+- Reception progress (`reception_state`): the application can check whether a packet is arriving
+  before it changes the mode of the radio.
+- Time of reception (`rx_info::received_at`): the time at which a packet ended, on
+  `std::chrono::steady_clock`.
 - `constexpr` `time_on_air` helper (`<idfxx/radio/airtime>`) for sizing timeouts and scheduling
-  without accessing hardware.
+  without accessing hardware. The result is exact for every spreading factor, SF5 to SF12.
 - `constexpr` `rx_duty_cycle_for` helper (`<idfxx/radio/duty_cycle>`) that computes listen/sleep
   windows that are guaranteed to detect packets for a given modulation and sender preamble length,
   with automatic fallback to continuous receive.
@@ -32,6 +40,7 @@ Abstract LoRa radio transceiver interface and shared types.
 - C++23 compiler
 - `idfxx_core` (error handling)
 - `idfxx_event` (event loop and event base)
+- `quanta` (typed frequency, power and signal quantities)
 
 ## Installation
 
@@ -53,11 +62,19 @@ instead. The driver depends on `idfxx_radio`, so `idfxx_radio` is added automati
 ## Usage
 
 `idfxx_radio` defines no concrete radio. It is an interface. Application code that communicates with
-*any* LoRa radio receives an `idfxx::radio::lora_transceiver&`:
+*any* LoRa radio receives an `idfxx::radio::lora_transceiver&`.
+
+Construct a concrete driver (e.g. `idfxx::radio::sx126x`) and pass it where a `lora_transceiver&` is
+expected. See `idfxx_radio_sx126x` for a working example.
+
+### Basic Example
+
+If `CONFIG_COMPILER_CXX_EXCEPTIONS` is enabled:
 
 ```cpp
 #include <idfxx/radio/lora_transceiver>
-#include <idfxx/radio/events>
+
+#include <array>
 
 void send_one(idfxx::radio::lora_transceiver& radio) {
     radio.set_modulation({
@@ -71,8 +88,29 @@ void send_one(idfxx::radio::lora_transceiver& radio) {
 }
 ```
 
-Construct a concrete driver (e.g. `idfxx::radio::sx126x`) and pass it where a `lora_transceiver&` is
-expected. See `idfxx_radio_sx126x` for a working example.
+### Result-based API
+
+If `CONFIG_COMPILER_CXX_EXCEPTIONS` is *not* enabled, the result-based API must be used:
+
+```cpp
+#include <idfxx/radio/lora_transceiver>
+
+#include <array>
+
+idfxx::result<void> send_one(idfxx::radio::lora_transceiver& radio) {
+    auto configured = radio.try_set_modulation({
+        .sf = idfxx::radio::spreading_factor::sf9,
+        .bw = idfxx::radio::bandwidth::bw_125,
+        .cr = idfxx::radio::coding_rate::cr_4_5,
+    });
+    if (!configured) {
+        return configured;
+    }
+
+    std::array<uint8_t, 4> payload = {'p', 'i', 'n', 'g'};
+    return radio.try_transmit(payload);  // timeout computed from the packet's air-time
+}
+```
 
 ### Future-based async operations
 
@@ -134,11 +172,14 @@ configuration.
 
 **Configuration:** `configure(lora_link)` applies the frequency, output power, modulation, packet
 framing, and network in one call. `set_frequency`, `set_output_power`, `set_modulation`,
-`set_packet_params`, and `set_sync_word` change them individually. `modulation()` /
-`packet_params()` read back the configured link parameters.
+`set_packet_params`, and `set_sync_word` change them individually. They fail with
+`errc::invalid_state` while an operation or a listen is in progress, so call `standby()` first.
+`frequency()`, `output_power()`, `output_ramp()`, `modulation()`, `packet_params()` and `network()`
+return the settings.
 
 **Data path (blocking):** `transmit(data)` (timeout computed from the packet's air-time),
-`transmit(data, timeout)`, `receive(buffer, timeout)`, `scan_channel()`, `channel_busy()`.
+`transmit(data, timeout)`, `receive(buffer, timeout)`, `scan_channel()`, `channel_busy()`. The scans
+wait at most the time of 17 symbols at the configured modulation plus `scan_guard_window`.
 
 **Data path (async, future-based):** `start_transmit(data)` → `idfxx::future<void>`,
 `start_receive(buffer)` (single-shot) → `idfxx::future<rx_info>`, `start_channel_scan()` →
@@ -182,6 +223,7 @@ wrappers guarded by `CONFIG_COMPILER_CXX_EXCEPTIONS`.
 - `chip_mode` — `sleep`, `stdby`, `tx`, `rx`, `cad`.
 - `reception` — `none`, `preamble`, `header`.
 - `lora_modulation`, `lora_packet_params` — packet/modulation config structs.
+  `lora_modulation::is_low_data_rate_optimized()` returns the low-data-rate optimization in effect.
 - `rx_duty_cycle` — listen/sleep windows for duty-cycled receive.
 - `rx_info`, `cad_info`, `packet_status` — result payloads.
 
@@ -216,6 +258,12 @@ object is undefined behavior.
   packet. Transmit buffers are staged before `start_transmit` returns and need not outlive the call.
 - Dropping a future before its operation completes is safe: the operation continues, and its
   completion is still observable through events when an event loop is configured.
+- `lora_modulation::low_data_rate_optimize` is automatic by default: it is on when a symbol takes
+  16.38 ms or longer. Both ends of a link must use the same setting. Set it to `true` or `false`
+  when the other end does not use the setting that the automatic one selects.
+- SF5 and SF6 need a preamble of at least 12 symbols. The default `preamble_length` is 8. By
+  default, `rx_duty_cycle_for` makes the radio observe 12 symbols at SF5 and SF6, and 8 at other
+  spreading factors.
 - `rx_info::received_at` is the time at which the packet ended, on `std::chrono::steady_clock`. The
   driver records it in its interrupt handler, so it does not include the delays of the driver's task
   or of the event loop. Use it instead of `steady_clock::now()` in an `rx_done` handler when the

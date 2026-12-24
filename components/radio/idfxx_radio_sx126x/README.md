@@ -20,8 +20,12 @@ Semtech SX126x family LoRa radio driver — SX1261, SX1262, and SX1268.
 - Low-power operation: duty-cycled listening (`start_listening(rx, sleep)`) and channel-activity
   detection for listen-before-talk.
 - Optional TCXO control via DIO3, DIO2-as-RF-switch or external `rxen`/`txen` RF-switch GPIOs,
-  configurable regulator (LDO / DC-DC), warm-start sleep, and CAD with user-tunable detection
-  thresholds.
+  configurable regulator (LDO / DC-DC), and CAD thresholds that follow the modulation or that you
+  set.
+- Wake-on-radio: a listen that continues while the host sleeps and leaves the packet in the chip
+  (`leave_pending`), and a warm start that attaches to the chip after the wake.
+- Reception progress (`reception_state()`) and the time at which each packet ended
+  (`rx_info::received_at`).
 - Low-level opcode access (`write_command`, `read_command`, `write_register`, `read_register`,
   `write_buffer`, `read_buffer`) and direct access to the chip's IRQ register, for
   advanced/diagnostic use.
@@ -30,9 +34,12 @@ Semtech SX126x family LoRa radio driver — SX1261, SX1262, and SX1268.
 
 - ESP-IDF 5.5 or later
 - C++23 compiler
+- `idfxx_core`, `idfxx_event` and `idfxx_task`
 - `idfxx_radio` (provides the `radio::lora_transceiver` base class)
 - `idfxx_spi` (SPI master bus driver)
 - `idfxx_gpio` (BUSY / DIO1 / NRESET / CS pins)
+- `quanta` (frequency, power and voltage types)
+- An SPI bus with DMA, or with a maximum transfer size of at least 260 bytes
 
 ## Installation
 
@@ -57,8 +64,11 @@ Or add `idfxx_radio_sx126x` to the `REQUIRES` list in your component's `CMakeLis
 #include <idfxx/radio/sx126x>
 #include <idfxx/spi/master>
 
+using namespace quanta::electro_literals;
 using namespace quanta::frequency_literals;
 using namespace std::chrono_literals;
+
+idfxx::gpio::install_isr_service();  // once, before the driver is constructed
 
 idfxx::spi::master_bus bus(
     idfxx::spi::host_device::spi2,
@@ -114,6 +124,8 @@ and still posts its event when `config::loop` is set.
 ### Result-based API
 
 ```cpp
+if (auto r = idfxx::gpio::try_install_isr_service(); !r) { /* handle */ }
+
 auto bus = idfxx::spi::master_bus::make(
     idfxx::spi::host_device::spi2,
     idfxx::spi::dma_chan::ch_auto,
@@ -128,6 +140,16 @@ auto radio = idfxx::radio::sx126x::make(*bus, {
     .nreset  = idfxx::gpio_7,
 });
 if (!radio) { /* handle */ }
+
+auto configured = radio->try_configure({
+    .frequency = 915_MHz,
+    .output_power = 14_dBm,
+    .modulation = {.sf = idfxx::radio::spreading_factor::sf9},
+});
+if (!configured) { /* handle */ }
+
+std::array<uint8_t, 5> payload = {'h', 'e', 'l', 'l', 'o'};
+if (auto sent = radio->try_transmit(payload); !sent) { /* handle */ }
 ```
 
 ### Event-loop receive
@@ -196,17 +218,18 @@ tracks, and it sends nothing to the chip. A frame that reaches the chip in a sle
 valid reply, and the driver discards such a reply. The chip gives no signal when a detected preamble
 is noise and no packet follows:
 - The driver times a detected preamble from the first read that finds it: at a DIO1 edge, at the
-  worker poll (once a second), or in a `reception_state()` call. The state returns to `none` when
-  no header follows within the time of the longest preamble, the 4.25 symbols of sync word and
-  start of frame, the 8 symbols of the header and 2 more symbols. With a fixed-length header, the
-  time is that of the whole packet and 2 more symbols. The state changes at the first read of the
-  chip after that time. A `reception_state()` call that finds the chip busy returns the state that
-  the driver tracks.
+  worker poll (once a second), or in a `reception_state()` call. The state returns to `none` when no
+  header follows within the time of the longest preamble, the sync word and start of frame (6.25
+  symbols at SF5 and SF6, 4.25 at others), the 8 symbols of the header and 2 more symbols. With a
+  fixed-length header, the time is that of the whole packet and 2 more symbols. The state changes at
+  the first read of the chip after that time. A `reception_state()` call that finds the chip busy
+  returns the state that the driver tracks.
 - The longest preamble is the preamble length of the packet params, or `config::longest_preamble`
   if that is longer. The chip receives a preamble that is longer than the preamble length of its
   packet params. Set `config::longest_preamble` when the node listens with a shorter preamble
   length than the packets that it receives.
-- The driver times a preamble only after `set_modulation`. Before then, in continuous receive, the
+- After a warm start, the driver times a preamble only after `set_modulation`. Before then, in
+  continuous receive, the
   state stays at `preamble` until the next packet ends or the radio starts a new receive.
 - In a duty-cycled listen, the chip goes back to sleep when its listen timer ends. The state
   returns to `none` at the next worker poll (once a second) that finds the chip asleep.
@@ -214,16 +237,25 @@ is noise and no packet follows:
 **SX126x-specific API:**
 - `standby(standby_clock::xosc)` — standby with the crystal oscillator running (faster TX/RX
   transitions than the inherited RC-oscillator `standby()`).
-- `sleep(sleep_mode::cold)` — lowest-power sleep. It loses the frequency, output power, modulation,
-  packet parameters, sync word and CAD parameters, so set them again afterward, for example with
-  `configure()`. The inherited `sleep()` performs a warm sleep, which keeps them.
+- `sleep(sleep_mode::cold)` — lowest-power sleep. The chip loses its configuration, and the driver
+  restores all its settings on the next use. That call takes a few ms longer. Values that you wrote
+  with `write_register` or `write_command` are lost. The inherited `sleep()` performs a warm sleep,
+  in which the chip keeps its configuration.
 - `start_listening(cycle, sx126x::leave_pending)` — duty-cycled listen for a host that is about to
   sleep. The driver leaves a received packet in the chip, with DIO1 high, for `adopt_pending()`.
+  `cycle` can be the result of `rx_duty_cycle_for()`.
+- `start_listening(sx126x::leave_pending)` — the same without sleep windows, for a preamble that is
+  too short for a duty-cycled listen. The radio stops after its first packet. A packet with a
+  corrupt header also raises DIO1, because it can stop the radio.
 - `adopt_pending()` — move a packet that the chip received while no driver serviced it into the
   receive FIFO.
-- `set_cad_params(p)` — tune CAD detection thresholds.
+- `set_cad_params(p)` / `current_cad_params()` — number of symbols and detection thresholds of a
+  channel scan. By default, a scan takes 2 symbols, and the thresholds follow the modulation. After
+  a warm start, the chip keeps the values that it has until you set them.
 - `set_sync_word(uint16_t)` — raw sync-word register value for non-standard networks (the inherited
-  overload selects `lora_network` semantically).
+  overload selects `lora_network` semantically). `sync_word()` returns the value.
+- `device_error`, `device_errors()`, `clear_device_errors()` — oscillator, calibration and
+  power-amplifier errors that the chip has recorded. A cold start logs a warning if there are any.
 - `irq_flag`, `irq_status()`, `clear_irq_status(mask)` — direct access to the chip's IRQ register,
   for advanced/diagnostic use. The register holds every IRQ that the chip records, including IRQs
   that are not in `config::dio1_mask`.
@@ -251,7 +283,7 @@ is noise and no packet follows:
 | `clock_speed`          | `10 MHz`                         | Datasheet maximum is 16 MHz.                                                           |
 | `dio2_as_rf_switch`    | `true`                           | Matches most modules (Heltec, LilyGo, RAK).                                            |
 | `rxen`, `txen`         | `gpio::nc()`                     | Optional external RF-switch control pins, driven to match TX / RX / idle and held through deep sleep. `nc()` if unused. |
-| `tcxo`                 | `std::nullopt`                   | When set, DIO3 powers the TCXO (default 1.7 V, 5 ms startup) and the chip is calibrated. |
+| `tcxo`                 | `std::nullopt`                   | When set, DIO3 powers the TCXO (1.6 to 3.3 V, default 1.7 V, 5 ms startup) and the chip is calibrated. |
 | `regulator`            | `regulator::ldo`                 | Universal safe choice. DC-DC requires board support.                                   |
 | `rx_boost`             | `false`                          | Boosted-RX gain: better sensitivity, but higher receive current.                       |
 | `busy_timeout`         | `100 ms`                         | Chip worst-case post-sleep wake is ~3.5 ms.                                            |
@@ -267,15 +299,21 @@ is noise and no packet follows:
 
 Uses `idfxx::result<T>` / `idfxx::errc` from `idfxx_core`:
 
-- `errc::timeout` — BUSY did not go low in time, or a blocking call timed out.
+- `errc::timeout` — BUSY did not go low in time, or a blocking call timed out. A status call or a
+  register access also fails with this error in a sleep window of a duty-cycled listen that is
+  longer than `config::busy_timeout`.
 - `errc::invalid_arg` — the frequency or output power is outside the variant's supported range, a
   listen window is shorter than 16 µs, a sleep window is shorter than 1016 µs plus the TCXO start-up
-  time, a configuration value is out of range, a low-level opcode frame is too long, or a buffer
-  access is larger than the chip's 256-byte data buffer.
-- `errc::invalid_state` — operation called in an incompatible state.
+  time, a configuration value is out of range, the SPI bus cannot transfer 260 bytes, a low-level
+  opcode frame is too long, or a buffer access is larger than the chip's 256-byte data buffer.
+- `errc::invalid_state` — operation called in an incompatible state. For example, a setter was
+  called during a transmit, a receive, a channel scan or a listen, or the GPIO ISR service is not
+  installed.
 - `errc::not_found` — no chip answered on the SPI bus (cold-start construction or `probe()`), or
   `read_received` found no packet queued.
-- `errc::invalid_crc` — received packet failed its CRC check.
+- `errc::fail` — a received packet could not be read from the chip, and is lost.
+- `errc::invalid_crc` — received packet failed its CRC check, or an error in its header ended the
+  receive.
 - `errc::invalid_size` — received packet was larger than the buffer supplied to
   `receive`/`start_receive`/`read_received`. It is discarded, not truncated.
 - `std::errc::operation_canceled` — the future's operation was canceled by `standby()`/`sleep()`
@@ -286,13 +324,15 @@ Uses `idfxx::result<T>` / `idfxx::errc` from `idfxx_core`:
 - **GPIO ISR service must already be installed** before constructing the driver. Call
   `idfxx::gpio::install_isr_service()` once at startup. If you install it with `intr_flag::iram`,
   enable `CONFIG_GPIO_CTRL_FUNC_IN_IRAM` so that the driver's interrupt handler stays IRAM-safe.
+- **Call `standby()` before you change a setting.** The chip takes its settings in standby. The
+  setters fail with `errc::invalid_state` during a transmit, a receive, a channel scan or a listen.
 - **SX1261 at +15 dBm**: the chip allows this power only above 400 MHz. At lower frequencies,
   `set_output_power` rejects it, and `set_frequency` lowers a power of +15 dBm to +14 dBm.
 - The constructor performs these steps:
   1. It pulses NRESET and waits for BUSY low.
   2. When `config::tcxo` is set, it runs a full chip calibration.
-  3. It applies a default LoRa configuration: the variant's `SetPaConfig` table, then buffer base
-     0/0 and sync word `0x3444`.
+  3. It applies a default LoRa configuration: the variant's `SetPaConfig` table, buffer base 0/0,
+     `lora_modulation{}`, `lora_packet_params{}` and sync word `0x3444`.
   4. It writes the sync-word register and reads it back, to confirm that a chip is actually
      answering. Without this check, bring-up can succeed with nothing attached if the BUSY line is
      floating.
@@ -328,8 +368,8 @@ Uses `idfxx::result<T>` / `idfxx::errc` from `idfxx_core`:
     packet.
   - `adopt_pending()` moved the packet into the receive FIFO. The packet can be from before the
     current boot.
-  - No `set_modulation` call has succeeded on this driver, for example after a warm start. The
-    driver uses the modulation to tell one packet from the next.
+  - No `set_modulation` call has succeeded after a warm start. The driver uses the modulation to
+    tell one packet from the next.
   - The time between the edge and the worker's read of the packet is longer than the shortest time
     on air of a packet of that length. A later packet could then have ended while `rx_done` was
     still set, and that packet raised no edge.
@@ -346,7 +386,8 @@ Uses `idfxx::result<T>` / `idfxx::errc` from `idfxx_core`:
   2. Start the listen with `start_listening(cycle, sx126x::leave_pending)`. From this call on, the
      driver leaves a received packet in the chip, with DIO1 high. Without `leave_pending`, the
      driver reads a packet that arrives before the deep sleep. The chip then stops listening, and
-     DIO1 does not wake the host.
+     DIO1 does not wake the host. If the call fails, do not put the host in deep sleep:
+     `adopt_pending()` cannot tell a chip in sleep mode from a chip that listens.
   3. Call `read_received` until it reports `errc::not_found`, because a deep sleep loses the receive
      FIFO. Then do any last work and put the host in deep sleep. Destroy the driver first: with
      `leave_pending`, the destructor leaves the chip listening and holds the CS pin high, so that it
@@ -357,19 +398,23 @@ Uses `idfxx::result<T>` / `idfxx::errc` from `idfxx_core`:
   5. Call `adopt_pending()`. It moves the packet that the chip received while the host slept into
      the receive FIFO, where `read_received` returns it. If it finds no packet, the chip still
      listens: destroy the driver and put the host in deep sleep again. If it fails with
-     `errc::invalid_crc`, the packet was corrupt. The listen has ended, as after a good packet.
-  6. Call `standby()` before reconfiguring or transmitting. Call it after `adopt_pending`, because
-     standby clears latched IRQs.
+     `errc::invalid_crc`, the packet or its header was corrupt. If it fails with `errc::fail`, the
+     packet could not be read. In both cases the listen has ended, as after a good packet.
+     A corrupt header can end a duty-cycled listen without raising DIO1, so also wake the host by a
+     timer from time to time.
+  6. Now you can change settings or transmit. The first such call ends a listen that is still in
+     progress. Call `standby()` only after `adopt_pending()`, because it discards a pending packet.
   7. After a packet, good or corrupt, or after `standby()`, the chip no longer listens. Before the
      next deep sleep, set the modulation and the packet params, and continue from step 2.
 
-  During a `leave_pending` listen, only `rx_done` raises DIO1, whatever `config::dio1_mask` holds. As
-  a result, the host wakes once per completed packet, and not for a preamble or a header error. The
-  chip still records the preamble IRQ, so `reception_state()` reports a packet that is arriving while
-  the host is awake.
+  During a duty-cycled `leave_pending` listen, only `rx_done` raises DIO1, whatever
+  `config::dio1_mask` holds. As a result, the host wakes once per completed packet, and not for a
+  preamble or a header error. The chip still records the preamble IRQ, so `reception_state()`
+  reports a packet that is arriving while the host is awake.
 
   A warm-started driver reads no packet and posts no events until `adopt_pending()` finds a packet,
-  or until the application starts an operation or calls `standby()` or `sleep()`.
+  or until the application changes a setting, starts an operation, or calls `standby()` or
+  `sleep()`.
 
   A warm-started driver does not know whether the chip is listening, so `reception_state()` reports
   `reception::none` until the driver starts a receive. It also does not know the modulation and the

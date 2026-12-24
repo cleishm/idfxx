@@ -133,13 +133,18 @@ extern "C" void app_main() {
         uint32_t counter = 0;
 
         // ---- Election: listen briefly. The board that hears no peer is the
-        // initiator and sends seq=0. Returns false if the receive failed.
+        // initiator and sends seq=0. A corrupt packet comes from a peer that is
+        // already sending, so listen again. Returns false if the receive failed.
         auto elect = [&] {
             initiator = false;
             counter = 0;
             const auto listen = election_listen_time();
             logger.info("listening {}ms for a peer", listen.count());
             auto r = radio.try_receive(rx_buf, listen);
+            while (!r && r.error() == idfxx::errc::invalid_crc) {
+                logger.warn("election rx: corrupt packet");
+                r = radio.try_receive(rx_buf, listen);
+            }
             if (!r && r.error() == idfxx::errc::timeout) {
                 logger.info("no peer heard — we are the initiator");
                 initiator = true;

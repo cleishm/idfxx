@@ -31,6 +31,18 @@ namespace idfxx::radio {
 /// time (e.g. the TCXO delay on SX126x).
 inline constexpr std::chrono::microseconds default_min_rx_sleep{1016};
 
+/// @cond INTERNAL
+namespace detail {
+
+/// Preamble symbols that a radio must observe to detect a packet reliably. SF5
+/// and SF6 have shorter symbols and need more of them (SX1261/2 DS §6.1.1).
+[[nodiscard]] constexpr uint16_t default_min_symbols(spreading_factor sf) noexcept {
+    return is_sf5_or_sf6(sf) ? 12 : 8;
+}
+
+} // namespace detail
+/// @endcond
+
 /**
  * @brief Computes duty-cycle receive windows that cannot miss a packet.
  *
@@ -62,8 +74,9 @@ inline constexpr std::chrono::microseconds default_min_rx_sleep{1016};
  * @param mod             Modulation parameters.
  * @param pkt             Packet parameters that senders on this link use.
  * @param min_symbols     Minimum preamble symbols that the radio must observe
- *                        to detect a packet. Must be at least 1. Increase it
- *                        for more margin. Listen windows are then longer.
+ *                        to detect a packet. Must be at least 1. SF5 and SF6
+ *                        need at least 12. Increase it for more margin. Listen
+ *                        windows are then longer.
  * @param min_sleep       Shortest sleep window worth duty-cycling for, in any
  *                        duration unit (rounded up to whole microseconds).
  *                        Below this, the radio spends the window transitioning
@@ -91,17 +104,18 @@ template<
 [[nodiscard]] constexpr std::optional<rx_duty_cycle> rx_duty_cycle_for(
     const lora_modulation& mod,
     const lora_packet_params& pkt,
-    uint16_t min_symbols = 8,
+    std::optional<uint16_t> min_symbols = std::nullopt,
     const std::chrono::duration<Rep, Period>& min_sleep = default_min_rx_sleep
 ) noexcept {
-    if (min_symbols == 0 || 2 * static_cast<uint32_t>(min_symbols) >= pkt.preamble_length) {
+    const uint32_t symbols = min_symbols.value_or(detail::default_min_symbols(mod.sf));
+    if (symbols == 0 || 2 * symbols >= pkt.preamble_length) {
         return std::nullopt;
     }
 
     // The sleep window rounds down (wake early) and the listen window rounds up
     // (listen longer).
     const auto sleep = detail::symbols_duration(
-        mod, uint64_t{pkt.preamble_length} * 4 - uint64_t{min_symbols} * 8, detail::rounding::down
+        mod, uint64_t{pkt.preamble_length} * 4 - uint64_t{symbols} * 8, detail::rounding::down
     );
     if (sleep < std::chrono::ceil<std::chrono::microseconds>(min_sleep)) {
         return std::nullopt;
@@ -127,7 +141,8 @@ template<
  * @param sender_preamble Preamble length, in symbols, that senders on this
  *                        link use (`lora_packet_params::preamble_length`).
  * @param min_symbols     Minimum preamble symbols that the radio must observe
- *                        to detect a packet. Must be at least 1.
+ *                        to detect a packet. Must be at least 1. SF5 and SF6
+ *                        need at least 12.
  * @param min_sleep       Shortest sleep window worth duty-cycling for, in any
  *                        duration unit (rounded up to whole microseconds).
  * @return The listen/sleep windows, or `std::nullopt` if duty-cycling cannot
@@ -139,7 +154,7 @@ template<
 [[nodiscard]] constexpr std::optional<rx_duty_cycle> rx_duty_cycle_for(
     const lora_modulation& mod,
     uint16_t sender_preamble,
-    uint16_t min_symbols = 8,
+    std::optional<uint16_t> min_symbols = std::nullopt,
     const std::chrono::duration<Rep, Period>& min_sleep = default_min_rx_sleep
 ) noexcept {
     return rx_duty_cycle_for(

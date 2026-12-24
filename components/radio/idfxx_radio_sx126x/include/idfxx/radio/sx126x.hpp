@@ -62,10 +62,32 @@ enum class sx126x_irq_flag : uint16_t {
     timeout = 1 << 9,
 };
 
+/**
+ * @headerfile <idfxx/radio/sx126x>
+ * @brief SX126x device-error bitfield.
+ *
+ * Each bit reports an oscillator, calibration or power-amplifier error (Semtech
+ * DS_SX1261-2_V2.2 §13.6.1, table 13-86). Accessible as `sx126x::device_error`
+ * after the class definition.
+ */
+enum class sx126x_device_error : uint16_t {
+    rc64k_calibration = 1 << 0, ///< The calibration of the 64 kHz RC oscillator failed.
+    rc13m_calibration = 1 << 1, ///< The calibration of the 13 MHz RC oscillator failed.
+    pll_calibration = 1 << 2,   ///< The calibration of the PLL failed.
+    adc_calibration = 1 << 3,   ///< The calibration of the ADC failed.
+    image_calibration = 1 << 4, ///< The calibration of the image rejection failed.
+    xosc_start = 1 << 5,        ///< The crystal oscillator or the TCXO did not start.
+    pll_lock = 1 << 6,          ///< The PLL did not lock.
+    pa_ramp = 1 << 8,           ///< The power amplifier did not ramp up.
+};
+
 } // namespace idfxx::radio
 
 template<>
 inline constexpr bool idfxx::enable_flags_operators<idfxx::radio::sx126x_irq_flag> = true;
+
+template<>
+inline constexpr bool idfxx::enable_flags_operators<idfxx::radio::sx126x_device_error> = true;
 
 namespace idfxx::radio {
 
@@ -110,6 +132,9 @@ public:
     /// IRQ-register bitfield enumeration. See @ref sx126x_irq_flag.
     using irq_flag = sx126x_irq_flag;
 
+    /// Device-error bitfield enumeration. See @ref sx126x_device_error.
+    using device_error = sx126x_device_error;
+
     /**
      * @headerfile <idfxx/radio/sx126x>
      * @brief SX126x family chip variant.
@@ -151,10 +176,10 @@ public:
      *
      * The chip-agnostic @ref lora_transceiver::sleep performs a warm sleep. The
      * SX126x-specific @ref sleep(sleep_mode) overload can request a cold
-     * sleep. A cold sleep loses all configuration. The driver writes its own
-     * defaults again when the application next uses the chip. The application
-     * must apply its settings again, for example with
-     * @ref lora_transceiver::configure.
+     * sleep. The chip loses its configuration in a cold sleep. The driver
+     * restores its settings when the application next uses the chip, so that
+     * call takes a few ms longer. Values that the application wrote with
+     * @ref write_register or @ref write_command are lost.
      *
      * After either sleep, the first call that sends a command to the chip wakes
      * it. A setter, a status call or a register access then leaves the chip in
@@ -162,7 +187,7 @@ public:
      */
     enum class sleep_mode : uint8_t {
         warm, ///< Retain register configuration for fast wake-up.
-        cold, ///< Lowest-power sleep. All configuration is lost.
+        cold, ///< Lowest-power sleep. The driver restores the settings on the next use.
     };
 
     /**
@@ -174,8 +199,13 @@ public:
      * uses the crystal oscillator.
      */
     struct tcxo_config {
-        quanta::electro::millivolts voltage{1700}; ///< TCXO supply voltage (1600–3300 mV).
-        std::chrono::microseconds startup{5'000};  ///< TCXO startup time before the chip uses it.
+        /// TCXO supply voltage, from 1600 mV to 3300 mV. @ref make fails with
+        /// idfxx::errc::invalid_arg for any other voltage. The chip supplies 1.6, 1.7, 1.8,
+        /// 2.2, 2.4, 2.7, 3.0 or 3.3 V. The driver selects the highest of these that is
+        /// not above this voltage.
+        quanta::electro::millivolts voltage{1700};
+        /// TCXO start-up time before the chip uses it.
+        std::chrono::microseconds startup{5'000};
 
         /**
          * @brief Compares two TCXO configurations for equality.
@@ -217,14 +247,21 @@ public:
      * @brief SX126x-specific channel-activity-detection parameters.
      *
      * @ref lora_transceiver::try_start_channel_scan and @ref lora_transceiver::try_scan_channel
-     * scan with driver defaults (`symbols = cad_symbols::sym_2`, `det_peak = 22`,
-     * `det_min = 10`). Use @ref try_set_cad_params or @ref set_cad_params to
-     * tune.
+     * scan with these parameters. Use @ref try_set_cad_params or @ref set_cad_params to
+     * change them.
      */
     struct cad_params {
-        cad_symbols symbols = cad_symbols::sym_2; ///< Number of symbols that CAD listens on.
-        uint8_t det_peak = 22;                    ///< Detector peak threshold.
-        uint8_t det_min = 10;                     ///< Detector minimum threshold.
+        /// Number of symbols that CAD listens on.
+        cad_symbols symbols = cad_symbols::sym_2;
+        /// Detector peak threshold. Leave unset for the value that Semtech recommends
+        /// for the spreading factor, the bandwidth and @ref symbols. That value
+        /// follows each change of the modulation. After a warm start, the chip keeps the
+        /// values that it has until the application sets these parameters. For bandwidths below 125
+        /// kHz, Semtech gives no values, and the driver uses the values for 125 kHz.
+        std::optional<uint8_t> det_peak = std::nullopt;
+        /// Detector minimum threshold. Leave unset for the value that Semtech
+        /// recommends (10).
+        std::optional<uint8_t> det_min = std::nullopt;
 
         /**
          * @brief Compares two CAD parameter sets for equality.
@@ -297,7 +334,8 @@ public:
         /// this mask.
         ///
         /// In a listen that is started with @ref leave_pending, only rx_done
-        /// raises DIO1, whatever this mask holds.
+        /// raises DIO1, whatever this mask holds. Without sleep windows,
+        /// header_err raises it too.
         std::optional<flags<sx126x_irq_flag>> dio1_mask = std::nullopt;
         /// Longest preamble, in symbols, of a packet that this node receives.
         /// Leave unset to use the preamble length of the packet params.
@@ -335,6 +373,8 @@ public:
         ///   the chip keeps listening, and the host can sleep again.
         /// - A start of a listen, receive, transmit or channel scan. A pending
         ///   packet then goes into the receive FIFO.
+        /// - A setter, such as @ref lora_transceiver::set_modulation. It ends the
+        ///   listen, and a pending packet goes into the receive FIFO.
         /// - @ref lora_transceiver::standby or @ref lora_transceiver::sleep.
         ///   Both discard a pending packet.
         ///
@@ -373,12 +413,14 @@ public:
      * @brief Constructs a new SX126x driver on the given SPI bus.
      *
      * Does not take ownership of @p bus. The caller must ensure the bus
-     * outlives this driver.
+     * outlives this driver. The bus must be able to transfer 260 bytes at once,
+     * so do not disable its DMA. Install the GPIO ISR service first, with
+     * @ref idfxx::gpio::install_isr_service.
      *
      * @param bus    Parent SPI master bus.
      * @param cfg    Driver configuration.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
-     * @throws std::system_error on failure.
+     * @throws std::system_error on failure, including the errors that @ref make lists.
      */
     [[nodiscard]] explicit sx126x(spi::master_bus& bus, config cfg);
 #endif
@@ -387,13 +429,19 @@ public:
      * @brief Creates a new SX126x driver on the given SPI bus.
      *
      * Does not take ownership of @p bus. The caller must ensure the bus
-     * outlives this driver.
+     * outlives this driver. The bus must be able to transfer 260 bytes at once,
+     * so do not disable its DMA. Install the GPIO ISR service first, with
+     * @ref idfxx::gpio::try_install_isr_service.
      *
      * @param bus    Parent SPI master bus.
      * @param cfg    Driver configuration.
      * @return The new driver, or an error.
-     * @retval invalid_arg A required pin (`cs`, `busy`, `dio1`) is not set, or a configuration
-     *         value is out of range, including `worker_stack_size` and `worker_core`.
+     * @retval invalid_arg A required pin (`cs`, `busy`, `dio1`) is not set, a configuration
+     *         value is out of range, including `tcxo`, `worker_stack_size` and `worker_core`,
+     *         or the bus cannot transfer 260 bytes at once.
+     * @retval invalid_state The GPIO ISR service is not installed.
+     * @retval not_found No chip answered on the bus. A warm start does not check this.
+     * @retval timeout The chip held BUSY high for longer than `busy_timeout`.
      */
     [[nodiscard]] static result<sx126x> make(spi::master_bus& bus, config cfg);
 
@@ -408,8 +456,27 @@ public:
     // Accessors
     // =========================================================================
 
-    /** @brief Returns the configured chip variant. */
+    /**
+     * @brief Returns the configured chip variant.
+     * @return The chip variant.
+     */
     [[nodiscard]] chip_variant variant() const noexcept;
+
+    /**
+     * @brief Returns the raw 16-bit LoRa sync word.
+     *
+     * @return The sync word, or `std::nullopt` after a warm start until the
+     *         application sets it.
+     */
+    [[nodiscard]] std::optional<uint16_t> sync_word() const noexcept;
+
+    /**
+     * @brief Returns the CAD detection parameters.
+     *
+     * @return The parameters as they were set, or the defaults (`cad_params{}`).
+     *         `std::nullopt` after a warm start until the application sets them.
+     */
+    [[nodiscard]] std::optional<cad_params> current_cad_params() const noexcept;
 
     /**
      * @brief Returns the underlying SPI device for advanced/diagnostic use.
@@ -452,9 +519,9 @@ public:
      * @brief Puts the radio in sleep mode with the selected retention.
      *
      * The inherited @ref lora_transceiver::sleep performs a warm sleep (configuration
-     * retained). Select @ref sleep_mode::cold for the lowest-power sleep, in
-     * which the application's settings are lost and must be applied again. Both
-     * modes stop any in-progress transmit, receive or channel scan.
+     * retained). Select @ref sleep_mode::cold for the lowest-power sleep, after
+     * which the driver restores the settings on the next use. Both modes stop
+     * any in-progress transmit, receive or channel scan.
      *
      * @param mode Configuration-retention mode.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
@@ -493,7 +560,9 @@ public:
      *
      * During this listen, only `rx_done` raises DIO1, whatever
      * `config::dio1_mask` holds. As a result, DIO1 rises only for a complete
-     * packet, which can have a CRC error.
+     * packet, which can have a CRC error. A packet with a corrupt header can end a
+     * duty-cycled listen without raising DIO1. Wake the host by a timer too, so
+     * that it can call @ref adopt_pending and listen again.
      *
      * @param cycle Listen/sleep windows for each cycle.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
@@ -512,6 +581,41 @@ public:
     void start_listening(rx_duty_cycle cycle, leave_pending_t) {
         unwrap(try_start_listening(cycle, leave_pending));
     }
+
+    /**
+     * @brief Starts a duty-cycled listen that leaves a received packet pending in the chip, or
+     *        a listen without sleep windows.
+     *
+     * Accepts the result of @ref lora_transceiver::rx_duty_cycle_for directly. When @p cycle
+     * holds windows, this call is the same as @ref start_listening(rx_duty_cycle, leave_pending_t).
+     * Otherwise it is the same as @ref start_listening(leave_pending_t).
+     *
+     * @param cycle Listen/sleep windows, or `std::nullopt` to listen without sleep windows.
+     * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
+     * @throws std::system_error on failure, as for the other two overloads.
+     *
+     * @code
+     * radio.start_listening(radio.rx_duty_cycle_for(), idfxx::radio::sx126x::leave_pending);
+     * @endcode
+     */
+    void start_listening(const std::optional<rx_duty_cycle>& cycle, leave_pending_t) {
+        unwrap(try_start_listening(cycle, leave_pending));
+    }
+
+    /**
+     * @brief Starts a listen without sleep windows that leaves a received packet pending in the
+     *        chip.
+     *
+     * The radio receives until its first packet, and then stops. A packet with a corrupt header
+     * also raises DIO1, because it can stop the radio. Everything else is as for
+     * @ref start_listening(rx_duty_cycle, leave_pending_t). Use this overload when the senders'
+     * preamble is too short for a duty-cycled listen. The radio then uses more power.
+     *
+     * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
+     * @throws std::system_error on failure, including `errc::invalid_state` when a transmit,
+     *         channel scan or single-shot receive is in progress.
+     */
+    void start_listening(leave_pending_t) { unwrap(try_start_listening(leave_pending)); }
 #endif
 
     /**
@@ -562,7 +666,9 @@ public:
      *
      * During this listen, only `rx_done` raises DIO1, whatever
      * `config::dio1_mask` holds. As a result, DIO1 rises only for a complete
-     * packet, which can have a CRC error.
+     * packet, which can have a CRC error. A packet with a corrupt header can end a
+     * duty-cycled listen without raising DIO1. Wake the host by a timer too, so
+     * that it can call @ref try_adopt_pending and listen again.
      *
      * @param cycle Listen/sleep windows for each cycle.
      * @return Success, or an error. After an SPI or BUSY error, the radio is in standby,
@@ -572,6 +678,36 @@ public:
      * @retval invalid_state A transmit, channel scan or single-shot receive is in progress.
      */
     [[nodiscard]] result<void> try_start_listening(rx_duty_cycle cycle, leave_pending_t);
+
+    /**
+     * @brief Starts a duty-cycled listen that leaves a received packet pending in the chip, or
+     *        a listen without sleep windows.
+     *
+     * Accepts the result of @ref lora_transceiver::rx_duty_cycle_for directly. When @p cycle
+     * holds windows, this call is the same as
+     * @ref try_start_listening(rx_duty_cycle, leave_pending_t). Otherwise it is the same as
+     * @ref try_start_listening(leave_pending_t).
+     *
+     * @param cycle Listen/sleep windows, or `std::nullopt` to listen without sleep windows.
+     * @return Success, or an error, as for the other two overloads.
+     */
+    [[nodiscard]] result<void>
+    try_start_listening(const std::optional<rx_duty_cycle>& cycle, leave_pending_t);
+
+    /**
+     * @brief Starts a listen without sleep windows that leaves a received packet pending in the
+     *        chip.
+     *
+     * The radio receives until its first packet, and then stops. A packet with a corrupt header
+     * also raises DIO1, because it can stop the radio. Everything else is as for
+     * @ref try_start_listening(rx_duty_cycle, leave_pending_t). Use this overload when the
+     * senders' preamble is too short for a duty-cycled listen. The radio then uses more power.
+     *
+     * @return Success, or an error. After an SPI or BUSY error, the radio is in standby,
+     *         or still asleep if it did not wake.
+     * @retval invalid_state A transmit, channel scan or single-shot receive is in progress.
+     */
+    [[nodiscard]] result<void> try_start_listening(leave_pending_t);
 
     // =========================================================================
     // SX126x-specific API
@@ -592,19 +728,20 @@ public:
      *
      * @param sync_word Raw sync-word register value (MSB first).
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
-     * @throws std::system_error on failure.
+     * @throws std::system_error on failure, including `errc::invalid_state` while an operation
+     *         or a listen is in progress.
      */
     void set_sync_word(uint16_t sync_word) { unwrap(try_set_sync_word(sync_word)); }
 
     /**
      * @brief Sets CAD detection parameters.
      *
-     * Tunes the chip's CAD detection thresholds. The chip-agnostic
-     * @ref lora_transceiver::try_start_channel_scan uses driver defaults.
+     * Every later channel scan uses them.
      *
      * @param params CAD detection parameters.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
-     * @throws std::system_error on failure.
+     * @throws std::system_error on failure, including `errc::invalid_state` while an operation
+     *         or a listen is in progress.
      */
     void set_cad_params(cad_params params) { unwrap(try_set_cad_params(params)); }
 
@@ -622,7 +759,12 @@ public:
      * @ref rx_info::received_at is empty.
      *
      * If it finds no packet, the chip keeps listening, and a later packet stays
-     * pending.
+     * pending. If the chip neither listens nor holds a packet, the call fails with
+     * `idfxx::errc::invalid_crc`, because a corrupt header can end a listen.
+     *
+     * The call cannot tell a chip in sleep mode from a chip in a sleep window of a
+     * duty-cycled listen, and returns `std::nullopt` for both. Put the host in deep
+     * sleep only after the listen has started without an error.
      *
      * In any other state, the driver services the chip itself. The call then
      * changes nothing and returns `std::nullopt`, also when a packet has just
@@ -631,9 +773,10 @@ public:
      * @return The received packet's info if one was adopted, or `std::nullopt`
      *         if no packet was pending.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
-     * @throws std::system_error on failure (including a corrupt pending
-     *         packet, reported as `idfxx::errc::invalid_crc`). A corrupt packet
-     *         also ends the listen, so start a new listen before the host sleeps.
+     * @throws std::system_error on failure. `idfxx::errc::invalid_crc` means that a
+     *         corrupt packet or header has ended the listen, and `idfxx::errc::fail` that
+     *         the packet could not be read and is lost. After both, start a new listen
+     *         before the host sleeps. After any other error, call it again.
      *
      * @code
      * // After waking from deep sleep with the chip left duty-cycle listening:
@@ -666,6 +809,26 @@ public:
      * @throws std::system_error on failure.
      */
     void clear_irq_status(flags<irq_flag> mask) { unwrap(try_clear_irq_status(mask)); }
+
+    /**
+     * @brief Returns the errors that the chip has recorded.
+     *
+     * Read them when an operation fails without another cause, such as a transmit that times
+     * out. `device_error::xosc_start` often means that `config::tcxo` does not match the
+     * board. A cold start logs a warning if the chip reports an error.
+     *
+     * @return Bitfield of errors. It is empty if there are none.
+     * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
+     * @throws std::system_error on failure.
+     */
+    [[nodiscard]] flags<device_error> device_errors() { return unwrap(try_device_errors()); }
+
+    /**
+     * @brief Clears all the errors that the chip has recorded.
+     * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
+     * @throws std::system_error on failure.
+     */
+    void clear_device_errors() { unwrap(try_clear_device_errors()); }
 #endif
 
     /**
@@ -676,9 +839,11 @@ public:
      *
      * @return The received packet's info if one was adopted, `std::nullopt`
      *         if no packet was pending, or an error.
-     * @retval idfxx::errc::invalid_crc A packet was pending but failed the
-     *         chip's CRC check. The IRQ has been cleared. The listen has ended,
+     * @retval idfxx::errc::invalid_crc A packet failed the CRC check of its
+     *         payload or header. The IRQ has been cleared. The listen has ended,
      *         so start a new listen before the host sleeps.
+     * @retval idfxx::errc::fail The packet could not be read from the chip and is
+     *         lost. The listen has ended.
      */
     [[nodiscard]] result<std::optional<rx_info>> try_adopt_pending();
 
@@ -691,13 +856,18 @@ public:
      *
      * @param sync_word Raw sync-word register value (MSB first).
      * @return Success, or an error.
+     * @retval invalid_state An operation or a listen is in progress.
      */
     [[nodiscard]] result<void> try_set_sync_word(uint16_t sync_word);
 
     /**
      * @brief Sets CAD detection parameters.
+     *
+     * Every later channel scan uses them.
+     *
      * @param params CAD detection parameters.
      * @return Success, or an error.
+     * @retval invalid_state An operation or a listen is in progress.
      */
     [[nodiscard]] result<void> try_set_cad_params(cad_params params);
 
@@ -717,6 +887,23 @@ public:
      * @return Success, or an error.
      */
     [[nodiscard]] result<void> try_clear_irq_status(flags<irq_flag> mask);
+
+    /**
+     * @brief Returns the errors that the chip has recorded.
+     *
+     * Read them when an operation fails without another cause, such as a transmit that times
+     * out. `device_error::xosc_start` often means that `config::tcxo` does not match the
+     * board. A cold start logs a warning if the chip reports an error.
+     *
+     * @return Bitfield of errors, or an error. The bitfield is empty if there are none.
+     */
+    [[nodiscard]] result<flags<device_error>> try_device_errors();
+
+    /**
+     * @brief Clears all the errors that the chip has recorded.
+     * @return Success, or an error.
+     */
+    [[nodiscard]] result<void> try_clear_device_errors();
 
     // =========================================================================
     // Low-level opcode access
@@ -1061,6 +1248,8 @@ private:
 
     // radio::lora_transceiver customization hooks.
     [[nodiscard]] chip_mode do_current_mode() const noexcept override;
+    [[nodiscard]] std::optional<quanta::electro::dbm> do_output_power() const noexcept override;
+    [[nodiscard]] std::optional<lora_network> do_network() const noexcept override;
     [[nodiscard]] result<void> do_standby() override;
     [[nodiscard]] result<void> do_sleep() override;
     [[nodiscard]] result<void> do_start_listening() override;

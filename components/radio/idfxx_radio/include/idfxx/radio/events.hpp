@@ -26,7 +26,7 @@ enum class event_id : uint8_t {
     rx_done,           ///< Receive complete (carries @ref rx_info).
     crc_error,         ///< A packet arrived but was not received.
     cad_done,          ///< Channel scan finished (carries @ref cad_info).
-    preamble_detected, ///< Preamble detected during continuous RX.
+    preamble_detected, ///< Preamble detected in any receive mode.
 };
 
 /**
@@ -64,14 +64,20 @@ inline constexpr event<event_id, rx_info> rx_done{event_id::rx_done};
  *
  * The packet failed its CRC check, its header had an error, or the driver could
  * not read the packet from the chip. A duty-cycled listen ends with such a
- * packet too, unless only its header had an error.
+ * packet too. After a header error, some chips go on listening. The application can
+ * start the listen again after each of these events.
  */
 inline constexpr event<event_id> crc_error{event_id::crc_error};
 
 /** @brief Channel-scan-complete event, carrying @ref cad_info. */
 inline constexpr event<event_id, cad_info> cad_done{event_id::cad_done};
 
-/** @brief Preamble-detected event. */
+/**
+ * @brief Preamble-detected event.
+ *
+ * It is posted in every receive mode: continuous, duty-cycled and single-shot.
+ * A detected preamble can be noise, and no packet then follows it.
+ */
 inline constexpr event<event_id> preamble_detected{event_id::preamble_detected};
 
 } // namespace idfxx::radio
