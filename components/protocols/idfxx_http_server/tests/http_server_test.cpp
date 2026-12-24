@@ -1262,10 +1262,11 @@ TEST_CASE("http server read_body rejects a body larger than the limit", "[idfxx]
         return conn.get_response();
     };
 
+    // ESP-IDF calls the handler once the first byte of the body has arrived, so send at least one.
     // One byte over the limit
-    TEST_ASSERT_EQUAL(413, post("9", "").status);
+    TEST_ASSERT_EQUAL(413, post("9", "012345678").status);
     // More than the heap holds. Allocating this much would abort.
-    TEST_ASSERT_EQUAL(413, post("2000000000", "").status);
+    TEST_ASSERT_EQUAL(413, post("2000000000", "0").status);
 
     // The server still runs, and a body of exactly the limit is accepted
     auto resp = post("8", "01234567");
