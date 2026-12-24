@@ -2,13 +2,12 @@
 // Copyright 2026 Chris Leishman
 
 #include <idfxx/chrono>
-#include <idfxx/detail/cv_wait.hpp>
 #include <idfxx/sched>
 #include <idfxx/spi/master>
 
 #include <algorithm>
 #include <atomic>
-#include <condition_variable>
+#include <cassert>
 #include <cstdlib>
 #include <esp_log.h>
 #include <freertos/FreeRTOS.h>
@@ -16,8 +15,8 @@
 #include <memory>
 #include <mutex>
 #include <system_error>
+#include <tuple>
 #include <utility>
-#include <vector>
 
 namespace {
 const char* TAG = "idfxx::spi::device";
@@ -25,28 +24,34 @@ const char* TAG = "idfxx::spi::device";
 
 namespace idfxx::spi {
 
-namespace {
+// The outcome of a transaction. The slot of the transaction refers to it until the transaction is
+// collected.
+struct master_device::completion {
+    std::atomic<bool> done{false};
+    esp_err_t err = ESP_OK; // Written before done is set
 
-struct pool_slot {
-    spi_transaction_ext_t idf_ext{};
-    std::shared_ptr<std::atomic<bool>> done_flag;
+    [[nodiscard]] bool is_done() const noexcept { return done.load(std::memory_order_acquire); }
+
+    [[nodiscard]] result<void> outcome() const { return wrap(err); }
 };
 
-// A mutex with a wait that ends at a deadline. A std::unique_lock can hold it.
-class wait_mutex {
+namespace {
+
+// A recursive mutex with a wait that ends at a deadline. A std::unique_lock can hold it.
+class deadline_mutex {
 public:
-    wait_mutex() noexcept
-        : _handle(xSemaphoreCreateMutexStatic(&_storage)) {}
+    deadline_mutex() noexcept
+        : _handle(xSemaphoreCreateRecursiveMutexStatic(&_storage)) {}
 
-    ~wait_mutex() { vSemaphoreDelete(_handle); }
+    ~deadline_mutex() { vSemaphoreDelete(_handle); }
 
-    wait_mutex(const wait_mutex&) = delete;
-    wait_mutex& operator=(const wait_mutex&) = delete;
+    deadline_mutex(const deadline_mutex&) = delete;
+    deadline_mutex& operator=(const deadline_mutex&) = delete;
 
-    void lock() { xSemaphoreTake(_handle, portMAX_DELAY); }
+    void lock() { xSemaphoreTakeRecursive(_handle, portMAX_DELAY); }
 
-    [[nodiscard]] bool try_lock(TickType_t ticks) {
-        return xSemaphoreTake(_handle, ticks) == pdTRUE;
+    [[nodiscard]] bool try_lock(TickType_t ticks = 0) {
+        return xSemaphoreTakeRecursive(_handle, ticks) == pdTRUE;
     }
 
     // Waits until deadline at the latest, and does not give up before it.
@@ -54,7 +59,7 @@ public:
         return idfxx::retry_until(deadline, [this](TickType_t ticks) { return try_lock(ticks); });
     }
 
-    void unlock() { xSemaphoreGive(_handle); }
+    void unlock() { xSemaphoreGiveRecursive(_handle); }
 
 private:
     StaticSemaphore_t _storage;
@@ -63,24 +68,35 @@ private:
 
 } // namespace
 
-// Per-device shared state. It owns:
-// - the fixed-size pool of transaction slots
-// - the free list of slots that queue_trans takes from
-// - the mutexes and condition variable that coordinate the pool and the waits
-//   that drain completed transactions
-// - the device lock
-// It is kept behind a unique_ptr so that the synchronization primitives have a
+// Per-device shared state. It is kept behind a unique_ptr so that the mutexes and the slots have a
 // stable address and the device itself stays cheap to move.
+//
+// Every transaction that goes through the driver's queue, blocking or not, has a slot from when it
+// starts until it is collected. The driver hands a finished transaction to whichever task asks
+// first, so a task that waits collects the transactions of other tasks too, and records their
+// outcomes.
 struct master_device::async_state {
+    struct slot {
+        spi_transaction_ext_t idf_ext{};
+        std::shared_ptr<completion> comp;
+        // Set under device_mtx. Cleared under collect_mtx when the transaction is collected, or
+        // under device_mtx if the driver rejects it.
+        std::atomic<bool> busy{false};
+    };
+
+    using deadline = std::optional<std::chrono::steady_clock::time_point>;
+
     size_t queue_size;
-    std::unique_ptr<pool_slot[]> slots;
-    std::vector<uint16_t> free_list;
-    std::mutex pool_mtx;
-    std::condition_variable pool_cv;
-    wait_mutex wait_mtx;
-    // Serializes polling transactions and lock()/unlock() between threads.
-    // Recursive so polling calls made while holding lock() don't self-deadlock.
-    std::recursive_mutex device_mtx;
+    std::unique_ptr<slot[]> slots;
+    // Held to start a transaction or to acquire the bus. The driver does not support such calls for
+    // one device from several tasks at once: a queued transaction could start in the middle of a
+    // polling transaction, for example. It is recursive, so that a task that holds lock() can start
+    // transactions.
+    deadline_mutex device_mtx;
+    // Held to take a finished transaction from the driver. A task can take it while it holds
+    // device_mtx, but not the other way around. Both are FreeRTOS mutexes, so that a task that
+    // holds one inherits the priority of the tasks that wait for it.
+    deadline_mutex collect_mtx;
     // lock() nesting depth. Guarded by device_mtx. The bus is acquired on the
     // 0->1 transition and released on 1->0 only: ESP-IDF's acquire deadlocks
     // if a device re-acquires a bus that it already holds.
@@ -90,12 +106,109 @@ struct master_device::async_state {
 
     explicit async_state(size_t qs, bool hd)
         : queue_size(qs)
-        , slots(std::make_unique<pool_slot[]>(qs))
-        , half_duplex(hd) {
-        free_list.reserve(qs);
-        for (size_t i = 0; i < qs; ++i) {
-            free_list.push_back(static_cast<uint16_t>(i));
+        , slots(std::make_unique<slot[]>(qs))
+        , half_duplex(hd) {}
+
+    // Returns a free slot, or null if every slot is busy. Only a task that holds device_mtx can
+    // rely on the slot to stay free.
+    [[nodiscard]] slot* find_free_slot() const noexcept {
+        auto* end = slots.get() + queue_size;
+        auto* it = std::find_if(slots.get(), end, [](const slot& s) { return !s.busy; });
+        return it != end ? it : nullptr;
+    }
+
+    [[nodiscard]] bool all_slots_free() const noexcept {
+        return std::none_of(slots.get(), slots.get() + queue_size, [](const slot& s) {
+            return s.busy.load();
+        });
+    }
+
+    // Takes one finished transaction from the driver, waiting at most the given number of ticks,
+    // and records its outcome. Returns false if the wait timed out. The caller holds collect_mtx.
+    bool collect_one(spi_device_handle_t handle, TickType_t ticks) {
+        spi_transaction_t* idf_trans = nullptr;
+        auto err = spi_device_get_trans_result(handle, &idf_trans, ticks);
+        if (idf_trans == nullptr) {
+            // The driver has other errors only for a device that returns no results. It refuses to
+            // create such a device without a post-transaction callback.
+            assert(err == ESP_ERR_TIMEOUT);
+            return false;
         }
+        // From ESP-IDF 5.5.3, an error that comes with a transaction is the transaction's own
+        // error, such as a DMA failure. The transaction is finished in this case too.
+        auto& finished = *static_cast<slot*>(idf_trans->user);
+        // Another task can use the slot as soon as it is free
+        auto comp = std::move(finished.comp);
+        finished.busy = false;
+        comp->err = err;
+        // Last, because the completion of a blocking transaction is gone once its task sees this
+        comp->done.store(true, std::memory_order_release);
+        return true;
+    }
+
+    // Collects finished transactions until ready() returns true. Returns false if the deadline
+    // passed first. ready() must return true at the latest when no transaction is in flight. As a
+    // result, the driver always has a transaction to return while ready() returns false.
+    template<typename Ready>
+    [[nodiscard]] bool
+    collect_until(spi_device_handle_t handle, const deadline& until, Ready ready) {
+        while (!ready()) {
+            // FreeRTOS does not hand a mutex over to the task that waits for it. A task that runs
+            // one transaction after another can therefore take collect_mtx again each time. Wait
+            // for one tick at a time, so that this task sees when the other task has collected the
+            // transaction that ready() needs.
+            const bool expired = until && std::chrono::steady_clock::now() >= *until;
+            if (!collect_mtx.try_lock(expired ? 0 : 1)) {
+                if (expired) {
+                    return ready();
+                }
+                continue;
+            }
+            std::unique_lock lk(collect_mtx, std::adopt_lock);
+            if (ready()) {
+                return true;
+            }
+            if (!until) {
+                collect_one(handle, portMAX_DELAY);
+            } else if (!idfxx::retry_until(*until, [&](TickType_t ticks) {
+                           return collect_one(handle, ticks);
+                       })) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Queues a transaction with the driver, once this task can start transactions and a slot is
+    // free. comp must stay valid until the transaction is collected.
+    [[nodiscard]] result<void> start(
+        spi_device_handle_t handle,
+        const spi_transaction_ext_t& trans,
+        std::shared_ptr<completion> comp,
+        const deadline& until
+    ) {
+        std::unique_lock device_lk(device_mtx, std::defer_lock);
+        if (!until) {
+            device_lk.lock();
+        } else if (!device_lk.try_lock_until(*until)) {
+            return error(errc::timeout);
+        }
+        slot* s = nullptr;
+        if (!collect_until(handle, until, [&] { return (s = find_free_slot()) != nullptr; })) {
+            return error(errc::timeout);
+        }
+        s->idf_ext = trans;
+        s->idf_ext.base.user = s;
+        s->comp = std::move(comp);
+        s->busy = true;
+        // Does not block, because the driver's queue has room for every slot
+        auto err = spi_device_queue_trans(handle, &s->idf_ext.base, portMAX_DELAY);
+        if (err != ESP_OK) {
+            s->comp.reset();
+            s->busy = false;
+            return error(err);
+        }
+        return {};
     }
 };
 
@@ -188,30 +301,9 @@ void master_device::_delete() noexcept {
         // ESP-IDF rejects spi_bus_remove_device with ESP_ERR_INVALID_STATE if any
         // transaction is still in its internal queue. Drain them first.
         if (_async) {
-            size_t pending;
-            {
-                std::lock_guard lk(_async->pool_mtx);
-                pending = _async->queue_size - _async->free_list.size();
-            }
-            while (pending > 0) {
-                spi_transaction_t* idf_trans = nullptr;
-                auto err = spi_device_get_trans_result(_handle, &idf_trans, portMAX_DELAY);
-                if (err != ESP_OK) {
-                    ESP_LOGE(
-                        TAG,
-                        "Drain failed, %zu slot(s) still pending: %s",
-                        pending,
-                        esp_err_to_name(err)
-                    );
-                    break;
-                }
-                auto* drained = static_cast<pool_slot*>(idf_trans->user);
-                auto drained_df = std::move(drained->done_flag);
-                if (drained_df) {
-                    drained_df->store(true, std::memory_order_release);
-                }
-                --pending;
-            }
+            std::ignore = _async->collect_until(_handle, std::nullopt, [&] {
+                return _async->all_slots_free();
+            });
 
             // ESP-IDF also rejects the removal while the device holds the bus. If this thread
             // holds the device lock, release every level of it first. device_mtx is recursive, so
@@ -299,12 +391,6 @@ void master_device::_prepare_idf_trans_ext(
     idf_ext.dummy_bits = trans.dummy_bits;
 }
 
-static bool uses_variable_fields(const transaction& trans) {
-    return trans.flags.contains_any(
-        trans_flags::variable_cmd | trans_flags::variable_addr | trans_flags::variable_dummy
-    );
-}
-
 result<void> master_device::_validate_trans(const transaction& trans) const {
     const size_t length = _data_bits(trans);
     if (!trans.tx_buffer.empty() && length > trans.tx_buffer.size() * 8) {
@@ -346,7 +432,9 @@ result<void> master_device::_simple_trans(idfxx::byte_view tx, idfxx::byte_span 
     if (_handle == nullptr) {
         return error(errc::invalid_state);
     }
-    spi_transaction_t trans{};
+    // The driver reads the fields that follow the base only if a variable_* flag is set
+    spi_transaction_ext_t ext{};
+    auto& trans = ext.base;
     if (!tx.empty()) {
         trans.length = tx.size() * 8;
         trans.tx_buffer = tx.data();
@@ -360,7 +448,7 @@ result<void> master_device::_simple_trans(idfxx::byte_view tx, idfxx::byte_span 
         trans.rxlength = rx.size() * 8;
         trans.rx_buffer = rx.data();
     }
-    return wrap(fn(_handle, &trans));
+    return fn(*this, ext);
 }
 
 result<void> master_device::_full_trans(const transaction& trans, _trans_fn fn) {
@@ -370,14 +458,28 @@ result<void> master_device::_full_trans(const transaction& trans, _trans_fn fn) 
     if (auto v = _validate_trans(trans); !v) {
         return v;
     }
-    if (uses_variable_fields(trans)) {
-        spi_transaction_ext_t ext;
-        _prepare_idf_trans_ext(ext, trans);
-        return wrap(fn(_handle, &ext.base));
+    spi_transaction_ext_t ext;
+    _prepare_idf_trans_ext(ext, trans);
+    return fn(*this, ext);
+}
+
+result<void> master_device::_run_polling(master_device& dev, spi_transaction_ext_t& trans) {
+    std::lock_guard lk(dev._async->device_mtx);
+    return wrap(spi_device_polling_transmit(dev._handle, &trans.base));
+}
+
+// spi_device_transmit() must not be used here. It takes the next finished transaction of the device
+// from the driver, and asserts that this is the transaction that it queued. That does not hold when
+// another task also transmits, or when a transaction from queue_trans() is in flight.
+result<void> master_device::_run_blocking(master_device& dev, spi_transaction_ext_t& trans) {
+    completion comp;
+    // Refers to comp without owning it. This function returns only after the transaction has been
+    // collected, or if it did not start.
+    std::shared_ptr<completion> comp_ref{std::shared_ptr<void>{}, &comp};
+    if (auto r = dev._async->start(dev._handle, trans, std::move(comp_ref), std::nullopt); !r) {
+        return r;
     }
-    spi_transaction_t idf_trans;
-    _prepare_idf_trans(idf_trans, trans);
-    return wrap(fn(_handle, &idf_trans));
+    return dev._try_wait_for(comp, std::nullopt);
 }
 
 // =============================================================================
@@ -385,15 +487,15 @@ result<void> master_device::_full_trans(const transaction& trans, _trans_fn fn) 
 // =============================================================================
 
 result<void> master_device::try_transmit(idfxx::byte_view tx_data) {
-    return _simple_trans(tx_data, {}, spi_device_transmit);
+    return _simple_trans(tx_data, {}, _run_blocking);
 }
 
 result<void> master_device::try_receive(idfxx::byte_span rx_data) {
-    return _simple_trans({}, rx_data, spi_device_transmit);
+    return _simple_trans({}, rx_data, _run_blocking);
 }
 
 result<void> master_device::try_transfer(idfxx::byte_view tx_data, idfxx::byte_span rx_data) {
-    return _simple_trans(tx_data, rx_data, spi_device_transmit);
+    return _simple_trans(tx_data, rx_data, _run_blocking);
 }
 
 // =============================================================================
@@ -401,7 +503,7 @@ result<void> master_device::try_transfer(idfxx::byte_view tx_data, idfxx::byte_s
 // =============================================================================
 
 result<void> master_device::try_transmit(const transaction& trans) {
-    return _full_trans(trans, spi_device_transmit);
+    return _full_trans(trans, _run_blocking);
 }
 
 // =============================================================================
@@ -409,67 +511,25 @@ result<void> master_device::try_transmit(const transaction& trans) {
 // =============================================================================
 
 result<void> master_device::try_polling_transmit(idfxx::byte_view tx_data) {
-    if (_handle == nullptr) {
-        return error(errc::invalid_state);
-    }
-    std::lock_guard lk(_async->device_mtx);
-    return _simple_trans(tx_data, {}, spi_device_polling_transmit);
+    return _simple_trans(tx_data, {}, _run_polling);
 }
 
 result<void> master_device::try_polling_receive(idfxx::byte_span rx_data) {
-    if (_handle == nullptr) {
-        return error(errc::invalid_state);
-    }
-    std::lock_guard lk(_async->device_mtx);
-    return _simple_trans({}, rx_data, spi_device_polling_transmit);
+    return _simple_trans({}, rx_data, _run_polling);
 }
 
 result<void>
 master_device::try_polling_transfer(idfxx::byte_view tx_data, idfxx::byte_span rx_data) {
-    if (_handle == nullptr) {
-        return error(errc::invalid_state);
-    }
-    std::lock_guard lk(_async->device_mtx);
-    return _simple_trans(tx_data, rx_data, spi_device_polling_transmit);
+    return _simple_trans(tx_data, rx_data, _run_polling);
 }
 
 result<void> master_device::try_polling_transmit(const transaction& trans) {
-    if (_handle == nullptr) {
-        return error(errc::invalid_state);
-    }
-    std::lock_guard lk(_async->device_mtx);
-    return _full_trans(trans, spi_device_polling_transmit);
+    return _full_trans(trans, _run_polling);
 }
 
 // =============================================================================
 // Async queue API
 // =============================================================================
-
-result<uint16_t> master_device::_acquire_slot(std::optional<std::chrono::milliseconds> timeout) {
-    std::unique_lock lk(_async->pool_mtx);
-    if (timeout) {
-        if (!idfxx::detail::cv_wait_until(
-                _async->pool_cv, lk, idfxx::detail::deadline_after(*timeout), [&]() {
-                    return !_async->free_list.empty();
-                }
-            )) {
-            return error(errc::timeout);
-        }
-    } else {
-        _async->pool_cv.wait(lk, [&]() { return !_async->free_list.empty(); });
-    }
-    uint16_t idx = _async->free_list.back();
-    _async->free_list.pop_back();
-    return idx;
-}
-
-void master_device::_release_slot(uint16_t slot_idx) noexcept {
-    {
-        std::lock_guard lk(_async->pool_mtx);
-        _async->free_list.push_back(slot_idx);
-    }
-    _async->pool_cv.notify_one();
-}
 
 result<idfxx::future<void>> master_device::try_queue_trans(const transaction& trans) {
     return _try_queue_trans(trans, std::nullopt);
@@ -486,99 +546,44 @@ result<idfxx::future<void>> master_device::_try_queue_trans(
         return error(v.error());
     }
 
-    auto slot_idx_res = _acquire_slot(timeout);
-    if (!slot_idx_res) {
-        return error(slot_idx_res.error());
-    }
-    uint16_t slot_idx = *slot_idx_res;
-
-    auto df = std::make_shared<std::atomic<bool>>(false);
-    auto& s = _async->slots[slot_idx];
-    _prepare_idf_trans_ext(s.idf_ext, trans);
-    s.idf_ext.base.user = &s;
-    s.done_flag = df;
-
-    auto err = spi_device_queue_trans(_handle, &s.idf_ext.base, portMAX_DELAY);
-    if (err != ESP_OK) {
-        s.done_flag.reset();
-        _release_slot(slot_idx);
-        return error(err);
-    }
-
-    return idfxx::future<void>{
-        [dev = this, df](std::optional<std::chrono::milliseconds> t) -> result<void> {
-            return dev->_try_wait_for(df, t);
+    spi_transaction_ext_t ext;
+    _prepare_idf_trans_ext(ext, trans);
+    auto comp = std::make_shared<completion>();
+    // Created before the transaction starts, so that nothing is in flight if an allocation fails
+    idfxx::future<void> future{
+        [dev = this, comp](std::optional<std::chrono::milliseconds> t) -> result<void> {
+            return dev->_try_wait_for(*comp, t);
         },
-        [df]() noexcept -> bool { return df->load(std::memory_order_acquire); }
+        [dev = this, comp]() noexcept -> bool { return dev->_is_finished(*comp); }
     };
+    auto deadline = timeout.transform([](auto t) { return idfxx::detail::deadline_after(t); });
+    return _async->start(_handle, ext, std::move(comp), deadline).transform([&] {
+        return std::move(future);
+    });
 }
 
 result<void> master_device::_try_wait_for(
-    const std::shared_ptr<std::atomic<bool>>& done_flag,
+    const completion& comp,
     std::optional<std::chrono::milliseconds> timeout
 ) {
     if (_handle == nullptr) {
         return error(errc::invalid_state);
     }
-    using clock = std::chrono::steady_clock;
-    std::optional<clock::time_point> deadline =
-        timeout.transform([](auto t) { return idfxx::detail::deadline_after(t); });
-
-    if (done_flag->load(std::memory_order_acquire)) {
-        return {};
-    }
-
-    // Only one task at a time may wait in spi_device_get_trans_result. ESP-IDF's
-    // return queue delivers each completion to exactly one waiter. Without this
-    // lock, concurrent callers could receive each other's completions, and a
-    // caller that then finds the queue empty would block forever.
-    std::unique_lock lk(_async->wait_mtx, std::defer_lock);
-    if (!deadline) {
-        lk.lock();
-    } else if (!lk.try_lock_until(*deadline)) {
-        return done_flag->load(std::memory_order_acquire) ? result<void>{} : error(errc::timeout);
-    }
-
-    // Takes one completed transaction from the driver, waiting at most the given number of ticks.
-    // The completion can belong to another transaction. Returns true when this transaction is
-    // done or the driver failed. Returns false when the wait timed out or this transaction is
-    // still in flight.
-    result<void> res;
-    const auto drain_one = [&](TickType_t ticks) {
-        if (done_flag->load(std::memory_order_acquire)) {
-            return true;
-        }
-        spi_transaction_t* idf_trans = nullptr;
-        auto err = spi_device_get_trans_result(_handle, &idf_trans, ticks);
-        if (err == ESP_ERR_TIMEOUT) {
-            return false;
-        }
-        if (err != ESP_OK) {
-            res = error(err);
-            return true;
-        }
-        auto* completed_slot = static_cast<pool_slot*>(idf_trans->user);
-        // Move the done_flag out of the slot BEFORE releasing it: once the slot
-        // is on the free_list, a concurrent _try_queue_trans may write a new
-        // done_flag into it.
-        auto completed_df = std::move(completed_slot->done_flag);
-        uint16_t completed_idx = static_cast<uint16_t>(completed_slot - _async->slots.get());
-        _release_slot(completed_idx);
-        if (completed_df) {
-            completed_df->store(true, std::memory_order_release);
-        }
-        return done_flag->load(std::memory_order_acquire);
-    };
-
-    if (!deadline) {
-        while (!drain_one(portMAX_DELAY)) {
-        }
-        return res;
-    }
-    if (!idfxx::retry_until(*deadline, drain_one)) {
+    auto deadline = timeout.transform([](auto t) { return idfxx::detail::deadline_after(t); });
+    if (!_async->collect_until(_handle, deadline, [&] { return comp.is_done(); })) {
         return error(errc::timeout);
     }
-    return res;
+    return comp.outcome();
+}
+
+bool master_device::_is_finished(const completion& comp) noexcept {
+    if (_handle == nullptr) {
+        return comp.is_done();
+    }
+    // A finished transaction is only done once it is collected
+    return _async->collect_until(_handle, std::chrono::steady_clock::now(), [&] {
+        return comp.is_done();
+    });
 }
 
 // =============================================================================

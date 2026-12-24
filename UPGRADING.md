@@ -219,6 +219,19 @@ not yet released are under Unreleased.
 
 - `master_device::config::queue_size` is a `uint16_t`. In 3.x, it was an `int`. A queue size of 0
   fails with `idfxx::errc::invalid_arg`. In 3.x, a queue size below 1 made FreeRTOS abort.
+- Blocking transactions count toward `master_device::config::queue_size`. In 3.x, only transactions
+  from `queue_trans()` did.
+- `queue_trans()` and the blocking calls wait while another task holds the device's `lock()`, or
+  runs a polling transaction on the device. The timeout of `queue_trans()` covers this wait. In 3.x,
+  they did not wait for the lock, and failed with `idfxx::errc::invalid_state` during a polling
+  transaction.
+- `lock()` and the polling calls wait, and `try_lock()` returns false, while another task starts a
+  transaction on the device. If the queue is full, this lasts until a transaction has finished. In
+  3.x, they did not wait for a task that called `queue_trans()` or a blocking call.
+- While a task holds the `lock()` of a device, it must not call `queue_trans()` on another device of
+  the same bus. The call waits forever if a different task is waiting for the bus to start a polling
+  transaction on that other device, or if the queue of that device is full. In 3.x, it waited
+  forever only if the queue was full.
 
 ### idfxx_task 3.0.0 → 4.0.0
 
