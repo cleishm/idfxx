@@ -968,8 +968,13 @@ result<size_t> request::try_read(std::span<char> buf) {
     return try_read(byte_span{std::as_writable_bytes(buf)});
 }
 
-result<std::string> request::try_read_body() {
+result<std::string> request::try_read_body(size_t max_size) {
     size_t len = _req->content_len - std::min(_body_received, _req->content_len);
+    // The client chooses the length, so check it before the allocation
+    if (len > max_size) {
+        ESP_LOGD(TAG, "Request body of %zu bytes exceeds the %zu-byte limit", len, max_size);
+        return error(idfxx::errc::invalid_size);
+    }
     std::string body(len, '\0');
     size_t received = 0;
     while (received < len) {

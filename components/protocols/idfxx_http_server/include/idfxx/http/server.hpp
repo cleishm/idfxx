@@ -359,13 +359,32 @@ public:
      * Reads the body data not yet read, up to content_length() bytes in all.
      * Fails if the connection closes before the whole body has arrived.
      *
+     * The client chooses the size of the body. @p max_size limits the memory that the call
+     * allocates for it. If more than @p max_size bytes are left to read, the call fails before it
+     * allocates memory or reads any data. The handler can then respond with
+     * status_code::content_too_large, or read the body in parts with read().
+     *
+     * @code
+     * srv.on_post("/name", [](idfxx::http::request& req) -> idfxx::result<void> {
+     *     constexpr size_t max_size = 256;
+     *     if (req.content_length() > max_size) {
+     *         req.handle_error(idfxx::http::status_code::content_too_large);
+     *         return {};
+     *     }
+     *     req.send("Hello, " + req.read_body(max_size));
+     *     return {};
+     * });
+     * @endcode
+     *
+     * @param max_size The largest number of bytes to read.
      * @return The request body string.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
-     * @throws std::system_error with idfxx::errc::timeout if no data arrived within the
-     *         server's `recv_wait_timeout`, or server::errc::invalid_request if receiving failed
-     *         or the connection closed before content_length() bytes of body arrived.
+     * @throws std::system_error with idfxx::errc::invalid_size if more than @p max_size bytes are
+     *         left to read, idfxx::errc::timeout if no data arrived within the server's
+     *         `recv_wait_timeout`, or server::errc::invalid_request if receiving failed or the
+     *         connection closed before content_length() bytes of body arrived.
      */
-    [[nodiscard]] std::string read_body() { return unwrap(try_read_body()); }
+    [[nodiscard]] std::string read_body(size_t max_size) { return unwrap(try_read_body(max_size)); }
 #endif
 
     /**
@@ -409,12 +428,19 @@ public:
      * Reads the body data not yet read, up to content_length() bytes in all.
      * Fails if the connection closes before the whole body has arrived.
      *
+     * The client chooses the size of the body. @p max_size limits the memory that the call
+     * allocates for it. If more than @p max_size bytes are left to read, the call fails before it
+     * allocates memory or reads any data. The handler can then respond with
+     * status_code::content_too_large, or read the body in parts with try_read().
+     *
+     * @param max_size The largest number of bytes to read.
      * @return The request body string, or an error.
+     * @retval idfxx::errc::invalid_size More than @p max_size bytes are left to read.
      * @retval idfxx::errc::timeout No data arrived within the server's `recv_wait_timeout`.
      * @retval server::errc::invalid_request Receiving failed, or the connection closed before
      *         content_length() bytes of body arrived.
      */
-    [[nodiscard]] result<std::string> try_read_body();
+    [[nodiscard]] result<std::string> try_read_body(size_t max_size);
 
     // =========================================================================
     // Response Setup

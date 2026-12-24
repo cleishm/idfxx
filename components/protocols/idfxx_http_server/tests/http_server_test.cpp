@@ -273,7 +273,7 @@ TEST_CASE("http server handles POST with body", "[idfxx][http]") {
     TEST_ASSERT_TRUE(srv.has_value());
 
     auto r = srv->try_on_post("/echo", [](request& req) -> result<void> {
-        auto body = req.try_read_body();
+        auto body = req.try_read_body(1024);
         if (!body) return idfxx::error(body.error());
         if (auto hr = req.try_set_content_type("text/plain"); !hr) return hr;
         return req.try_send(*body);
@@ -1186,7 +1186,7 @@ TEST_CASE("http server reports a request body cut short by the connection closin
     // Read whole as a string
     auto whole = std::make_shared<body_read_outcome>();
     r = srv->try_on_post("/whole", [whole](request& req) -> result<void> {
-        auto body = req.try_read_body();
+        auto body = req.try_read_body(1024);
         whole->error = body ? std::error_code{} : body.error();
         whole->done = true;
         if (!body) return idfxx::error(body.error());
@@ -1214,9 +1214,9 @@ TEST_CASE("http server read_body returns the body left after a partial read", "[
             if (*n == 0) break;
             got += *n;
         }
-        auto rest = req.try_read_body();
+        auto rest = req.try_read_body(1024);
         if (!rest) return idfxx::error(rest.error());
-        auto after = req.try_read_body();
+        auto after = req.try_read_body(1024);
         if (!after) return idfxx::error(after.error());
         return req.try_send(
             std::string(head.data(), got) + "|" + *rest + "|" + std::to_string(after->size())
@@ -1233,6 +1233,76 @@ TEST_CASE("http server read_body returns the body left after a partial read", "[
     auto resp = conn.get_response();
     TEST_ASSERT_EQUAL(200, resp.status);
     TEST_ASSERT_EQUAL_STRING("0123|456789|0", resp.body.c_str());
+}
+
+TEST_CASE("http server read_body rejects a body larger than the limit", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({.server_port = port, .ctrl_port = alloc_ctrl_port()});
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    auto r = srv->try_on_post("/limited", [](request& req) -> result<void> {
+        auto body = req.try_read_body(8);
+        if (!body && body.error() == idfxx::errc::invalid_size) {
+            return req.try_handle_error(status_code::content_too_large);
+        }
+        if (!body) return idfxx::error(body.error());
+        return req.try_send(*body);
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+
+    const auto post = [port](std::string_view content_length, std::string_view body) {
+        http_test_conn conn{port};
+        TEST_ASSERT_TRUE(conn.send_raw(
+            "POST /limited HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "Content-Length: " +
+            std::string(content_length) + "\r\n\r\n" + std::string(body)
+        ));
+        return conn.get_response();
+    };
+
+    // One byte over the limit
+    TEST_ASSERT_EQUAL(413, post("9", "").status);
+    // More than the heap holds. Allocating this much would abort.
+    TEST_ASSERT_EQUAL(413, post("2000000000", "").status);
+
+    // The server still runs, and a body of exactly the limit is accepted
+    auto resp = post("8", "01234567");
+    TEST_ASSERT_EQUAL(200, resp.status);
+    TEST_ASSERT_EQUAL_STRING("01234567", resp.body.c_str());
+}
+
+TEST_CASE("http server read_body applies the limit to the body left to read", "[idfxx][http]") {
+    ensure_event_loop();
+    auto port = alloc_test_port();
+    auto srv = server::make({.server_port = port, .ctrl_port = alloc_ctrl_port()});
+    TEST_ASSERT_TRUE(srv.has_value());
+
+    // A rejected read leaves the body unread, so the handler can still read it in parts
+    auto r = srv->try_on_post("/rest", [](request& req) -> result<void> {
+        auto rejected = req.try_read_body(9);
+        if (rejected || rejected.error() != idfxx::errc::invalid_size) {
+            return req.try_send("not rejected");
+        }
+        std::array<char, 1> head;
+        auto n = req.try_read(head);
+        if (!n) return idfxx::error(n.error());
+        auto rest = req.try_read_body(9);
+        if (!rest) return idfxx::error(rest.error());
+        return req.try_send(std::string(head.data(), *n) + "|" + *rest);
+    });
+    TEST_ASSERT_TRUE(r.has_value());
+
+    http_test_conn conn{port};
+    TEST_ASSERT_TRUE(conn.send_raw("POST /rest HTTP/1.1\r\n"
+                                   "Host: 127.0.0.1\r\n"
+                                   "Content-Length: 10\r\n"
+                                   "\r\n"
+                                   "0123456789"));
+    auto resp = conn.get_response();
+    TEST_ASSERT_EQUAL(200, resp.status);
+    TEST_ASSERT_EQUAL_STRING("0|123456789", resp.body.c_str());
 }
 
 TEST_CASE("http server error handler serves a custom not-found response", "[idfxx][http]") {

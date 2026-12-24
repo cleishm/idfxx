@@ -165,7 +165,7 @@ TEST_CASE("https server handles POST with body", "[idfxx][https]") {
     TEST_ASSERT_TRUE(srv.has_value());
 
     auto r = srv->try_on_post("/echo", [](request& req) -> result<void> {
-        auto body = req.try_read_body();
+        auto body = req.try_read_body(1024);
         if (!body) return idfxx::error(body.error());
         if (auto hr = req.try_set_content_type("text/plain"); !hr) return hr;
         return req.try_send(*body);

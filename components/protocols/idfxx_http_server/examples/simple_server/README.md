@@ -13,7 +13,7 @@ endpoint that echoes the request body.
 - Registering GET handlers with `on_get()`: `/api/status` returns a JSON request count, and `/hello`
   reads the `name` query parameter with `query_param()`
 - Registering a POST handler with `on_post()`: `/echo` reads the request body with `read_body()` and
-  sends it back
+  sends it back. It answers a body larger than 4096 bytes with 413 through `handle_error()`
 - Setting the response type with `set_content_type()` and sending the response with `send()`
 
 The example uses the exception-based API (`CONFIG_COMPILER_CXX_EXCEPTIONS=y` in

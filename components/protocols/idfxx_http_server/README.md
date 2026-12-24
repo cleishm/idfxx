@@ -58,7 +58,7 @@ try {
     });
 
     srv.on_post("/api/data", [](idfxx::http::request& req) -> idfxx::result<void> {
-        auto body = req.read_body();
+        auto body = req.read_body(1024); // fails if the body is larger
         idfxx::log::info("HTTP", "Received: {}", body);
         req.send("accepted");
         return {};
@@ -192,8 +192,9 @@ idfxx::http::server srv({.server_port = 80, .bind_to_device = "st1"});
   Returns 0 at the end of the body (after `content_length()` bytes). Fails with `invalid_request` if
   the connection closes before then. `try_read(idfxx::byte_span)` makes the request an
   `idfxx::byte_source`
-- `read_body()` / `try_read_body()` - Read the rest of the body as a string. Fails with
-  `invalid_request` if the connection closes before the whole body arrives
+- `read_body(max_size)` / `try_read_body(max_size)` - Read the rest of the body as a string. Fails
+  with `invalid_size` if more than `max_size` bytes are left to read, and with `invalid_request` if
+  the connection closes before the whole body arrives
 
 **Response:**
 - `set_status(code)` / `set_status(str)` / `try_set_status(str)` - Set response status. `code` is a
@@ -296,6 +297,11 @@ idfxx::http::server srv({.server_port = 80, .bind_to_device = "st1"});
   HTTP token. The string forms throw, so without exceptions use `try_set_status()`,
   `try_set_content_type()` and `try_set_header()`. `set_status(status_code)` and `set_status(int)`
   can't fail and are always available
+- **Request body size**: The client chooses the size of the body, so `read_body()` takes the largest
+  size that the handler accepts. A larger body fails with `invalid_size` before any memory is
+  allocated for it. To tell the client, call `handle_error(status_code::content_too_large)`. A
+  handler that returns the error, or lets the exception escape, closes the connection without a
+  response. Read a body that may not fit in memory in parts with `read()`
 - **Percent-encoding**: `path()`, `wildcard()` and `query_param()` return the text as it is in the
   request URI. They do not percent-decode it
 - **WebSocket**: WebSocket support requires `CONFIG_HTTPD_WS_SUPPORT` to be enabled in menuconfig
