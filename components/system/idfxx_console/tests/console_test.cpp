@@ -4,19 +4,24 @@
 // Unit tests for idfxx console
 // Uses ESP-IDF Unity test framework with compile-time static_asserts
 
-#include <idfxx/console>
-#include <unity.h>
-
 #include "test_cleanup.hpp"
 
+#include <idfxx/console>
+#include <idfxx/sched>
+
+#include <chrono>
+#include <esp_heap_caps.h>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <system_error>
 #include <type_traits>
+#include <unity.h>
 #include <utility>
 
 using namespace idfxx;
 using namespace idfxx::console;
+using namespace std::chrono_literals;
 
 // =============================================================================
 // Compile-time tests (static_assert)
@@ -156,6 +161,112 @@ TEST_CASE("console deregister command then run returns not_found", "[idfxx][cons
     TEST_ASSERT_FALSE(run_result2.has_value());
     TEST_ASSERT_EQUAL(std::to_underlying(errc::not_found), run_result2.error().value());
 }
+
+namespace {
+
+// Sets a flag when its last copy is destroyed. A handler captures it to show when the handler is
+// destroyed.
+std::shared_ptr<void> flag_on_destroy(bool& destroyed) {
+    return {nullptr, [&destroyed](void*) { destroyed = true; }};
+}
+
+} // namespace
+
+TEST_CASE(
+    "console command that deregisters itself is destroyed after it returns",
+    "[idfxx][console]"
+) {
+    console_fixture fixture;
+
+    bool destroyed = false;
+    bool deregistered = false;
+    bool destroyed_in_handler = true;
+    auto r = try_register_command(
+        {.name = "once"}, [&, guard = flag_on_destroy(destroyed)](int, char**) {
+            deregistered = try_deregister_command("once").has_value();
+            destroyed_in_handler = destroyed;
+            return 5;
+        }
+    );
+    TEST_ASSERT_TRUE(r.has_value());
+
+    auto first = try_run("once");
+    TEST_ASSERT_TRUE(first.has_value());
+    TEST_ASSERT_EQUAL(5, *first);
+    TEST_ASSERT_TRUE(deregistered);
+    TEST_ASSERT_FALSE(destroyed_in_handler);
+    TEST_ASSERT_TRUE(destroyed);
+
+    auto second = try_run("once");
+    TEST_ASSERT_FALSE(second.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(errc::not_found), second.error().value());
+}
+
+TEST_CASE(
+    "console command that replaces itself is destroyed after it returns",
+    "[idfxx][console]"
+) {
+    console_fixture fixture;
+
+    bool destroyed = false;
+    bool replaced = false;
+    bool destroyed_in_handler = true;
+    auto r = try_register_command(
+        {.name = "swap"}, [&, guard = flag_on_destroy(destroyed)](int, char**) {
+            replaced =
+                try_register_command({.name = "swap"}, [](int, char**) { return 2; }).has_value();
+            destroyed_in_handler = destroyed;
+            return 1;
+        }
+    );
+    TEST_ASSERT_TRUE(r.has_value());
+
+    auto first = try_run("swap");
+    TEST_ASSERT_TRUE(first.has_value());
+    TEST_ASSERT_EQUAL(1, *first);
+    TEST_ASSERT_TRUE(replaced);
+    TEST_ASSERT_FALSE(destroyed_in_handler);
+    TEST_ASSERT_TRUE(destroyed);
+
+    auto second = try_run("swap");
+    TEST_ASSERT_TRUE(second.has_value());
+    TEST_ASSERT_EQUAL(2, *second);
+}
+
+TEST_CASE("console deinit destroys the handlers of all commands", "[idfxx][console]") {
+    bool destroyed = false;
+    {
+        console_fixture fixture;
+        auto r = try_register_command(
+            {.name = "leftover"}, [guard = flag_on_destroy(destroyed)](int, char**) { return 0; }
+        );
+        TEST_ASSERT_TRUE(r.has_value());
+        TEST_ASSERT_FALSE(destroyed);
+    }
+    TEST_ASSERT_TRUE(destroyed);
+}
+
+#if CONFIG_ESP_CONSOLE_UART_DEFAULT || CONFIG_ESP_CONSOLE_UART_CUSTOM
+// The REPL uses uart1, so that it does not take over the console that the test app writes to.
+TEST_CASE("console repl is deleted once when it is destroyed", "[idfxx][console]") {
+    // The second pass shows that the first one released the console and the UART
+    for (int i = 0; i < 2; ++i) {
+        bool destroyed = false;
+        {
+            auto r = repl::make({}, {.port = uart_port::uart1});
+            TEST_ASSERT_TRUE(r.has_value());
+            auto reg = try_register_command(
+                {.name = "leftover"},
+                [guard = flag_on_destroy(destroyed)](int, char**) { return 0; }
+            );
+            TEST_ASSERT_TRUE(reg.has_value());
+            TEST_ASSERT_FALSE(destroyed);
+        }
+        TEST_ASSERT_TRUE(destroyed);
+        TEST_ASSERT_TRUE(heap_caps_check_integrity_all(true));
+    }
+}
+#endif // UART
 
 TEST_CASE("console register rejects an empty command name", "[idfxx][console]") {
     console_fixture fixture;
@@ -360,6 +471,116 @@ TEST_CASE("console repl make rejects invalid config", "[idfxx][console]") {
     auto& nc_tx = held_repl2().emplace(repl::make({}, {.tx_gpio = idfxx::gpio::nc()}));
     TEST_ASSERT_FALSE(nc_tx.has_value());
     TEST_ASSERT_EQUAL(std::to_underlying(errc::invalid_arg), nc_tx.error().value());
+}
+
+// The REPLs use uart1, so that they do not take over the console that the test app writes to.
+TEST_CASE("console repl can be destroyed before its task has run", "[idfxx][console]") {
+    // The task of the REPL has the lowest priority, so it does not run before the destructor starts
+    for (int i = 0; i < 5; ++i) {
+        auto r = repl::make({.priority = 0, .core_affinity = core_id::core_0}, {.port = uart_port::uart1});
+        TEST_ASSERT_TRUE(r.has_value());
+    }
+    idfxx::delay(50ms);
+    TEST_ASSERT_TRUE(heap_caps_check_integrity_all(true));
+}
+
+TEST_CASE("console repl keeps running when another one is created", "[idfxx][console]") {
+    TEST_ASSERT_TRUE(hold_repl(repl::make({}, {.port = uart_port::uart1})).has_value());
+    TEST_ASSERT_TRUE(try_register_command({.name = "kept"}, [](int, char**) { return 7; }).has_value());
+
+    auto& second = held_repl2().emplace(repl::make({}, {.port = uart_port::uart1}));
+    TEST_ASSERT_FALSE(second.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(errc::invalid_state), second.error().value());
+    auto init = try_init();
+    TEST_ASSERT_FALSE(init.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(errc::invalid_state), init.error().value());
+    auto deinit = try_deinit();
+    TEST_ASSERT_FALSE(deinit.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(errc::invalid_state), deinit.error().value());
+
+    TEST_ASSERT_EQUAL(7, try_run("kept").value_or(-1));
+    TEST_ASSERT_EQUAL(0, try_run("help").value_or(-1));
+
+    // The console is free again after the first REPL is destroyed
+    release_held_repls();
+    TEST_ASSERT_TRUE(try_init().has_value());
+    TEST_ASSERT_TRUE(try_deinit().has_value());
+}
+
+TEST_CASE("console help command replaces and is replaced by a command", "[idfxx][console]") {
+    TEST_ASSERT_TRUE(try_init().has_value());
+    int calls = 0;
+    bool destroyed = false;
+    TEST_ASSERT_TRUE(try_register_help_command().has_value());
+    TEST_ASSERT_TRUE(try_register_command(
+        {.name = "help"},
+        [&calls, guard = flag_on_destroy(destroyed)](int, char**) {
+            ++calls;
+            return 5;
+        }
+    ).has_value());
+    TEST_ASSERT_EQUAL(5, try_run("help").value_or(-1));
+    TEST_ASSERT_EQUAL(1, calls);
+
+    TEST_ASSERT_TRUE(try_register_help_command().has_value());
+    TEST_ASSERT_TRUE(destroyed);
+    TEST_ASSERT_EQUAL(0, try_run("help").value_or(-1));
+    TEST_ASSERT_EQUAL(1, calls);
+    TEST_ASSERT_TRUE(try_deinit().has_value());
+}
+
+TEST_CASE("console help command does not leak when it is registered again", "[idfxx][console]") {
+    const auto use_console = [] {
+        TEST_ASSERT_TRUE(try_init().has_value());
+        TEST_ASSERT_TRUE(try_register_help_command().has_value());
+        TEST_ASSERT_TRUE(try_register_help_command().has_value());
+        TEST_ASSERT_TRUE(try_deinit().has_value());
+    };
+    use_console(); // Allocations that are kept, such as locks, happen here
+    idfxx::delay(50ms); // Lets the idle task free the stack of an earlier test's task
+    const auto before = heap_caps_get_free_size(MALLOC_CAP_DEFAULT);
+    for (int i = 0; i < 10; ++i) {
+        use_console();
+    }
+    TEST_ASSERT_EQUAL(before, heap_caps_get_free_size(MALLOC_CAP_DEFAULT));
+}
+
+TEST_CASE("console repl is deleted when the help command is not registered", "[idfxx][console]") {
+    const auto create_repl = [] {
+        TEST_ASSERT_TRUE(hold_repl(repl::make({}, {.port = uart_port::uart1})).has_value());
+    };
+
+    create_repl();
+    TEST_ASSERT_TRUE(try_deregister_help_command().has_value());
+    auto again = try_deregister_help_command();
+    TEST_ASSERT_FALSE(again.has_value());
+    TEST_ASSERT_EQUAL(std::to_underlying(errc::invalid_arg), again.error().value());
+    release_held_repls();
+
+    // Each creation shows that the REPL before it released the console and the UART
+    create_repl();
+    TEST_ASSERT_TRUE(try_deregister_command("help").has_value());
+    release_held_repls();
+
+    // Another command named "help" takes the place of the built-in one
+    create_repl();
+    TEST_ASSERT_TRUE(try_deregister_help_command().has_value());
+    bool destroyed = false;
+    auto custom = try_register_command(
+        {.name = "help"}, [guard = flag_on_destroy(destroyed)](int, char**) { return 0; }
+    );
+    TEST_ASSERT_TRUE(custom.has_value());
+    release_held_repls();
+    TEST_ASSERT_TRUE(destroyed);
+
+    // The console is deinitialized, so it can be initialized again
+    create_repl();
+    TEST_ASSERT_TRUE(try_deregister_help_command().has_value());
+    TEST_ASSERT_TRUE(try_register_help_command().has_value());
+    release_held_repls();
+    TEST_ASSERT_TRUE(try_init().has_value());
+    TEST_ASSERT_TRUE(try_deinit().has_value());
+    TEST_ASSERT_TRUE(heap_caps_check_integrity_all(true));
 }
 #endif // UART
 

@@ -159,7 +159,7 @@ configure. Pass a tag for the other transports, which have no settings.
 
 Console operations use error codes from `idfxx::errc`:
 
-- `invalid_state` - Console not initialized
+- `invalid_state` - Console not initialized, already initialized, or in use by a REPL
 - `invalid_arg` - Invalid command name or empty command line, or an invalid REPL configuration (a
   `max_cmdline_length` of 0, or a UART pin set to `gpio::nc()`)
 - `not_found` - Command not registered
