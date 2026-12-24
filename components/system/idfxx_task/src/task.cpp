@@ -230,7 +230,8 @@ void task::_stop_and_delete() noexcept {
     delete _context;
 }
 
-bool task::_is_running() const noexcept {
+// notify_from_isr() calls it, so it must be in IRAM too.
+bool IRAM_ATTR task::_is_running() const noexcept {
     return _handle != nullptr &&
         _context->state.load(std::memory_order_acquire) == context::state_t::running;
 }
