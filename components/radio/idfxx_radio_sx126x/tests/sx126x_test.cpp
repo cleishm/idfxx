@@ -23,12 +23,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <driver/gpio.h>
+#include <esp_rom_sys.h>
 #include <freertos/FreeRTOS.h>
 #include <optional>
 #include <soc/gpio_struct.h>
+#include <soc/soc_caps.h>
 #include <system_error>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 using namespace quanta::electro_literals;
 using namespace idfxx::radio;
@@ -299,13 +302,43 @@ TEST_CASE("sx126x config defaults", "[idfxx][radio][sx126x]") {
     TEST_ASSERT_FALSE(cfg.warm_start);
 }
 
-TEST_CASE("cad_params defaults match SX126x datasheet recommendations", "[idfxx][radio][sx126x]") {
+TEST_CASE("tcxo_voltage_supported accepts the range of the chip", "[idfxx][radio][sx126x]") {
+    using quanta::electro::millivolts;
+    TEST_ASSERT_FALSE(codec::tcxo_voltage_supported(millivolts{1599}));
+    TEST_ASSERT_TRUE(codec::tcxo_voltage_supported(millivolts{1600}));
+    TEST_ASSERT_TRUE(codec::tcxo_voltage_supported(millivolts{3300}));
+    TEST_ASSERT_FALSE(codec::tcxo_voltage_supported(millivolts{3301}));
+    // Does not fit in 16 bits.
+    TEST_ASSERT_FALSE(codec::tcxo_voltage_supported(millivolts{65'536 + 1700}));
+}
+
+TEST_CASE("cad_det_peak follows the modulation and the scan length", "[idfxx][radio][sx126x]") {
+    using enum sx126x::cad_symbols;
+    const lora_modulation sf7{};
+    TEST_ASSERT_EQUAL_UINT8(22, codec::cad_det_peak(sf7, sym_1));
+    TEST_ASSERT_EQUAL_UINT8(22, codec::cad_det_peak(sf7, sym_2));
+    TEST_ASSERT_EQUAL_UINT8(21, codec::cad_det_peak(sf7, sym_4));
+    TEST_ASSERT_EQUAL_UINT8(20, codec::cad_det_peak(sf7, sym_8));
+    TEST_ASSERT_EQUAL_UINT8(20, codec::cad_det_peak(sf7, sym_16));
+
+    const auto peak = [](spreading_factor sf, bandwidth bw) {
+        return codec::cad_det_peak({.sf = sf, .bw = bw}, sym_2);
+    };
+    TEST_ASSERT_EQUAL_UINT8(20, peak(spreading_factor::sf5, bandwidth::bw_125));
+    TEST_ASSERT_EQUAL_UINT8(27, peak(spreading_factor::sf12, bandwidth::bw_125));
+    TEST_ASSERT_EQUAL_UINT8(27, peak(spreading_factor::sf12, bandwidth::bw_250));
+    TEST_ASSERT_EQUAL_UINT8(27, peak(spreading_factor::sf12, bandwidth::bw_7_8));
+    TEST_ASSERT_EQUAL_UINT8(22, peak(spreading_factor::sf5, bandwidth::bw_500));
+    TEST_ASSERT_EQUAL_UINT8(35, peak(spreading_factor::sf12, bandwidth::bw_500));
+}
+
+TEST_CASE("cad_params defaults to 2 symbols and automatic thresholds", "[idfxx][radio][sx126x]") {
     sx126x::cad_params p{};
-    // Default is 2 symbols = CAD_ON_2_SYMB (0x01), the recommended value.
+    // Default is 2 symbols = CAD_ON_2_SYMB (0x01).
     TEST_ASSERT_TRUE(p.symbols == sx126x::cad_symbols::sym_2);
     TEST_ASSERT_EQUAL_HEX8(0x01, std::to_underlying(p.symbols));
-    TEST_ASSERT_EQUAL(22, p.det_peak);
-    TEST_ASSERT_EQUAL(10, p.det_min);
+    TEST_ASSERT_FALSE(p.det_peak.has_value());
+    TEST_ASSERT_FALSE(p.det_min.has_value());
 }
 
 TEST_CASE("calibrate_image_bytes brackets other frequencies", "[idfxx][radio][sx126x]") {
@@ -399,6 +432,94 @@ TEST_CASE("rf_switch_for drives and holds the RF-switch pins for each mode", "[i
         TEST_ASSERT_FALSE(sw.txen);
         TEST_ASSERT_TRUE(sw.hold);
     }
+}
+
+namespace {
+
+// Plays back one answer and one read per pass to observe_pending().
+struct pending_script {
+    struct pass {
+        idfxx::result<bool> receiving;
+        idfxx::result<std::optional<codec::irq_flags>> irqs;
+    };
+    std::vector<pass> passes;
+    size_t asked = 0;
+    size_t reads = 0;
+
+    idfxx::result<codec::pending_observation> run() {
+        return codec::observe_pending(
+            [&] {
+                TEST_ASSERT_TRUE(asked < passes.size());
+                // The question comes before the read of its pass.
+                TEST_ASSERT_EQUAL_UINT32(reads, asked);
+                return passes[asked++].receiving;
+            },
+            [&] {
+                TEST_ASSERT_EQUAL_UINT32(reads + 1, asked);
+                return passes[reads++].irqs;
+            }
+        );
+    }
+};
+
+} // namespace
+
+TEST_CASE("observe_pending finds out what a listen has come to", "[idfxx][radio][sx126x]") {
+    using codec::irq_flags;
+    using codec::pending_state;
+    using flag = sx126x::irq_flag;
+    const irq_flags none;
+    const std::optional<irq_flags> asleep;
+    const auto failed = idfxx::error(idfxx::errc::fail);
+
+    const auto expect = [](pending_script script, pending_state state, irq_flags irqs) {
+        auto r = script.run();
+        TEST_ASSERT_TRUE(r.has_value());
+        TEST_ASSERT_TRUE(r->state == state);
+        TEST_ASSERT_TRUE(r->irqs == irqs);
+        TEST_ASSERT_EQUAL_UINT32(script.passes.size(), script.asked);
+    };
+
+    // The chip listens, or is in a sleep window.
+    expect({{{true, none}}}, pending_state::listening, none);
+    expect({{{true, asleep}}}, pending_state::listening, none);
+    expect({{{true, irq_flags{flag::preamble_detected}}}}, pending_state::listening, flag::preamble_detected);
+
+    // A packet, also one that ends between the question and the read.
+    expect({{{false, irq_flags{flag::rx_done}}}}, pending_state::packet, flag::rx_done);
+    expect({{{true, irq_flags{flag::rx_done}}}}, pending_state::packet, flag::rx_done);
+    expect({{{false, none}, {false, irq_flags{flag::rx_done}}}}, pending_state::packet, flag::rx_done);
+
+    // A CRC error that an earlier pass read still belongs to the packet.
+    expect(
+        {{{true, irq_flags{flag::crc_err}}, {false, irq_flags{flag::rx_done}}}},
+        pending_state::packet,
+        flag::crc_err | flag::rx_done
+    );
+
+    // A header error that does not end the listen, and one that does.
+    expect({{{true, irq_flags{flag::header_err}}, {true, none}}}, pending_state::listening, flag::header_err);
+    expect(
+        {{{true, irq_flags{flag::header_err}}, {false, none}, {false, none}}}, pending_state::ended, flag::header_err
+    );
+    // One in the last pass: no answer follows it, so the chip does not count as listening.
+    expect(
+        {{{false, none}, {false, none}, {true, irq_flags{flag::header_err}}}}, pending_state::ended, flag::header_err
+    );
+
+    // The chip has stopped, and its IRQ is gone. One wrong answer does not end the listen.
+    expect({{{false, none}, {false, none}, {false, none}}}, pending_state::ended, none);
+    expect({{{false, none}, {true, none}}}, pending_state::listening, none);
+
+    // A failure of either step is returned, so that the caller can try again.
+    for (pending_script script : {pending_script{{{failed, none}}}, pending_script{{{true, failed}}}}) {
+        auto r = script.run();
+        TEST_ASSERT_FALSE(r.has_value());
+        TEST_ASSERT_TRUE(r.error() == idfxx::errc::fail);
+    }
+    // After an error IRQ, which the next call would not see, the listen has ended instead.
+    expect({{{true, irq_flags{flag::crc_err}}, {true, failed}}}, pending_state::ended, flag::crc_err);
+    expect({{{true, irq_flags{flag::header_err}}, {failed, none}}}, pending_state::ended, flag::header_err);
 }
 
 TEST_CASE("next_reception follows a packet from preamble to its end", "[idfxx][radio][sx126x]") {
@@ -1012,10 +1133,14 @@ TEST_CASE("sx126x leaves a packet pending in the chip on request", "[idfxx][radi
     lower_dio1();
     TEST_ASSERT_TRUE(radio->try_start_listening(test_cycle, sx126x::leave_pending).has_value());
     TEST_ASSERT_TRUE(radio->current_mode() == chip_mode::rx);
-    // Nothing is pending, so the listen goes on.
+    // The chip is in a sleep window, so BUSY is high. Nothing is pending, and the listen goes on.
+    idfxx::gpio busy = idfxx::gpio_4;
+    TEST_ASSERT_TRUE(busy.try_set_pull_mode(idfxx::gpio::pull_mode::pullup).has_value());
     auto none = radio->try_adopt_pending();
+    TEST_ASSERT_TRUE(busy.try_set_pull_mode(idfxx::gpio::pull_mode::pulldown).has_value());
     TEST_ASSERT_TRUE(none.has_value());
     TEST_ASSERT_FALSE(none->has_value());
+    TEST_ASSERT_TRUE(radio->current_mode() == chip_mode::rx);
     // The level interrupt must not run the ISR without end while the packet is pending.
     raise_dio1();
     idfxx::delay(past_poll);
@@ -1027,6 +1152,27 @@ TEST_CASE("sx126x leaves a packet pending in the chip on request", "[idfxx][radi
     TEST_ASSERT_TRUE(adopted.error() == idfxx::errc::invalid_crc);
     TEST_ASSERT_TRUE(radio->current_mode() == chip_mode::stdby);
     lower_dio1();
+}
+
+TEST_CASE("sx126x reports a leave_pending listen that has ended", "[idfxx][radio][sx126x][hw]") {
+    auto& radio = make_warm_radio();
+    lower_dio1();
+    const auto check = [&] {
+        TEST_ASSERT_TRUE(radio->current_mode() == chip_mode::rx);
+        // With MISO low, no IRQ is set and the chip reports that it does not receive. This is the
+        // state after a header error whose IRQ was cleared.
+        auto adopted = radio->try_adopt_pending();
+        TEST_ASSERT_FALSE(adopted.has_value());
+        TEST_ASSERT_TRUE(adopted.error() == idfxx::errc::invalid_crc);
+        TEST_ASSERT_TRUE(radio->current_mode() == chip_mode::stdby);
+    };
+    TEST_ASSERT_TRUE(radio->try_start_listening(test_cycle, sx126x::leave_pending).has_value());
+    check();
+    TEST_ASSERT_TRUE(radio->try_start_listening(sx126x::leave_pending).has_value());
+    check();
+    // Without windows, the overload for an optional starts a listen without sleep windows.
+    TEST_ASSERT_TRUE(radio->try_start_listening(std::optional<rx_duty_cycle>{}, sx126x::leave_pending).has_value());
+    check();
 }
 
 TEST_CASE("sx126x starts a listen while the event queue is full", "[idfxx][radio][sx126x][hw]") {
@@ -1152,6 +1298,168 @@ TEST_CASE(
     TEST_ASSERT_TRUE(sent.error() == std::errc::operation_canceled);
 }
 
+#if SOC_CPU_CORES_NUM > 1 && !CONFIG_FREERTOS_UNICORE
+TEST_CASE("sx126x ends a receive completely before a standby returns", "[idfxx][radio][sx126x][hw]") {
+    auto cfg = no_chip_config();
+    // The worker and this task run at the same time.
+    cfg.worker_core = xPortGetCoreID() == 0 ? idfxx::core_id::core_1 : idfxx::core_id::core_0;
+    auto& radio = make_warm_radio(cfg);
+    std::array<std::byte, 16> first{};
+    std::array<std::byte, 16> second{};
+    // Move the standby over the time in which the worker reads the packet.
+    for (uint32_t delay_us = 0; delay_us < 600; delay_us += 15) {
+        lower_dio1();
+        auto old_receive = radio->try_start_receive(first);
+        TEST_ASSERT_TRUE(old_receive.has_value());
+        raise_dio1();
+        esp_rom_delay_us(delay_us);
+        TEST_ASSERT_TRUE(radio->try_standby().has_value());
+        // The packet or the standby has ended the receive.
+        TEST_ASSERT_TRUE(old_receive->done());
+
+        // The old packet does not end the next receive.
+        lower_dio1();
+        auto next_receive = radio->try_start_receive(second);
+        TEST_ASSERT_TRUE(next_receive.has_value());
+        idfxx::delay(std::chrono::milliseconds{3});
+        TEST_ASSERT_FALSE(next_receive->done());
+        TEST_ASSERT_TRUE(radio->current_mode() == chip_mode::rx);
+        TEST_ASSERT_TRUE(radio->try_standby().has_value());
+    }
+}
+#endif
+
+TEST_CASE("sx126x rejects a setting while it is busy", "[idfxx][radio][sx126x][hw]") {
+    auto& radio = make_warm_radio();
+    lower_dio1();
+    const auto check = [&](bool accepted) {
+        const std::array<idfxx::result<void>, 6> results{
+            radio->try_set_frequency(quanta::frequency::hertz{915'000'000}),
+            radio->try_set_output_power(14_dBm),
+            radio->try_set_modulation({}),
+            radio->try_set_packet_params({}),
+            radio->try_set_sync_word(lora_network::private_network),
+            radio->try_set_cad_params({}),
+        };
+        for (const auto& r : results) {
+            TEST_ASSERT_EQUAL(accepted, r.has_value());
+            TEST_ASSERT_TRUE(accepted || r.error() == idfxx::errc::invalid_state);
+        }
+    };
+    check(true);
+
+    TEST_ASSERT_TRUE(radio->try_start_listening().has_value());
+    check(false);
+    TEST_ASSERT_TRUE(radio->current_mode() == chip_mode::rx);
+    TEST_ASSERT_TRUE(radio->try_standby().has_value());
+
+    std::array<std::byte, 16> buf{};
+    auto transmit = radio->try_start_transmit(buf);
+    TEST_ASSERT_TRUE(transmit.has_value());
+    check(false);
+    TEST_ASSERT_TRUE(radio->try_standby().has_value());
+    check(true);
+}
+
+TEST_CASE("sx126x reports its settings, also after a cold sleep", "[idfxx][radio][sx126x][hw]") {
+    auto& radio = make_warm_radio();
+    // A warm-started driver does not know the settings of the chip.
+    TEST_ASSERT_FALSE(radio->frequency().has_value());
+    TEST_ASSERT_FALSE(radio->output_power().has_value());
+    TEST_ASSERT_FALSE(radio->output_ramp().has_value());
+    TEST_ASSERT_FALSE(radio->network().has_value());
+    TEST_ASSERT_FALSE(radio->sync_word().has_value());
+    TEST_ASSERT_FALSE(radio->current_cad_params().has_value());
+
+    const sx126x::cad_params cad{.symbols = sx126x::cad_symbols::sym_4};
+    TEST_ASSERT_TRUE(radio->try_configure({
+                              .frequency = quanta::frequency::hertz{868'000'000},
+                              .output_power = 10_dBm,
+                              .ramp = ramp_time::us_40,
+                              .network = lora_network::private_network,
+                          })
+                         .has_value());
+    TEST_ASSERT_TRUE(radio->try_set_cad_params(cad).has_value());
+    const auto check = [&] {
+        TEST_ASSERT_TRUE(radio->frequency() == quanta::frequency::hertz{868'000'000});
+        TEST_ASSERT_TRUE(radio->output_power() == 10_dBm);
+        TEST_ASSERT_TRUE(radio->output_ramp() == ramp_time::us_40);
+        TEST_ASSERT_TRUE(radio->network() == lora_network::private_network);
+        TEST_ASSERT_TRUE(radio->current_cad_params() == cad);
+    };
+    check();
+    TEST_ASSERT_TRUE(radio->try_sleep(sx126x::sleep_mode::cold).has_value());
+    TEST_ASSERT_TRUE(radio->try_irq_status().has_value());
+    TEST_ASSERT_TRUE(radio->current_mode() == chip_mode::stdby);
+    check();
+
+    // A raw sync word selects no standard network.
+    TEST_ASSERT_TRUE(radio->try_set_sync_word(uint16_t{0x1234}).has_value());
+    TEST_ASSERT_TRUE(radio->sync_word() == uint16_t{0x1234});
+    TEST_ASSERT_FALSE(radio->network().has_value());
+}
+
+TEST_CASE("sx126x does not wake the chip in a long sleep window", "[idfxx][radio][sx126x][hw]") {
+    auto& radio = make_warm_radio();
+    lower_dio1();
+    constexpr rx_duty_cycle cycle{std::chrono::milliseconds{10}, std::chrono::seconds{2}};
+    TEST_ASSERT_TRUE(radio->try_start_listening(cycle).has_value());
+
+    // BUSY is high in a sleep window. The window is longer than busy_timeout.
+    idfxx::gpio busy = idfxx::gpio_4;
+    TEST_ASSERT_TRUE(busy.try_set_pull_mode(idfxx::gpio::pull_mode::pullup).has_value());
+    auto rssi = radio->try_current_rssi();
+    TEST_ASSERT_TRUE(busy.try_set_pull_mode(idfxx::gpio::pull_mode::pulldown).has_value());
+    TEST_ASSERT_FALSE(rssi.has_value());
+    TEST_ASSERT_TRUE(rssi.error() == idfxx::errc::timeout);
+    TEST_ASSERT_TRUE(radio->current_mode() == chip_mode::rx);
+}
+
+TEST_CASE("sx126x completes an operation that follows a sleep", "[idfxx][radio][sx126x][hw]") {
+    auto& radio = make_warm_radio();
+    lower_dio1();
+    TEST_ASSERT_TRUE(radio->try_sleep().has_value());
+    // Longer than the poll period of the worker, which does not poll while the chip sleeps.
+    idfxx::delay(past_poll);
+
+    // tx_done is set but does not raise DIO1, so only the poll can find it.
+    std::array<std::byte, 16> buf{};
+    auto transmit = radio->try_start_transmit(buf);
+    TEST_ASSERT_TRUE(transmit.has_value());
+    set_miso_pull(idfxx::gpio::pull_mode::pullup);
+    auto sent = transmit->try_wait_for(past_poll);
+    set_miso_pull(idfxx::gpio::pull_mode::pulldown);
+    TEST_ASSERT_TRUE(sent.has_value());
+}
+
+TEST_CASE("sx126x::make rejects a bus that cannot transfer a packet", "[idfxx][radio][sx126x][hw]") {
+    isr_service_guard isr;
+    idfxx::spi::bus_config bus_cfg{};
+    bus_cfg.mosi = idfxx::gpio_11;
+    bus_cfg.miso = idfxx::gpio_13;
+    bus_cfg.sclk = idfxx::gpio_12;
+    auto bus = idfxx::spi::master_bus::make(
+        idfxx::spi::host_device::spi2, idfxx::spi::dma_chan::disabled, bus_cfg
+    );
+    TEST_ASSERT_TRUE(bus.has_value());
+    auto cfg = no_chip_config();
+    cfg.warm_start = true;
+    auto radio = sx126x::make(held_bus().emplace(std::move(*bus)), cfg);
+    TEST_ASSERT_FALSE(radio.has_value());
+    TEST_ASSERT_TRUE(radio.error() == idfxx::errc::invalid_arg);
+}
+
+TEST_CASE("sx126x::make rejects a TCXO voltage out of range", "[idfxx][radio][sx126x][hw]") {
+    isr_service_guard isr;
+    auto& bus = make_unpopulated_bus();
+    auto cfg = no_chip_config();
+    cfg.warm_start = true;
+    cfg.tcxo = sx126x::tcxo_config{.voltage = quanta::electro::millivolts{1500}};
+    auto radio = sx126x::make(bus, cfg);
+    TEST_ASSERT_FALSE(radio.has_value());
+    TEST_ASSERT_TRUE(radio.error() == idfxx::errc::invalid_arg);
+}
+
 TEST_CASE("sx126x reports standby after a command wakes the chip", "[idfxx][radio][sx126x][hw]") {
     auto& radio = make_warm_radio();
     constexpr quanta::frequency::hertz carrier{868'000'000};
@@ -1177,7 +1485,9 @@ TEST_CASE("sx1261 rejects +15 dBm at a low frequency", "[idfxx][radio][sx126x][h
     TEST_ASSERT_TRUE(unknown.error() == idfxx::errc::invalid_arg);
     TEST_ASSERT_TRUE(radio->try_set_frequency(quanta::frequency::hertz{868'000'000}).has_value());
     TEST_ASSERT_TRUE(radio->try_set_output_power(15_dBm).has_value());
+    TEST_ASSERT_TRUE(radio->output_power() == 15_dBm);
     TEST_ASSERT_TRUE(radio->try_set_frequency(quanta::frequency::hertz{169'000'000}).has_value());
+    TEST_ASSERT_TRUE(radio->output_power() == 14_dBm);
     auto high = radio->try_set_output_power(15_dBm);
     TEST_ASSERT_FALSE(high.has_value());
     TEST_ASSERT_TRUE(high.error() == idfxx::errc::invalid_arg);
@@ -1503,7 +1813,11 @@ TEST_CASE("sx126x keeps the RF path when destroyed after a warm start", "[idfxx]
     cfg.txen = test_txen;
     auto& radio = make_warm_radio(cfg);
     lower_dio1();
+    // The chip is in a sleep window, so BUSY is high.
+    idfxx::gpio busy = idfxx::gpio_4;
+    TEST_ASSERT_TRUE(busy.try_set_pull_mode(idfxx::gpio::pull_mode::pullup).has_value());
     auto none = radio->try_adopt_pending();
+    TEST_ASSERT_TRUE(busy.try_set_pull_mode(idfxx::gpio::pull_mode::pulldown).has_value());
     TEST_ASSERT_TRUE(none.has_value());
     TEST_ASSERT_FALSE(none->has_value());
     held_radio().reset();

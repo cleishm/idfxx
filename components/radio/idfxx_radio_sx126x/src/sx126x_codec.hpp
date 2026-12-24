@@ -10,6 +10,7 @@
 // SX1261/2 datasheet (DS_SX1261-2_V2.2); section and table references below
 // are to that revision.
 
+#include <idfxx/error>
 #include <idfxx/flags>
 #include <idfxx/radio/airtime.hpp>
 #include <idfxx/radio/sx126x.hpp>
@@ -108,8 +109,46 @@ pack_packet_params(const lora_packet_params& p) noexcept {
 }
 
 // =============================================================================
+// Channel scan (SetCadParams, DS §13.4.7)
+// =============================================================================
+
+/// Detector minimum threshold (cadDetMin) of Semtech's driver.
+inline constexpr uint8_t cad_det_min = 10;
+
+/// Detector peak threshold (cadDetPeak) for a scan of `symbols` symbols. The
+/// datasheet gives no values. These are the values of Semtech's driver
+/// (ral_sx126x_get_lora_cad_det_peak in Lora-net/SWL2001). It has none for
+/// bandwidths below 125 kHz, so those use the values for 125 kHz.
+[[nodiscard]] constexpr uint8_t
+cad_det_peak(const lora_modulation& mod, sx126x::cad_symbols symbols) noexcept {
+    constexpr std::array<uint8_t, 8> bw_500{22, 23, 25, 26, 30, 31, 33, 35}; // SF5 to SF12
+    constexpr std::array<uint8_t, 8> other{20, 21, 22, 24, 24, 25, 27, 27};
+    const size_t row = std::to_underlying(mod.sf) - std::to_underlying(spreading_factor::sf5);
+    uint8_t peak = (mod.bw == bandwidth::bw_500 ? bw_500 : other)[row];
+    // A longer scan can use a lower threshold.
+    switch (symbols) {
+    case sx126x::cad_symbols::sym_1:
+    case sx126x::cad_symbols::sym_2:
+        break;
+    case sx126x::cad_symbols::sym_4:
+        peak -= 1;
+        break;
+    case sx126x::cad_symbols::sym_8:
+    case sx126x::cad_symbols::sym_16:
+        peak -= 2;
+        break;
+    }
+    return peak;
+}
+
+// =============================================================================
 // TCXO control (SetDIO3AsTCXOCtrl, DS §13.3.6, opcode 0x97)
 // =============================================================================
+
+/// Whether the chip can supply a TCXO with this voltage (table 13-35).
+[[nodiscard]] constexpr bool tcxo_voltage_supported(quanta::electro::millivolts mv) noexcept {
+    return mv.count() >= 1600 && mv.count() <= 3300;
+}
 
 /// SetDIO3AsTCXOCtrl voltage byte (table 13-35) for a TCXO supply voltage in
 /// mV: the index of the highest supported voltage
@@ -475,6 +514,68 @@ inline constexpr int64_t no_edge = -1;
 [[nodiscard]] constexpr bool
 edge_ends_packet(int64_t edge_us, irq_flags irqs, irq_flags dio1_mask) noexcept {
     return edge_us != no_edge && ((irqs & dio1_mask) - irq_flag::crc_err) == irq_flag::rx_done;
+}
+
+/// What a leave_pending listen has come to.
+enum class pending_state {
+    /// The chip listens, and it holds no packet.
+    listening,
+    /// The chip holds a packet.
+    packet,
+    /// The chip does not listen, and it holds no packet.
+    ended,
+};
+
+/// The result of observe_pending().
+struct pending_observation {
+    pending_state state;
+    /// All IRQs that the reads returned.
+    irq_flags irqs;
+};
+
+/// Finds out whether a leave_pending listen goes on, holds a packet, or has
+/// ended.
+///
+/// - `ask` returns a `result<bool>`: whether the chip receives.
+/// - `read` returns a `result<std::optional<irq_flags>>`: the IRQs, which it
+///   also clears, or no value if the chip is in a sleep window.
+///
+/// The chip goes on between these steps. The question therefore comes before the
+/// read: if the chip has stopped at a packet, the read finds its rx_done. An error
+/// IRQ can have ended the listen after the question, so ask again after each one.
+/// The chip counts as listening only after an answer that no error IRQ follows. It
+/// counts as stopped only after several passes, because one answer can be wrong.
+///
+/// The reads clear the IRQs, so the result keeps those of every pass. Once a read
+/// has returned an error IRQ, a later failure ends the listen, because a repeated
+/// call would not see that IRQ.
+template<typename Ask, typename Read>
+[[nodiscard]] result<pending_observation> observe_pending(Ask&& ask, Read&& read) {
+    constexpr int passes = 3;
+    constexpr irq_flags errors = irq_flag::header_err | irq_flag::crc_err;
+    irq_flags all;
+    for (int pass = 0; pass < passes; ++pass) {
+        result<bool> receiving = ask();
+        result<std::optional<irq_flags>> irqs =
+            receiving ? read() : result<std::optional<irq_flags>>{error(receiving.error())};
+        if (!irqs) {
+            if (all.contains_any(errors)) {
+                break;
+            }
+            return error(irqs.error());
+        }
+        if (!*irqs) {
+            return pending_observation{pending_state::listening, all};
+        }
+        all |= **irqs;
+        if (all.contains(irq_flag::rx_done)) {
+            return pending_observation{pending_state::packet, all};
+        }
+        if (*receiving && !(*irqs)->contains_any(errors)) {
+            return pending_observation{pending_state::listening, all};
+        }
+    }
+    return pending_observation{pending_state::ended, all};
 }
 
 /// Shortest time on air of a packet of `length` bytes that the chip receives

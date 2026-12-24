@@ -148,6 +148,41 @@ enum class ramp_time : uint8_t {
     us_3400, ///< ~3.4 ms ramp-up.
 };
 
+/// @cond INTERNAL
+namespace detail {
+
+/// Channel bandwidth in units of 1/6 Hz. Every LoRa bandwidth is 125 kHz
+/// divided by 2^n or by 3·2^n, so this unit makes each exact value an
+/// integer. For example, `bw_41_7` is 125/3 kHz, not 41.7 kHz.
+[[nodiscard]] constexpr uint64_t channel_bandwidth_sixth_hz(bandwidth bw) noexcept {
+    switch (bw) {
+    case bandwidth::bw_7_8:
+        return 46'875; // 125/16 kHz
+    case bandwidth::bw_10_4:
+        return 62'500; // 125/12 kHz
+    case bandwidth::bw_15_6:
+        return 93'750; // 125/8 kHz
+    case bandwidth::bw_20_8:
+        return 125'000; // 125/6 kHz
+    case bandwidth::bw_31_25:
+        return 187'500; // 125/4 kHz
+    case bandwidth::bw_41_7:
+        return 250'000; // 125/3 kHz
+    case bandwidth::bw_62_5:
+        return 375'000; // 125/2 kHz
+    case bandwidth::bw_125:
+        return 750'000;
+    case bandwidth::bw_250:
+        return 1'500'000;
+    case bandwidth::bw_500:
+        return 3'000'000;
+    }
+    return 750'000; // safe default = 125 kHz
+}
+
+} // namespace detail
+/// @endcond
+
 /**
  * @headerfile <idfxx/radio/types>
  * @brief LoRa modulation parameters.
@@ -159,11 +194,40 @@ struct lora_modulation {
     bandwidth bw = bandwidth::bw_125;
     /// Forward-error-correction coding rate.
     coding_rate cr = coding_rate::cr_4_5;
-    /// Enable low-data-rate optimization (recommended at SF11/SF12 on narrow bandwidths).
-    bool low_data_rate_optimize = false;
+    /// Low-data-rate optimization: `true` is on, `false` is off, and
+    /// `std::nullopt` is automatic. The automatic setting is on when a symbol
+    /// takes 16.38 ms or longer. For example, it is on for SF11 and SF12 at
+    /// 125 kHz, and for SF12 at 250 kHz.
+    ///
+    /// Both ends of a link must use the same setting. Set an explicit value when
+    /// the other end does not use the setting that the automatic one selects.
+    /// @ref is_low_data_rate_optimized returns the setting in effect.
+    std::optional<bool> low_data_rate_optimize = std::nullopt;
+
+    /**
+     * @brief Returns whether low-data-rate optimization is in effect.
+     *
+     * Returns the value of @ref low_data_rate_optimize when it has one.
+     * Otherwise, it returns the automatic setting for the spreading factor and
+     * the bandwidth.
+     *
+     * @return true if low-data-rate optimization is on.
+     */
+    [[nodiscard]] constexpr bool is_low_data_rate_optimized() const noexcept {
+        // A symbol lasts 2^SF / BW. With the bandwidth in 1/6 Hz, the time in µs
+        // is 2^SF · 6e6 / BW.
+        constexpr uint64_t threshold_us = 16'380;
+        return low_data_rate_optimize.value_or(
+            (uint64_t{1} << std::to_underlying(sf)) * 6'000'000 >=
+            threshold_us * detail::channel_bandwidth_sixth_hz(bw)
+        );
+    }
 
     /**
      * @brief Compares two modulation-parameter sets for equality.
+     *
+     * An automatic @ref low_data_rate_optimize is not equal to an explicit value,
+     * even when both have the same effect.
      */
     [[nodiscard]] constexpr bool operator==(const lora_modulation&) const noexcept = default;
 };
@@ -173,11 +237,20 @@ struct lora_modulation {
  * @brief LoRa packet framing parameters.
  */
 struct lora_packet_params {
-    uint16_t preamble_length = 8;               ///< Preamble length in symbols.
-    header_type header = header_type::variable; ///< Header mode (variable or fixed).
-    uint8_t payload_length = 0xFF;              ///< Payload length, used only in fixed-header mode.
-    bool crc_on = true;                         ///< Enable CRC.
-    bool invert_iq = false;                     ///< Invert I/Q (for downlink / gateway use).
+    /// Preamble length in symbols. SF5 and SF6 need a preamble of at least 12
+    /// symbols.
+    uint16_t preamble_length = 8;
+    /// Header mode (variable or fixed).
+    header_type header = header_type::variable;
+    /// Payload length for reception, in bytes. With a fixed-length header, it is
+    /// the length of every packet that the radio receives. With a variable-length
+    /// header, it is the longest payload that the receiver accepts. A transmitted
+    /// packet has the length of its own payload.
+    uint8_t payload_length = 0xFF;
+    /// Enable CRC.
+    bool crc_on = true;
+    /// Invert I/Q (for downlink / gateway use).
+    bool invert_iq = false;
 
     /**
      * @brief Compares two packet-framing-parameter sets for equality.

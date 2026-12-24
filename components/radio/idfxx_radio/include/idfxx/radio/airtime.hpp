@@ -28,50 +28,27 @@ namespace idfxx::radio {
 /// @cond INTERNAL
 namespace detail {
 
-/// Channel bandwidth in units of 1/6 Hz. Every LoRa bandwidth is 125 kHz
-/// divided by 2^n or by 3·2^n, so this unit makes each exact value an
-/// integer. For example, `bw_41_7` is 125/3 kHz, not 41.7 kHz.
-[[nodiscard]] constexpr uint64_t channel_bandwidth_sixth_hz(bandwidth bw) noexcept {
-    switch (bw) {
-    case bandwidth::bw_7_8:
-        return 46'875; // 125/16 kHz
-    case bandwidth::bw_10_4:
-        return 62'500; // 125/12 kHz
-    case bandwidth::bw_15_6:
-        return 93'750; // 125/8 kHz
-    case bandwidth::bw_20_8:
-        return 125'000; // 125/6 kHz
-    case bandwidth::bw_31_25:
-        return 187'500; // 125/4 kHz
-    case bandwidth::bw_41_7:
-        return 250'000; // 125/3 kHz
-    case bandwidth::bw_62_5:
-        return 375'000; // 125/2 kHz
-    case bandwidth::bw_125:
-        return 750'000;
-    case bandwidth::bw_250:
-        return 1'500'000;
-    case bandwidth::bw_500:
-        return 3'000'000;
-    }
-    return 750'000; // safe default = 125 kHz
-}
-
 // Every size_t length gives the correct air time, with no overflow, because size_t has 32 bits.
 // The longest packet takes about 3.6e15 µs: SIZE_MAX bytes at SF12, BW 7.8 kHz, CR 4/8 and
 // low-data-rate optimization, with a CRC, an explicit header and a 65535-symbol preamble.
 static_assert(SIZE_MAX <= UINT32_MAX, "the air-time arithmetic requires a 32-bit size_t");
+
+/// Whether `sf` is SF5 or SF6. Their packets have a different layout from those
+/// of the other spreading factors.
+[[nodiscard]] constexpr bool is_sf5_or_sf6(spreading_factor sf) noexcept {
+    return sf <= spreading_factor::sf6;
+}
 
 /// Number of LoRa symbols that carry the payload. This is the `8 + ...` term of
 /// the Semtech air-time equation. Inputs map to the standard symbols: PL = payload
 /// bytes, IH = implicit (fixed) header, CRC = CRC enabled, DE = low-data-rate
 /// optimization, CR = coding-rate index 1..4 (cr_4_5..cr_4_8).
 ///
-/// Exact for SF7–SF12. SF5/SF6 reuse the SF7–SF12 coefficients and are
-/// therefore approximate (see @ref time_on_air).
+/// SF5 and SF6 have a smaller constant term than the other spreading factors,
+/// and low-data-rate optimization has no effect on them.
 ///
 /// The arithmetic is in int64_t. For SIZE_MAX bytes the numerator is at most
-/// about 3.4e10 and the result at most about 2.3e10 symbols.
+/// about 3.4e10 and the result at most about 1.4e10 symbols.
 [[nodiscard]] constexpr uint64_t payload_symbols(
     spreading_factor sf,
     coding_rate cr,
@@ -84,17 +61,19 @@ static_assert(SIZE_MAX <= UINT32_MAX, "the air-time arithmetic requires a 32-bit
     const int64_t cr_n = static_cast<int64_t>(std::to_underlying(cr)) - 4; // 1..4
     const int64_t crc = crc_on ? 1 : 0;
     const int64_t ih = (header == header_type::fixed) ? 1 : 0; // implicit header
-    const int64_t de = low_data_rate_optimize ? 1 : 0;
+    const bool short_sf = is_sf5_or_sf6(sf);
+    const int64_t de = (low_data_rate_optimize && !short_sf) ? 1 : 0;
+    const int64_t base = short_sf ? 20 : 28;
     const int64_t pl = static_cast<int64_t>(payload_length);
 
-    // numerator = 8·PL − 4·SF + 28 + 16·CRC − 20·IH. Clamping it to zero here is
+    // numerator = 8·PL − 4·SF + base + 16·CRC − 20·IH. Clamping it to zero here is
     // equivalent to the classic `max(ceil(...)·(CR+4), 0)`: a non-positive
     // numerator contributes no extra symbols beyond the fixed eight.
-    int64_t numerator = 8 * pl - 4 * sf_n + 28 + 16 * crc - 20 * ih;
+    int64_t numerator = 8 * pl - 4 * sf_n + base + 16 * crc - 20 * ih;
     if (numerator < 0) {
         numerator = 0;
     }
-    // At least 12, because the spreading factor is at least 5.
+    // At least 20, for SF5 and for SF7 with low-data-rate optimization.
     const int64_t denominator = 4 * (sf_n - 2 * de);
     // ceil of a non-negative ratio
     const int64_t ceil_term = (numerator + denominator - 1) / denominator;
@@ -102,8 +81,11 @@ static_assert(SIZE_MAX <= UINT32_MAX, "the air-time arithmetic requires a 32-bit
 }
 
 /// Symbols that every packet sends after its preamble and before its header,
-/// times 4: the 2 symbols of sync word and the 2.25 symbols of start of frame.
-inline constexpr uint64_t sync_and_sfd_symbols_x4 = 17;
+/// times 4. They are the sync word and the start of frame: 6.25 symbols for SF5
+/// and SF6, and 4.25 symbols for the other spreading factors.
+[[nodiscard]] constexpr uint64_t sync_and_sfd_symbols_x4(spreading_factor sf) noexcept {
+    return is_sf5_or_sf6(sf) ? 25 : 17;
+}
 
 /// Symbols of the header block, which carries a variable-length header.
 inline constexpr uint64_t header_block_symbols = 8;
@@ -118,7 +100,7 @@ enum class rounding { nearest, down, up };
 /// The product `symbols_x4 · 2^SF · 6e6` can exceed 64 bits, so the function
 /// splits `2^SF · 6e6 / (4 · BW)` into a whole part and a remainder. The whole
 /// part is at most 2^17 and the remainder is less than 1.2e7. For the longest
-/// packet, `symbols_x4` is less than 2^37, so each product fits in 64 bits.
+/// packet, `symbols_x4` is less than 2^36, so each product fits in 64 bits.
 [[nodiscard]] constexpr std::chrono::microseconds
 symbols_duration(const lora_modulation& mod, uint64_t symbols_x4, rounding r) noexcept {
     const uint64_t per_symbol_x4 = (uint64_t{1} << std::to_underlying(mod.sf)) * 6'000'000ull;
@@ -148,11 +130,18 @@ symbols_duration(const lora_modulation& mod, uint64_t symbols_x4, rounding r) no
 preamble_stage_time(const lora_modulation& mod, const lora_packet_params& pkt) noexcept {
     const uint64_t after_preamble = pkt.header == header_type::fixed
         ? payload_symbols(
-              mod.sf, mod.cr, pkt.header, pkt.crc_on, mod.low_data_rate_optimize, pkt.payload_length
+              mod.sf,
+              mod.cr,
+              pkt.header,
+              pkt.crc_on,
+              mod.is_low_data_rate_optimized(),
+              pkt.payload_length
           )
         : header_block_symbols;
     return symbols_duration(
-        mod, (pkt.preamble_length + after_preamble) * 4 + sync_and_sfd_symbols_x4, rounding::up
+        mod,
+        (pkt.preamble_length + after_preamble) * 4 + sync_and_sfd_symbols_x4(mod.sf),
+        rounding::up
     );
 }
 
@@ -164,17 +153,26 @@ preamble_stage_time(const lora_modulation& mod, const lora_packet_params& pkt) n
  *
  * Returns how long the radio occupies the channel transmitting (or receiving)
  * a packet of @p payload_length bytes under the given modulation and framing,
- * using the classic Semtech air-time equation:
+ * using the Semtech air-time equation:
  *
  *     Ts        = 2^SF / BW
- *     nPayload  = 8 + max(ceil((8·PL − 4·SF + 28 + 16·CRC − 20·IH)
+ *     nPayload  = 8 + max(ceil((8·PL − 4·SF + A + 16·CRC − 20·IH)
  *                              / (4·(SF − 2·DE))) · (CR + 4), 0)
- *     T         = (preamble_length + 4.25)·Ts + nPayload·Ts
+ *     T         = (preamble_length + S)·Ts + nPayload·Ts
  *
- * where DE is `mod.low_data_rate_optimize`, IH is set for a fixed
- * (implicit) header, CRC follows `pkt.crc_on`, and CR is the coding-rate
- * index. The result is rounded to the nearest microsecond. The computation is
- * exact integer arithmetic, so it is usable in `static_assert`.
+ * The terms are:
+ * - PL is @p payload_length.
+ * - CRC is 1 when `pkt.crc_on` is set, and 0 otherwise.
+ * - IH is 1 for a fixed (implicit) header, and 0 otherwise.
+ * - DE is 1 when @ref lora_modulation::is_low_data_rate_optimized returns true,
+ *   and 0 otherwise. For SF5 and SF6, DE is always 0.
+ * - CR is the coding-rate index, from 1 (4/5) to 4 (4/8).
+ * - A is 20 for SF5 and SF6, and 28 for SF7 to SF12.
+ * - S is the number of symbols of the sync word and the start of frame. It is
+ *   6.25 for SF5 and SF6, and 4.25 for SF7 to SF12.
+ *
+ * The result is rounded to the nearest microsecond. The computation is exact
+ * integer arithmetic, so it is usable in `static_assert`.
  *
  * @param mod            Modulation parameters (spreading factor, bandwidth,
  *                       coding rate, low-data-rate optimization).
@@ -186,10 +184,6 @@ preamble_stage_time(const lora_modulation& mod, const lora_packet_params& pkt) n
  *                       air time that such a packet would take, although a
  *                       transceiver cannot send it.
  * @return The packet's time-on-air.
- *
- * @note The equation is exact for spreading factors SF7–SF12. SF5 and SF6 reuse
- *       the SF7–SF12 coefficients and so are approximate.
- *       TODO: add the SF5/SF6 special-case coefficients for exact short-range air-time.
  *
  * @code
  * using namespace std::chrono_literals;
@@ -205,13 +199,13 @@ preamble_stage_time(const lora_modulation& mod, const lora_packet_params& pkt) n
     size_t payload_length
 ) noexcept {
     const uint64_t n_payload = detail::payload_symbols(
-        mod.sf, mod.cr, pkt.header, pkt.crc_on, mod.low_data_rate_optimize, payload_length
+        mod.sf, mod.cr, pkt.header, pkt.crc_on, mod.is_low_data_rate_optimized(), payload_length
     );
 
-    // Total symbol count scaled ×4 so the 4.25-symbol sync word and start of
-    // frame stay integral.
+    // Total symbol count scaled ×4, so that the quarter symbol of the start of
+    // frame stays integral.
     const uint64_t n_symbol_x4 = (static_cast<uint64_t>(pkt.preamble_length) + n_payload) * 4 +
-        detail::sync_and_sfd_symbols_x4;
+        detail::sync_and_sfd_symbols_x4(mod.sf);
     return detail::symbols_duration(mod, n_symbol_x4, detail::rounding::nearest);
 }
 

@@ -61,6 +61,8 @@ inline constexpr uint8_t op_read_buffer = 0x1E;    // §13.2.4 ReadBuffer
 inline constexpr uint8_t op_set_dio_irq_params = 0x08;    // §13.3.1 SetDioIrqParams
 inline constexpr uint8_t op_get_irq_status = 0x12;        // §13.3.3 GetIrqStatus
 inline constexpr uint8_t op_clear_irq_status = 0x02;      // §13.3.4 ClearIrqStatus
+inline constexpr uint8_t op_get_device_errors = 0x17;     // §13.6.1 GetDeviceErrors
+inline constexpr uint8_t op_clear_device_errors = 0x07;   // §13.6.2 ClearDeviceErrors
 inline constexpr uint8_t op_set_dio2_as_rf_switch = 0x9D; // §13.3.5 SetDIO2AsRfSwitchCtrl
 inline constexpr uint8_t op_set_dio3_as_tcxo_ctrl = 0x97; // §13.3.6 SetDIO3AsTCXOCtrl
 
@@ -354,10 +356,14 @@ struct sx126x::state {
     // disabled once its handler is removed. Guarded by `service_mu`.
     bool closing = false;
 
-    // Whether the chip raises DIO1 only for rx_done, as in a leave_pending
-    // listen, rather than for the IRQs in dio1_mask(). Written under `mode_mu`.
-    // The worker and reception_state() read it without the mutex.
-    std::atomic<bool> dio1_rx_done_only{false};
+    // Whether the chip raises DIO1 only for the IRQs in `pending_irqs`, as in a
+    // leave_pending listen, rather than for the IRQs in dio1_mask(). Written
+    // under `mode_mu`. The worker and reception_state() read it without the
+    // mutex.
+    std::atomic<bool> dio1_narrowed{false};
+    std::atomic<uint16_t> pending_irqs{
+        idfxx::to_underlying(sx126x_internal::irq_flags{sx126x_internal::irq_flag::rx_done})
+    };
 
     // Whether wait_busy_waking() has woken the chip since the warm start, since
     // the leave_pending listen started, or since the last SetSleep. The
@@ -421,10 +427,10 @@ struct sx126x::state {
         return cfg.dio1_mask.value_or(sx126x_internal::default_irq_mask);
     }
 
-    /// IRQs that raise DIO1 now: only rx_done in a leave_pending listen, and
+    /// IRQs that raise DIO1 now: `pending_irqs` in a leave_pending listen, and
     /// otherwise the IRQs in dio1_mask().
     [[nodiscard]] sx126x_internal::irq_flags routed_dio1_mask() const noexcept {
-        return dio1_rx_done_only ? irq_flag::rx_done : dio1_mask();
+        return dio1_narrowed ? sx126x_internal::irq_flags{pending_irqs.load()} : dio1_mask();
     }
 
     // Time of the latest DIO1 rising edge since the IRQs on DIO1 were last
@@ -446,13 +452,17 @@ struct sx126x::state {
     std::atomic<uint32_t> duty_sleep_us{0};
 
     // Whether a cold sleep has lost the chip's configuration. wake_chip() then
-    // writes the driver's defaults again. Guarded by `mode_mu`.
+    // restores it. Guarded by `mode_mu`.
     bool config_lost = false;
 
     // Whether the receive timer of a duty-cycled listen can still run in the
     // chip. The chip does not stop it when a packet ends the listen (errata
     // §15.3), and it could end a later operation. Guarded by `mode_mu`.
     bool rx_timer_may_run = false;
+
+    // Whether the chip is in standby with the crystal oscillator. Written under
+    // `mode_mu`.
+    bool standby_xosc = false;
 
     // SX1261 only: whether the PA can have the duty cycle of +15 dBm, and
     // whether the frequency forbids that duty cycle, or is unknown. Guarded by `mode_mu`.
@@ -471,11 +481,23 @@ struct sx126x::state {
     // of a preamble stage.
     lora_packet_params last_packet_params{};
 
-    // Most-recent modulation written via set_modulation. It is std::nullopt
-    // until then: a cold start does not write the modulation, and a warm
-    // start keeps the modulation that the chip already has. Written under
-    // `mu`. The worker reads it under `mu` for the receive time of a packet.
+    // Most-recent modulation written. A warm start keeps the modulation that the
+    // chip already has, so it is std::nullopt until set_modulation. Written under
+    // both `mode_mu` and `mu`, and read under either of them. The worker reads it
+    // under `mu` for the receive time of a packet.
     std::optional<lora_modulation> last_modulation;
+
+    // The other settings that the driver has written, as last_modulation. After a
+    // cold sleep, apply_config() writes them again. The carrier frequency is in
+    // Hz, and only `mode_mu` guards it.
+    struct tx_power {
+        int8_t level;
+        ramp_time ramp;
+    };
+    std::optional<uint64_t> frequency;
+    std::optional<tx_power> output_power;
+    std::optional<uint16_t> sync_word;
+    std::optional<sx126x::cad_params> cad;
 
     /// Updates `rx_progress` after a read of the IRQ register that found the
     /// bits `irqs` set and cleared the bits `cleared`. Requires `mu` held.
@@ -624,6 +646,9 @@ struct sx126x::state {
     /// status byte reports RX. A read that fails also counts as receiving.
     /// Requires `mu` held. Does not wake the chip.
     [[nodiscard]] bool chip_listening();
+
+    /// As chip_listening(), but returns the error of a read that fails.
+    [[nodiscard]] result<bool> try_chip_listening();
 };
 
 // External-linkage helpers that sx126x.cpp and sx126x_isr.cpp share.
