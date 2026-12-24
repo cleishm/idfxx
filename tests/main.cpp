@@ -7,6 +7,8 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
+#include <cstdio>
+
 #include "test_cleanup.hpp"
 
 // Unity calls this after each test, including one that failed an assertion.
@@ -32,8 +34,11 @@ extern "C" void app_main()
     UNITY_END();
 
 #ifdef CONFIG_IDF_TARGET_QEMU
-    // Print sentinel for CI to detect test completion and exit QEMU early
-    idfxx::log::info("test", "### TESTS COMPLETE ###");
+    // Print sentinel for CI to detect test completion and exit QEMU early. The sentinel does not
+    // go through the log, because under log v2 in QEMU the log cannot print the text of a line (see
+    // config/sdkconfig.log-v2).
+    std::puts("### TESTS COMPLETE ###");
+    std::fflush(stdout);
 
     // Halt after the tests complete. CI kills QEMU when it finds the sentinel in the output.
     while (true) {
