@@ -370,7 +370,12 @@ result<void> task::_try_join(TickType_t ticks) {
     return {};
 }
 
-bool IRAM_ATTR task::resume_from_isr() noexcept {
+// The *_from_isr() methods can run while the flash cache is disabled. IRAM_ATTR places only the
+// method itself in IRAM. The flatten attribute inlines _is_running() and the atomic load that it
+// calls, which are otherwise in flash. The attribute has no effect at -O0
+// (CONFIG_COMPILER_OPTIMIZATION_NONE). At that level, the methods call code in flash, and must not
+// run while the flash cache is disabled.
+[[gnu::flatten]] bool IRAM_ATTR task::resume_from_isr() noexcept {
     if (!_is_running()) {
         return false;
     }
@@ -385,7 +390,7 @@ result<void> task::try_notify() {
     return {};
 }
 
-bool IRAM_ATTR task::notify_from_isr() noexcept {
+[[gnu::flatten]] bool IRAM_ATTR task::notify_from_isr() noexcept {
     if (!_is_running()) {
         return false;
     }
