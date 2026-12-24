@@ -136,8 +136,8 @@ public:
      * Equivalent to the free function @ref idfxx::radio::rx_duty_cycle_for
      * called with these arguments:
      * - @ref modulation.
-     * - The configured preamble length. Senders on the link are assumed to use
-     *   the same @ref packet_params.
+     * - @ref packet_params. Senders on the link are assumed to use the same
+     *   packet parameters.
      * - The driver's minimum worthwhile sleep window. This window includes any
      *   oscillator start-up time that the chip needs on each wake (e.g. the
      *   SX126x TCXO delay).
@@ -158,7 +158,7 @@ public:
     [[nodiscard]] std::optional<rx_duty_cycle>
     rx_duty_cycle_for(uint16_t min_symbols = 8) const noexcept {
         return idfxx::radio::rx_duty_cycle_for(
-            _modulation, _packet_params.preamble_length, min_symbols, do_rx_duty_cycle_min_sleep()
+            _modulation, _packet_params, min_symbols, do_rx_duty_cycle_min_sleep()
         );
     }
 
@@ -219,7 +219,8 @@ public:
      * the payload.
      *
      * @param rx_period    Time to listen in each cycle.
-     * @param sleep_period Time to sleep in each cycle.
+     * @param sleep_period Time to sleep in each cycle. It includes the time that
+     *                     the radio needs to go to sleep and to wake.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error on failure, including `errc::invalid_arg` for a
      *         non-positive @p rx_period or @p sleep_period, and `errc::invalid_state`
@@ -260,7 +261,7 @@ public:
      *         a transmit, channel scan or single-shot receive is in progress.
      *
      * @code
-     * radio.start_listening(idfxx::radio::rx_duty_cycle_for(mod, pkt.preamble_length));
+     * radio.start_listening(radio.rx_duty_cycle_for());
      * @endcode
      */
     void start_listening(const std::optional<rx_duty_cycle>& cycle) {
@@ -364,7 +365,8 @@ public:
     /**
      * @brief Starts duty-cycled (periodic) receive for low-power listening.
      * @param rx_period    Time to listen in each cycle.
-     * @param sleep_period Time to sleep in each cycle.
+     * @param sleep_period Time to sleep in each cycle. It includes the time that
+     *                     the radio needs to go to sleep and to wake.
      * @return Success, or an error.
      * @retval invalid_arg @p rx_period or @p sleep_period is not positive, or is shorter than the
      * radio supports.

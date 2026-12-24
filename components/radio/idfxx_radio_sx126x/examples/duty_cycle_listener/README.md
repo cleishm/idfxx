@@ -8,15 +8,16 @@ checking that the channel is clear.
 - Installing the GPIO interrupt service with `idfxx::gpio::install_isr_service()`, which the radio
   driver needs
 - Setting up an SPI bus with `idfxx::spi::master_bus`
-- Creating an `idfxx::event_loop` and passing it to the radio, so it posts `rx_done` and `cad_done`
-  events
+- Creating an `idfxx::event_loop` and passing it to the radio, so it posts its events
+  there
 - Creating an `idfxx::radio::sx126x` from a config with its control pins and TCXO settings
 - Setting the frequency, transmit power, LoRa modulation and a long 64-symbol preamble with
   `configure()`
-- Handling `idfxx::radio::rx_done` and `idfxx::radio::cad_done` with `listener_add()`, and reading
-  the packet with `try_read_received()`
+- Handling `idfxx::radio::rx_done`, `idfxx::radio::crc_error` and `idfxx::radio::cad_done` with
+  `listener_add()`, and reading the packet with `try_read_received()`
 - Working out listen and sleep windows from the modulation with `rx_duty_cycle_for()`
-- Listening in low-power duty-cycled mode with `start_listening()`
+- Listening in low-power duty-cycled mode with `start_listening()`, and starting the listen again
+  when a packet ends it. An `idfxx::event_group` tells the main loop about each packet
 - Stopping with `standby()` and checking the channel is clear with `channel_busy()` before sending
   (listen-before-talk)
 - Sending without blocking with `start_transmit()`, then waiting on the returned future with
@@ -24,8 +25,8 @@ checking that the channel is clear.
 - Catching `std::system_error` to log radio errors
 
 The example uses the exception-based API (`CONFIG_COMPILER_CXX_EXCEPTIONS=y` in
-`sdkconfig.defaults`), with `try_read_received()` and `try_wait_for()` where it handles failures and
-carries on.
+`sdkconfig.defaults`), with `try_read_received()`, `try_wait_until()` and `try_wait_for()` where it
+handles failures and carries on.
 
 ## Hardware required
 

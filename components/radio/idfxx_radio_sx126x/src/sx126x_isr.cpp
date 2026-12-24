@@ -10,6 +10,7 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <esp_attr.h>
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <memory>
@@ -41,24 +42,10 @@ void park_and_complete(sx126x::state& s, internal::driver_activity expected, Fil
     if (s.driver_state != expected) {
         return;
     }
-    s.mode = chip_mode::stdby;
-    sx126x_set_rf_switch(s, chip_mode::stdby);
-    s.driver_state = internal::driver_activity::idle;
+    s.set_idle(chip_mode::stdby);
     if (auto latch = std::move(s.active_op)) {
         fill(*latch);
         latch->complete();
-    }
-}
-
-// Posts an event if an event loop is configured. The worker has no caller to
-// return an error to, so it logs the failure.
-template<typename... Args>
-void post_event(event_loop* loop, const Args&... args) {
-    if (!loop) {
-        return;
-    }
-    if (auto r = loop->try_post(args...); !r) {
-        ESP_LOGW(TAG, "failed to post an event: %s", r.error().message().c_str());
     }
 }
 
@@ -77,10 +64,7 @@ void post_event(event_loop* loop, const Args&... args) {
 // its event. `edge_us` is the time of the DIO1 edge that rx_done raised, or
 // no_edge if the caller does not know it. External linkage: this is also the
 // recovery path of sx126x::try_adopt_pending().
-// `mode_held` tells whether the caller has held `mode_mu` since before it read
-// rx_done.
-result<rx_info>
-sx126x_drain_received(sx126x::state& s, bool crc_failed, int64_t edge_us, bool mode_held) {
+result<rx_info> sx126x_drain_received(sx126x::state& s, bool crc_failed, int64_t edge_us) {
     rx_info info{};
     uint8_t rx_offset = 0;
     // The time of GetRxBufferStatus, which tells which packet this drain reads.
@@ -128,24 +112,18 @@ sx126x_drain_received(sx126x::state& s, bool crc_failed, int64_t edge_us, bool m
     // completed below with the payload, or with an error.
     std::shared_ptr<internal::op_latch> single;
     if (s.driver_state == internal::driver_activity::rx_single) {
-        s.mode = chip_mode::stdby;
-        sx126x_set_rf_switch(s, chip_mode::stdby);
-        s.driver_state = internal::driver_activity::idle;
+        s.set_idle(chip_mode::stdby);
         single = std::move(s.active_op);
     } else if (s.driver_state == internal::driver_activity::rx_continuous &&
                s.duty_sleep_us.load(std::memory_order_relaxed) != 0) {
         // A duty-cycled listen also ends with its first packet (§13.1.7): the
         // chip goes to standby. Park the bookkeeping to match, unless a new
-        // listen has started since the packet ended. A caller that holds
-        // mode_mu since its read of rx_done excludes that. Otherwise a start
-        // that is in progress holds mode_mu, and a chip that has started a new
-        // listen is receiving or in a sleep window.
-        std::unique_lock arm(s.mode_mu, std::defer_lock);
-        if (mode_held || (arm.try_lock() && !s.chip_listening())) {
-            s.mode = chip_mode::stdby;
-            sx126x_set_rf_switch(s, chip_mode::stdby);
-            s.driver_state = internal::driver_activity::idle;
-            s.duty_sleep_us = 0;
+        // listen has started since the packet ended. The chip is then receiving
+        // or in a sleep window. A start of a listen that is in progress does not
+        // reach this code, because it sets `duty_sleep_us` and sends the
+        // receive command in one hold of `mu`.
+        if (!s.chip_listening()) {
+            s.set_idle(chip_mode::stdby);
         }
     }
     auto fail_single = [&](errc code) {
@@ -211,14 +189,32 @@ sx126x_drain_received(sx126x::state& s, bool crc_failed, int64_t edge_us, bool m
 
 namespace {
 
-// Completes the operations that the IRQs in `mask` end, and reads a received
-// packet out of the chip. Posts no event: post_irq_events() does. `rx_edge_us`
-// is the time of the DIO1 edge that rx_done raised, or no_edge. `mode_held`
-// tells whether the caller holds `mode_mu`.
-internal::handled_irqs
-handle_irqs(sx126x::state& s, uint16_t mask, int64_t rx_edge_us, bool mode_held) {
-    const flags<sx126x::irq_flag> irqs{static_cast<sx126x::irq_flag>(mask)};
-    internal::handled_irqs handled{.mask = mask, .on_dio1 = s.routed_dio1_mask()};
+// Queues an event for the worker to post. Requires `mu` held.
+void queue_event(sx126x::state& s, const internal::pending_event& event) {
+    auto& events = s.pending_events;
+    if (events.size() >= sx126x::state::max_pending_events) {
+        // Keep the rx_done events if possible: a handler reads one packet from
+        // the receive FIFO for each of them.
+        if (!s.event_drop_logged) {
+            ESP_LOGW(TAG, "event queue full: dropping radio events");
+            s.event_drop_logged = true;
+        }
+        auto drop = std::ranges::find_if(events, [](const auto& e) {
+            return e.what != internal::pending_event::kind::rx_done;
+        });
+        events.erase(drop != events.end() ? drop : events.begin());
+    }
+    events.push_back(event);
+}
+
+// Handles the IRQs that a read found. Completes the operations that they end and
+// reads a received packet out of the chip, then queues their events for the
+// worker to post. Fails if the packet could not be read. Requires `mu` not held.
+result<void> handle_irqs(sx126x::state& s, const sx126x::state::irq_observation& seen) {
+    const flags<sx126x::irq_flag> irqs{static_cast<sx126x::irq_flag>(seen.fresh)};
+    const bool crc_failed = irqs.contains(sx126x::irq_flag::crc_err);
+    // The IRQs that raised DIO1 when the chip recorded them.
+    const uint16_t on_dio1 = seen.fresh & s.routed_dio1_mask();
 
     // TX done: complete the operation latch, which wakes any futures.
     if (irqs.contains(sx126x::irq_flag::tx_done)) {
@@ -227,98 +223,101 @@ handle_irqs(sx126x::state& s, uint16_t mask, int64_t rx_edge_us, bool mode_held)
 
     // RX done: drain the payload. Draining also completes a pending
     // single-shot receive.
+    result<rx_info> received{};
     if (irqs.contains(sx126x::irq_flag::rx_done)) {
-        const bool crc_failed = irqs.contains(sx126x::irq_flag::crc_err);
-        auto drained = sx126x_drain_received(s, crc_failed, rx_edge_us, mode_held);
-        if (!drained) {
-            ESP_LOGW(TAG, "a received packet was lost: %s", drained.error().message().c_str());
-            handled.drain_error = drained.error();
-        } else if (!crc_failed) {
-            handled.received = *drained;
+        received = sx126x_drain_received(s, crc_failed, seen.rx_edge_us);
+        if (!received) {
+            ESP_LOGW(TAG, "a received packet was lost: %s", received.error().message().c_str());
         }
     }
 
     // CAD done: complete the scan's latch with the detected flag.
+    const bool cad_detected = irqs.contains(sx126x::irq_flag::cad_detected);
     if (irqs.contains(sx126x::irq_flag::cad_done)) {
-        const bool detected = irqs.contains(sx126x::irq_flag::cad_detected);
         park_and_complete(s, internal::driver_activity::cad_scan, [&](internal::op_latch& l) {
-            l.cad_detected = detected;
+            l.cad_detected = cad_detected;
         });
     }
-    return handled;
-}
 
-// Posts the events for IRQs that have been handled. Only the worker calls it,
-// without any of the driver's mutexes held: a post waits while the event queue
-// is full, and an event handler can wait for the mutex.
-void post_irq_events(sx126x::state& s, const internal::handled_irqs& handled) {
-    event_loop* const loop = s.cfg.loop; // may be null — posting is then skipped
-    const flags<sx126x::irq_flag> irqs{static_cast<sx126x::irq_flag>(handled.mask)};
-
-    if (irqs.contains(sx126x::irq_flag::tx_done)) {
-        post_event(loop, tx_done);
-    }
-
-    if (irqs.contains(sx126x::irq_flag::rx_done)) {
-        if (irqs.contains(sx126x::irq_flag::crc_err)) {
-            post_event(loop, crc_error);
-        } else if (handled.received) {
-            post_event(loop, rx_done, *handled.received);
-        }
-    } else if ((handled.mask & handled.on_dio1 &
-                (internal::irq_bit_crc_err | internal::irq_bit_header_err)) != 0) {
-        // CRC or header error without rx_done: post it as an event. A header
-        // error also fires when an explicit-header packet's received length
-        // exceeds the programmed payload_length. As for preamble_detected
-        // below, the event is posted only for an IRQ on DIO1.
-        post_event(loop, crc_error);
-    }
-
-    if (irqs.contains(sx126x::irq_flag::cad_done)) {
-        post_event(
-            loop, cad_done, cad_info{.detected = irqs.contains(sx126x::irq_flag::cad_detected)}
-        );
-    }
-
-    // Preamble detected (continuous RX only). The chip records the IRQ even
-    // when it is not routed to DIO1. Post the event only when it is, because
-    // otherwise the poll finds it up to a second late.
-    if (irqs.contains(sx126x::irq_flag::preamble_detected) &&
-        (handled.on_dio1 & std::to_underlying(sx126x::irq_flag::preamble_detected)) != 0) {
-        post_event(loop, preamble_detected);
-    }
-}
-
-// Posts the events that defer_irq_events() left to the worker.
-void post_deferred_events(sx126x::state& s) {
-    std::vector<internal::handled_irqs> deferred;
-    {
+    if (s.cfg.loop) {
+        using kind = internal::pending_event::kind;
         std::lock_guard g(s.mu);
-        deferred.swap(s.deferred);
+        if (irqs.contains(sx126x::irq_flag::tx_done)) {
+            queue_event(s, {.what = kind::tx_done});
+        }
+        if (irqs.contains(sx126x::irq_flag::rx_done)) {
+            // A packet that could not be read has ended a duty-cycled listen too, so
+            // tell the application about it.
+            if (crc_failed || !received) {
+                queue_event(s, {.what = kind::crc_error});
+            } else {
+                queue_event(s, {.what = kind::rx_done, .received = *received});
+            }
+        } else if ((on_dio1 & (internal::irq_bit_crc_err | internal::irq_bit_header_err)) != 0) {
+            // CRC or header error without rx_done: post it as an event. A header
+            // error also fires when an explicit-header packet's received length
+            // exceeds the programmed payload_length. As for preamble_detected
+            // below, the event is posted only for an IRQ on DIO1.
+            queue_event(s, {.what = kind::crc_error});
+        }
+        if (irqs.contains(sx126x::irq_flag::cad_done)) {
+            queue_event(s, {.what = kind::cad_done, .cad_detected = cad_detected});
+        }
+        // Preamble detected (continuous RX only). The chip records the IRQ even
+        // when it is not routed to DIO1. Post the event only when it is, because
+        // otherwise the poll finds it up to a second late.
+        if ((on_dio1 & internal::irq_bit_preamble_detected) != 0) {
+            queue_event(s, {.what = kind::preamble_detected});
+        }
     }
-    for (const auto& handled : deferred) {
-        post_irq_events(s, handled);
-    }
+    return received.transform([](const rx_info&) {});
 }
 
-// Lets the worker post the events for IRQs that the caller's task has handled.
-// A post waits while the event queue is full, and the caller can be the task
-// that empties the queue. Requires `mu` not held.
-void defer_irq_events(sx126x::state& s, const internal::handled_irqs& handled) {
-    if (handled.mask == 0 || !s.cfg.loop) {
-        return;
+// Posts one event, without a wait for space in the event queue.
+result<void> post_event(event_loop& loop, const internal::pending_event& event) {
+    using kind = internal::pending_event::kind;
+    constexpr std::chrono::milliseconds no_wait{0};
+    switch (event.what) {
+    case kind::tx_done:
+        return loop.try_post(tx_done, no_wait);
+    case kind::rx_done:
+        return loop.try_post(rx_done, event.received, no_wait);
+    case kind::crc_error:
+        return loop.try_post(crc_error, no_wait);
+    case kind::cad_done:
+        return loop.try_post(cad_done, cad_info{.detected = event.cad_detected}, no_wait);
+    case kind::preamble_detected:
+        return loop.try_post(preamble_detected, no_wait);
     }
-    {
-        std::lock_guard g(s.mu);
-        // The worker can wait for space in the event queue for a long time.
-        // Drop the oldest entry then, as the receive FIFO does.
-        if (s.deferred.size() == sx126x::state::max_deferred) {
-            ESP_LOGW(TAG, "event queue full: radio events dropped");
-            s.deferred.erase(s.deferred.begin());
+    std::unreachable();
+}
+
+// Posts the queued events, oldest first. Returns false if some are left because
+// the event queue is full, or because a handler runs on a loop without a task of
+// its own. Only the worker calls it, without any of the driver's
+// mutexes held.
+bool post_pending_events(sx126x::state& s) {
+    while (true) {
+        internal::pending_event event{};
+        {
+            std::lock_guard g(s.mu);
+            if (s.pending_events.empty()) {
+                s.event_drop_logged = false;
+                return true;
+            }
+            event = s.pending_events.front();
+            s.pending_events.erase(s.pending_events.begin());
         }
-        s.deferred.push_back(handled);
+        auto r = post_event(*s.cfg.loop, event);
+        if (!r && r.error() == errc::timeout) {
+            std::lock_guard g(s.mu);
+            s.pending_events.insert(s.pending_events.begin(), event);
+            return false;
+        }
+        if (!r) {
+            ESP_LOGW(TAG, "failed to post an event: %s", r.error().message().c_str());
+        }
     }
-    s.worker->try_notify();
 }
 
 } // namespace
@@ -346,16 +345,14 @@ result<void> sx126x_stop_servicing(sx126x::state& s) {
         seen = **read;
     }
     if (seen.fresh != 0) {
-        const auto handled = handle_irqs(s, seen.fresh, seen.rx_edge_us, /*mode_held=*/true);
-        defer_irq_events(s, handled);
-        if (handled.drain_error) {
-            return error(handled.drain_error);
-        }
+        auto handled = handle_irqs(s, seen);
+        s.worker->try_notify();
+        return handled;
     }
     return {};
 }
 
-void sx126x_dio1_isr_thunk(void* arg) {
+void IRAM_ATTR sx126x_dio1_isr_thunk(void* arg) {
     auto& s = *static_cast<sx126x::state*>(arg);
     // An ISR that runs after the worker has cleared the IRQ that raised the
     // edge finds DIO1 low. Its time is not the time of that IRQ.
@@ -388,6 +385,8 @@ void sx126x_worker_fn(task::self& self, sx126x::state& s) {
     // Whether the last pass found the chip in a sleep window. It has then set
     // the time of the next read.
     bool in_sleep_window = false;
+    // Whether the event queue was full. The worker then tries again soon.
+    bool events_left = false;
     while (!self.stop_requested()) {
         // Enable the DIO1 interrupt again if the ISR has disabled it and the
         // last pass did not. DIO1 is still high if that pass could not clear
@@ -399,6 +398,9 @@ void sx126x_worker_fn(task::self& self, sx126x::state& s) {
             }
         }
         in_sleep_window = false;
+        if (events_left) {
+            next_wait = std::min(next_wait, retry_period);
+        }
         // Wait for an ISR notification, with a poll fallback. The poll finds
         // IRQs that are not routed to DIO1. It also limits the delay when DIO1
         // does not reach the GPIO, for example after an ext1 wake.
@@ -407,7 +409,7 @@ void sx126x_worker_fn(task::self& self, sx126x::state& s) {
         if (self.stop_requested()) {
             break;
         }
-        post_deferred_events(s);
+        events_left = !post_pending_events(s);
         // The host has asked to leave a received packet pending in the chip.
         // Send no command and clear no IRQ until servicing resumes. Only watch
         // BUSY: a chip that sleeps receives nothing, so any reception that the
@@ -520,9 +522,15 @@ void sx126x_worker_fn(task::self& self, sx126x::state& s) {
                 break;
             }
 
-            const auto handled = handle_irqs(s, seen.fresh, seen.rx_edge_us, /*mode_held=*/false);
+            // A lost packet has been logged, and its event queued.
+            std::ignore = handle_irqs(s, seen);
             service.unlock();
-            post_irq_events(s, handled);
+            events_left = !post_pending_events(s);
+            if (events_left) {
+                // Wait before the next read, so that the task that empties the
+                // event queue can run. An IRQ that raises DIO1 ends the wait.
+                break;
+            }
         }
     }
 }

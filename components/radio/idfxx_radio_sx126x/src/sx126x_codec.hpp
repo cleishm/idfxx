@@ -187,6 +187,38 @@ pack_rx_duty_cycle(std::chrono::microseconds rx, std::chrono::microseconds sleep
     };
 }
 
+/// Time that the chip needs between its sleep and receive windows, without the
+/// TCXO start-up (§13.1.7).
+inline constexpr std::chrono::microseconds duty_cycle_transition{1000};
+
+/// Returns the periods for SetRxDutyCycle that give the listen window `rx` and
+/// `sleep` without reception. The chip adds duty_cycle_transition and the TCXO
+/// start-up to its sleep period, so the sleep period is shorter by that time. It
+/// is zero or negative if `sleep` is too short for the chip.
+///
+/// After the chip detects a preamble, it receives for 2 * rxPeriod + sleepPeriod,
+/// which must cover the preamble and the header (§13.1.7). rx_duty_cycle_for()
+/// allows for the transition time in its listen window, but not for the TCXO. Half of the
+/// TCXO start-up is therefore added to the receive period.
+[[nodiscard]] constexpr rx_duty_cycle duty_cycle_windows(
+    std::chrono::microseconds rx,
+    std::chrono::microseconds sleep,
+    std::chrono::microseconds tcxo_startup
+) noexcept {
+    return {
+        rx + (tcxo_startup + std::chrono::microseconds{1}) / 2,
+        sleep - duty_cycle_transition - tcxo_startup
+    };
+}
+
+/// Returns the shortest window without reception that the chip can have:
+/// duty_cycle_windows() then gives a sleep period of one step of 15.625 µs.
+[[nodiscard]] constexpr std::chrono::microseconds
+duty_cycle_min_sleep(std::chrono::microseconds tcxo_startup) noexcept {
+    constexpr std::chrono::microseconds step{16}; // rounded up
+    return duty_cycle_transition + tcxo_startup + step;
+}
+
 /// Packs the four SetDIO3AsTCXOCtrl bytes (§13.3.6, table 13-34): the voltage
 /// byte followed by the startup timeout as a 24-bit count of the same 15.625 µs
 /// steps that SetRxDutyCycle uses (MSB..LSB).
@@ -228,25 +260,34 @@ struct image_cal_band {
     [[nodiscard]] constexpr bool operator==(const image_cal_band&) const noexcept = default;
 };
 
-/// Returns the CalibrateImage band bytes for a carrier frequency. Table 9-2
-/// "Image Calibration Over the ISM Bands" tabulates exact bytes per ISM band.
-/// Frequencies outside a named band use the nearest documented band
-/// (CalibrateImage only needs to bracket the carrier). Bytes are from table 9-2.
+/// Returns the CalibrateImage band bytes for a carrier frequency. A frequency in
+/// an ISM band of table 9-2 "Image Calibration Over the ISM Bands" uses the
+/// bytes of that band. For any other frequency, the bytes are those that §9.2.1
+/// gives for a band in steps of 4 MHz: the lower edge rounded down and the upper
+/// edge rounded up. The band then reaches at least 4 MHz to each side of the
+/// carrier.
 [[nodiscard]] constexpr image_cal_band calibrate_image_bytes(uint64_t hz) noexcept {
-    const uint64_t mhz = hz / 1'000'000;
-    if (mhz < 446) {
-        return {0x6B, 0x6F}; // 430–440 MHz
+    constexpr uint64_t mhz = 1'000'000;
+    const auto within = [hz](uint64_t low, uint64_t high) {
+        return hz >= low * mhz && hz <= high * mhz;
+    };
+    if (within(430, 440)) {
+        return {0x6B, 0x6F};
     }
-    if (mhz < 734) {
-        return {0x75, 0x81}; // 470–510 MHz
+    if (within(470, 510)) {
+        return {0x75, 0x81};
     }
-    if (mhz < 838) {
-        return {0xC1, 0xC5}; // 779–787 MHz
+    if (within(779, 787)) {
+        return {0xC1, 0xC5};
     }
-    if (mhz < 894) {
-        return {0xD7, 0xDB}; // 863–870 MHz
+    if (within(863, 870)) {
+        return {0xD7, 0xDB};
     }
-    return {0xE1, 0xE9}; // 902–928 MHz
+    if (within(902, 928)) {
+        return {0xE1, 0xE9};
+    }
+    const auto step = static_cast<uint8_t>(hz / (4 * mhz));
+    return {static_cast<uint8_t>(step - 1), static_cast<uint8_t>(step + 2)};
 }
 
 // =============================================================================
@@ -297,6 +338,17 @@ inline constexpr uint16_t irq_bit_timeout = 1u << 9;
 /// payload CRC, or the receive timed out.
 inline constexpr uint16_t irq_bits_packet_end =
     irq_bit_rx_done | irq_bit_header_err | irq_bit_crc_err | irq_bit_timeout;
+
+/// Returns the IRQ bits that a read of the reception state clears, when the
+/// IRQs in `dio1_mask` raise DIO1. They are the bits that only the reception
+/// state uses, and the bits that end a packet without rx_done. A bit that stays
+/// set would hide or repeat the state of a later packet. The bits on DIO1
+/// belong to the worker. crc_err belongs to rx_done, so the call leaves it set.
+[[nodiscard]] constexpr uint16_t reception_clear_mask(uint16_t dio1_mask) noexcept {
+    constexpr uint16_t bits =
+        irq_bit_preamble_detected | irq_bit_header_valid | irq_bit_header_err | irq_bit_timeout;
+    return static_cast<uint16_t>(bits & ~dio1_mask);
+}
 
 /// Returns the reception state after the IRQ bits in `irq_bits` are seen in
 /// state `current`. The chip keeps a bit set until it is cleared, so one read

@@ -214,8 +214,9 @@ is noise and no packet follows:
 **SX126x-specific API:**
 - `standby(standby_clock::xosc)` — standby with the crystal oscillator running (faster TX/RX
   transitions than the inherited RC-oscillator `standby()`).
-- `sleep(sleep_mode::cold)` — lowest-power sleep, losing all configuration (the inherited `sleep()`
-  performs a warm, configuration-retaining sleep).
+- `sleep(sleep_mode::cold)` — lowest-power sleep. It loses the frequency, output power, modulation,
+  packet parameters, sync word and CAD parameters, so set them again afterward, for example with
+  `configure()`. The inherited `sleep()` performs a warm sleep, which keeps them.
 - `start_listening(cycle, sx126x::leave_pending)` — duty-cycled listen for a host that is about to
   sleep. The driver leaves a received packet in the chip, with DIO1 high, for `adopt_pending()`.
 - `adopt_pending()` — move a packet that the chip received while no driver serviced it into the
@@ -267,9 +268,9 @@ is noise and no packet follows:
 Uses `idfxx::result<T>` / `idfxx::errc` from `idfxx_core`:
 
 - `errc::timeout` — BUSY did not go low in time, or a blocking call timed out.
-- `errc::invalid_arg` — requested output power is outside the variant's supported range, a
-  duty-cycle window is shorter than 16 µs, a
-  configuration value is out of range, a low-level opcode frame is too long, or a buffer
+- `errc::invalid_arg` — the frequency or output power is outside the variant's supported range, a
+  listen window is shorter than 16 µs, a sleep window is shorter than 1016 µs plus the TCXO start-up
+  time, a configuration value is out of range, a low-level opcode frame is too long, or a buffer
   access is larger than the chip's 256-byte data buffer.
 - `errc::invalid_state` — operation called in an incompatible state.
 - `errc::not_found` — no chip answered on the SPI bus (cold-start construction or `probe()`), or
@@ -283,7 +284,10 @@ Uses `idfxx::result<T>` / `idfxx::errc` from `idfxx_core`:
 ## Important Notes
 
 - **GPIO ISR service must already be installed** before constructing the driver. Call
-  `idfxx::gpio::install_isr_service()` once at startup.
+  `idfxx::gpio::install_isr_service()` once at startup. If you install it with `intr_flag::iram`,
+  enable `CONFIG_GPIO_CTRL_FUNC_IN_IRAM` so that the driver's interrupt handler stays IRAM-safe.
+- **SX1261 at +15 dBm**: the chip allows this power only above 400 MHz. At lower frequencies,
+  `set_output_power` rejects it, and `set_frequency` lowers a power of +15 dBm to +14 dBm.
 - The constructor performs these steps:
   1. It pulses NRESET and waits for BUSY low.
   2. When `config::tcxo` is set, it runs a full chip calibration.
@@ -299,6 +303,9 @@ Uses `idfxx::result<T>` / `idfxx::errc` from `idfxx_core`:
   traffic would end an autonomous listen. Probing a sleeping chip wakes it and leaves it in standby.
 - Events are only posted if you supply `config::loop` (your own loop or `event_loop::system()`).
   With no loop, blocking `transmit`/`receive` still work. Events are dropped.
+- If the event queue is full, the driver keeps up to 8 events and posts them when the queue has
+  space. After that, it drops the oldest event, and `rx_done` events last. With a `user_event_loop`,
+  events also wait while a handler runs.
 - `transmit`/`receive`/`start_transmit`/`start_receive`/`start_listening`/`scan_channel`/
   `start_channel_scan` form the single data path of an instance and must not be called concurrently.
   A second data-path call before the first completes returns `errc::invalid_state`.

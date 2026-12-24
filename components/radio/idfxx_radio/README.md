@@ -122,7 +122,7 @@ radio.set_packet_params({.preamble_length = 100});
 radio.start_listening(radio.rx_duty_cycle_for());
 ```
 
-A `constexpr` free-function form (`rx_duty_cycle_for(mod, sender_preamble, min_symbols, min_sleep)`
+A `constexpr` free-function form (`rx_duty_cycle_for(mod, pkt, min_symbols, min_sleep)`
 in `<idfxx/radio/duty_cycle>`) computes the same windows at compile time for a fixed link
 configuration.
 
@@ -163,7 +163,7 @@ configured link parameters. For compile-time use, call the `constexpr` free func
 **Duty-cycle windows:** `radio.rx_duty_cycle_for()` returns listen/sleep windows for the configured
 link parameters. The driver adds the oscillator start-up time that the chip needs on each wake (e.g.
 TCXO start-up) to the minimum worthwhile sleep. For compile-time use, call the `constexpr` free
-function `rx_duty_cycle_for(mod, sender_preamble, min_symbols, min_sleep)` in
+function `rx_duty_cycle_for(mod, pkt, min_symbols, min_sleep)` in
 `<idfxx/radio/duty_cycle>`.
 Both return `std::optional<rx_duty_cycle>`. They return `std::nullopt` when continuous receive is
 required.

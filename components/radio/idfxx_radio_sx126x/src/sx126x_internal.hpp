@@ -101,11 +101,14 @@ inline constexpr uint16_t reg_lora_sync_word_msb = 0x0740;
 // Errata / tuning registers (addresses from table 12-1; the errata bit
 // definitions are in §15).
 inline constexpr uint16_t reg_retention_list = 0x029F;  // registers kept in warm sleep (§9.6)
+inline constexpr uint16_t reg_rtc_control = 0x0902;     // §15.3 stops the receive timer
+inline constexpr uint16_t reg_event_mask = 0x0944;      // §15.3 clears the timeout event
 inline constexpr uint16_t reg_iq_polarity = 0x0736;     // §15.4 inverted-IQ optimization
 inline constexpr uint16_t reg_tx_modulation = 0x0889;   // §15.1 BW500 modulation quality
 inline constexpr uint16_t reg_rx_gain = 0x08AC;         // Rx gain (§9.6, table 9-3)
 inline constexpr uint16_t reg_tx_clamp_config = 0x08D8; // §15.2 antenna-mismatch Tx clamp
 
+inline constexpr uint8_t event_mask_timeout_bit = 0x02;  // §15.3: bit 1 of reg_event_mask
 inline constexpr uint8_t iq_polarity_bit = 0x04;         // §15.4: bit 2 of reg_iq_polarity
 inline constexpr uint8_t tx_modulation_bw500_bit = 0x04; // §15.1: bit 2 of reg_tx_modulation
 inline constexpr uint8_t rx_gain_boosted = 0x96; // table 9-3: Rx boosted gain (best sensitivity)
@@ -136,6 +139,27 @@ struct power_limits {
         return {.min_dbm = -17, .max_dbm = 15};
     }
     return {.min_dbm = -9, .max_dbm = 22}; // SX1262 / SX1268
+}
+
+/// Returns whether the chip variant can tune to a frequency. The synthesizer of
+/// the SX1261 and SX1262 covers 150-960 MHz (table 3-7). The SX1268 covers
+/// 410-810 MHz.
+[[nodiscard]] constexpr bool frequency_supported(sx126x::chip_variant v, uint64_t hz) noexcept {
+    if (v == sx126x::chip_variant::sx1268) {
+        return hz >= 410'000'000 && hz <= 810'000'000;
+    }
+    return hz >= 150'000'000 && hz <= 960'000'000;
+}
+
+/// Highest output power for which the SX1261 needs no more than the PA duty
+/// cycle that is safe at every frequency.
+inline constexpr int8_t sx1261_max_dbm_any_frequency = 14;
+
+/// Returns whether the SX1261 can use the PA duty cycle of +15 dBm at a
+/// frequency. Below 400 MHz, a duty cycle above 0x04 can damage the chip
+/// (§13.1.14). The datasheet does not name a limit for 400 MHz itself.
+[[nodiscard]] constexpr bool allows_high_pa_duty(uint64_t hz) noexcept {
+    return hz > 400'000'000;
 }
 
 /// PA config plus the SetTxParams power byte that produces a requested output
@@ -245,12 +269,12 @@ inline constexpr bool idfxx::enable_flags_operators<idfxx::radio::sx126x_interna
 
 namespace idfxx::radio::sx126x_internal {
 
-/// The IRQs that one read found, and the packet that they delivered.
-struct handled_irqs {
-    uint16_t mask = 0;
-    uint16_t on_dio1 = 0;              ///< The IRQs that raised DIO1 when the chip recorded `mask`.
-    std::optional<rx_info> received{}; ///< Empty if no packet was read, or if its CRC failed.
-    std::error_code drain_error{};     ///< Set if a received packet could not be read.
+/// An event that waits for the worker to post it.
+struct pending_event {
+    enum class kind : uint8_t { tx_done, rx_done, crc_error, cad_done, preamble_detected };
+    kind what;
+    rx_info received{};        ///< Only for rx_done.
+    bool cad_detected = false; ///< Only for cad_done.
 };
 
 /// Completion latch for one async data-path operation (transmit, single-shot
@@ -310,15 +334,17 @@ struct sx126x::state {
     // reports as new, and every clear of a bit removes it.
     uint16_t uncleared = 0;
 
-    // Held across a whole start of a stream receive (arm_stream_receive) and
-    // across standby and sleep, so that neither can come between the claim and
-    // the receive command of the other. Taken before `mu`. The worker never
-    // waits for it: it only tries to take it.
+    // Held across a whole start of an operation or a listen, and across every
+    // other call that sends a command to the chip, so that none of them can come
+    // between the commands of another. Taken before `service_mu` and `mu`. The worker never takes
+    // it.
     std::mutex mode_mu;
 
     // Held by the worker from its read of the IRQs until it has handled them,
-    // but not while it posts their events. A post can wait for the task that
-    // waits for this mutex. Taken after `mode_mu` and before `mu`.
+    // and has queued their events in order. Standby and sleep hold it too, so
+    // that the worker sends no command between or after theirs for IRQs that it
+    // read before.
+    // Taken after `mode_mu` and before `mu`.
     std::mutex service_mu;
 
     // Whether the worker leaves the chip alone, so that a received packet
@@ -333,7 +359,7 @@ struct sx126x::state {
 
     // Whether the chip raises DIO1 only for rx_done, as in a leave_pending
     // listen, rather than for the IRQs in dio1_mask(). Written under `mode_mu`.
-    // The start of an operation reads it without the mutex.
+    // The worker and reception_state() read it without the mutex.
     std::atomic<bool> dio1_rx_done_only{false};
 
     // Whether wait_busy_waking() has woken the chip since the warm start, since
@@ -342,11 +368,16 @@ struct sx126x::state {
     // sleep again.
     std::atomic<bool> woke_chip{false};
 
-    // IRQs that a caller's task handled and whose events the worker has not
-    // posted yet, oldest first. sx126x_defer_irq_events() adds them. Guarded by
-    // `mu`.
-    static constexpr size_t max_deferred = 4;
-    std::vector<sx126x_internal::handled_irqs> deferred;
+    // Events that the worker has not posted yet, oldest first. Guarded by `mu`.
+    // The worker does not wait while the event queue is full: it must complete
+    // operations, and it must stop when the task that empties the queue destroys
+    // the driver. The limit is larger than the receive FIFO, so the rx_done
+    // events of the packets in the FIFO are normally kept.
+    static constexpr size_t max_pending_events = 8;
+    std::vector<sx126x_internal::pending_event> pending_events;
+    // Whether the driver has logged that it dropped an event. It logs this once
+    // until it has posted all the queued events. Guarded by `mu`.
+    bool event_drop_logged = false;
 
     /// Makes DIO1 a digital input. A wake from sleep can leave the pad routed
     /// to the RTC controller, and held. Its level and edges then do not reach
@@ -364,7 +395,7 @@ struct sx126x::state {
     /// that is already on DIO1 raises no new edge.
     void resume_servicing();
 
-    // Read lock-free by current_mode(). Written under `mu` with driver_state.
+    // Read lock-free by current_mode(). Written only by set_mode().
     std::atomic<chip_mode> mode{chip_mode::stdby};
     sx126x_internal::driver_activity driver_state = sx126x_internal::driver_activity::idle;
 
@@ -372,6 +403,19 @@ struct sx126x::state {
     // `mu`. Valid only while `mode` is rx: every start of a receive resets it.
     // observe_irqs() updates it, for the worker and for reception_state().
     sx126x_internal::reception_progress rx_progress{};
+
+    /// Records the chip mode and drives the RF-switch pins to match it. Requires
+    /// `mu` held.
+    void set_mode(chip_mode new_mode) noexcept;
+
+    /// Records that no operation or listen is in progress, with the chip in
+    /// `parked`. Requires `mu` held. The caller detaches `active_op`.
+    void set_idle(chip_mode parked) noexcept;
+
+    /// Start-up time of the TCXO, or zero without one.
+    [[nodiscard]] std::chrono::microseconds tcxo_startup() const noexcept {
+        return cfg.tcxo ? cfg.tcxo->startup : std::chrono::microseconds{0};
+    }
 
     /// IRQs that raise DIO1: config::dio1_mask, or the driver default. The
     /// worker posts the preamble_detected event only when that IRQ is in this
@@ -405,6 +449,20 @@ struct sx126x::state {
     // wait_busy_waking().
     std::atomic<uint32_t> duty_sleep_us{0};
 
+    // Whether a cold sleep has lost the chip's configuration. wake_chip() then
+    // writes the driver's defaults again. Guarded by `mode_mu`.
+    bool config_lost = false;
+
+    // Whether the receive timer of a duty-cycled listen can still run in the
+    // chip. The chip does not stop it when a packet ends the listen (errata
+    // §15.3), and it could end a later operation. Guarded by `mode_mu`.
+    bool rx_timer_may_run = false;
+
+    // SX1261 only: whether the PA can have the duty cycle of +15 dBm, and
+    // whether the frequency forbids that duty cycle, or is unknown. Guarded by `mode_mu`.
+    bool high_pa_duty = false;
+    bool high_pa_duty_forbidden = false;
+
     // Whether the connected RF-switch pins support pad hold. Set once by make()
     // before the worker starts. When it is false, sx126x_set_rf_switch() only
     // drives the levels.
@@ -412,8 +470,9 @@ struct sx126x::state {
 
     // Most-recent packet params written via set_packet_params. Transmit
     // re-issues these with an updated payload length, so it never overwrites
-    // the caller's header/CRC/IQ choices. Written under `mu`. The worker reads
-    // it under `mu` for the time of a preamble stage.
+    // the caller's header/CRC/IQ choices. Written under both `mode_mu` and `mu`,
+    // and read under either of them. The worker reads it under `mu` for the time
+    // of a preamble stage.
     lora_packet_params last_packet_params{};
 
     // Most-recent modulation written via set_modulation. It is std::nullopt
@@ -564,10 +623,10 @@ struct sx126x::state {
     [[nodiscard]] result<std::optional<irq_observation>>
     observe_irqs(uint16_t clear_mask, std::chrono::microseconds limit);
 
-    /// Whether the chip has started a receive, as a quick look tells: BUSY
-    /// high (a sleep window of a duty-cycled listen, or a command in
-    /// progress), or a status byte that reports RX. A read that fails also
-    /// counts as receiving. Requires `mu` held. Does not wake the chip.
+    /// Whether the chip has started a receive: BUSY stays high for longer than
+    /// awake_busy_limit() (a sleep window of a duty-cycled listen), or the
+    /// status byte reports RX. A read that fails also counts as receiving.
+    /// Requires `mu` held. Does not wake the chip.
     [[nodiscard]] bool chip_listening();
 };
 
@@ -587,7 +646,7 @@ void sx126x_dio1_isr_thunk(void* arg);
 
 // Reads one received packet out of the chip. Defined in sx126x_isr.cpp.
 [[nodiscard]] result<rx_info>
-sx126x_drain_received(sx126x::state& s, bool crc_failed, int64_t edge_us, bool mode_held);
+sx126x_drain_received(sx126x::state& s, bool crc_failed, int64_t edge_us);
 
 // Stops the worker's servicing of the chip, until state::resume_servicing().
 // Waits for the worker to handle the IRQs that it has read, then handles the

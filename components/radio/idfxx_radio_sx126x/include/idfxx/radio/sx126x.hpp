@@ -78,6 +78,16 @@ namespace idfxx::radio {
  * is selected at construction via `config::variant`. The driver then picks
  * the correct PA-config table and validates output-power range.
  *
+ * `set_frequency` accepts 150-960 MHz on the SX1261 and SX1262, and 410-810 MHz
+ * on the SX1268. Any other frequency fails with `errc::invalid_arg`.
+ *
+ * The SX1261 allows +15 dBm only above 400 MHz, because its power amplifier can
+ * be damaged at lower frequencies. At 400 MHz and below, `set_output_power`
+ * rejects +15 dBm with `errc::invalid_arg`. If +15 dBm is already set,
+ * `set_frequency` to such a frequency lowers the output power to +14 dBm. After
+ * a warm start, set the frequency before an output power of +15 dBm, because the
+ * driver does not know the frequency of the chip. It rejects +15 dBm until then.
+ *
  * A cold start (the default) resets and configures the chip. It then
  * confirms that a chip is actually answering on the bus. If no chip answers,
  * construction fails with `errc::not_found`. `config::warm_start` skips that
@@ -141,8 +151,14 @@ public:
      *
      * The chip-agnostic @ref lora_transceiver::sleep performs a warm sleep. The
      * SX126x-specific @ref sleep(sleep_mode) overload can request a cold
-     * sleep. A cold sleep loses all configuration. The driver's defaults and
-     * the caller's settings must then be reapplied on wake.
+     * sleep. A cold sleep loses all configuration. The driver writes its own
+     * defaults again when the application next uses the chip. The application
+     * must apply its settings again, for example with
+     * @ref lora_transceiver::configure.
+     *
+     * After either sleep, the first call that sends a command to the chip wakes
+     * it. A setter, a status call or a register access then leaves the chip in
+     * standby.
      */
     enum class sleep_mode : uint8_t {
         warm, ///< Retain register configuration for fast wake-up.
@@ -437,7 +453,7 @@ public:
      *
      * The inherited @ref lora_transceiver::sleep performs a warm sleep (configuration
      * retained). Select @ref sleep_mode::cold for the lowest-power sleep, in
-     * which all configuration is lost and must be reapplied on wake. Both
+     * which the application's settings are lost and must be applied again. Both
      * modes stop any in-progress transmit, receive or channel scan.
      *
      * @param mode Configuration-retention mode.
@@ -482,7 +498,8 @@ public:
      * @param cycle Listen/sleep windows for each cycle.
      * @note Only available when CONFIG_COMPILER_CXX_EXCEPTIONS is enabled in menuconfig.
      * @throws std::system_error on failure, including `errc::invalid_arg` for a
-     *         listen or sleep window that is shorter than 16 us, and
+     *         listen window that is shorter than 16 us or a sleep window that is
+     *         too short for the chip (see @ref try_start_listening), and
      *         `errc::invalid_state` when a transmit, channel scan or single-shot
      *         receive is in progress.
      *
@@ -548,8 +565,10 @@ public:
      * packet, which can have a CRC error.
      *
      * @param cycle Listen/sleep windows for each cycle.
-     * @return Success, or an error. After an SPI or BUSY error, the radio is in standby.
-     * @retval invalid_arg A window of @p cycle is shorter than 16 us.
+     * @return Success, or an error. After an SPI or BUSY error, the radio is in standby,
+     *         or still asleep if it did not wake.
+     * @retval invalid_arg The listen window of @p cycle is shorter than 16 us, or the sleep
+     *         window is shorter than 1016 us plus the TCXO start-up time.
      * @retval invalid_state A transmit, channel scan or single-shot receive is in progress.
      */
     [[nodiscard]] result<void> try_start_listening(rx_duty_cycle cycle, leave_pending_t);
