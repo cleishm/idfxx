@@ -32,16 +32,6 @@ constexpr const char* TAG = "idfxx::radio::sx126x";
 
 using internal::recorded_irq_mask;
 
-// The codec's raw IRQ bits must match the public flag values.
-static_assert(internal::irq_bit_rx_done == std::to_underlying(sx126x::irq_flag::rx_done));
-static_assert(
-    internal::irq_bit_preamble_detected == std::to_underlying(sx126x::irq_flag::preamble_detected)
-);
-static_assert(internal::irq_bit_header_valid == std::to_underlying(sx126x::irq_flag::header_valid));
-static_assert(internal::irq_bit_header_err == std::to_underlying(sx126x::irq_flag::header_err));
-static_assert(internal::irq_bit_crc_err == std::to_underlying(sx126x::irq_flag::crc_err));
-static_assert(internal::irq_bit_timeout == std::to_underlying(sx126x::irq_flag::timeout));
-
 // SX126x sync-word register values for the standard LoRa networks.
 constexpr uint16_t sync_word_public = 0x3444;
 constexpr uint16_t sync_word_private = 0x1424;
@@ -69,7 +59,7 @@ void park_idle(sx126x::state& s, chip_mode parked = chip_mode::stdby) {
 // handles and raises DIO1 only for the IRQs in `dio1`. An IRQ raises DIO1 only
 // if the chip also records it (§13.3.2.1), so the chip also records the IRQs in
 // the configured DIO1 mask.
-result<void> write_irq_params(sx126x::state& s, uint16_t dio1) {
+result<void> write_irq_params(sx126x::state& s, internal::irq_flags dio1) {
     return s.write_command(
         internal::op_set_dio_irq_params,
         internal::pack_dio_irq_params(recorded_irq_mask | s.dio1_mask(), dio1)
@@ -377,7 +367,7 @@ result<std::shared_ptr<internal::op_latch>> claim_data_path(
     if (s.driver_state != internal::driver_activity::idle) {
         return error(errc::invalid_state);
     }
-    if (auto e = s.clear_irq_status(0xFFFF); !e) {
+    if (auto e = s.clear_irq_status(internal::all_irqs); !e) {
         return error(e.error());
     }
     s.rx_progress = {};
@@ -400,8 +390,8 @@ result<void> write_rx_packet_params(sx126x::state& s) {
 }
 
 // The IRQs that only the reception state uses.
-constexpr uint16_t reception_irqs =
-    internal::irq_bit_preamble_detected | internal::irq_bit_header_valid;
+constexpr internal::irq_flags reception_irqs =
+    sx126x::irq_flag::preamble_detected | sx126x::irq_flag::header_valid;
 
 // Clears the IRQs in `mask` and resets the reception state, before a receive
 // command. `mask` holds at least the preamble and header IRQs. A previous
@@ -409,7 +399,7 @@ constexpr uint16_t reception_irqs =
 // worker does not clear an IRQ that is not on DIO1 until its poll reads it. The
 // chip is not receiving, so it records no new IRQ before the receive command.
 // Holding `mu` keeps the worker from reading the old IRQs after the reset.
-result<void> reset_reception(sx126x::state& s, uint16_t mask) {
+result<void> reset_reception(sx126x::state& s, internal::irq_flags mask) {
     std::lock_guard g(s.mu);
     s.rx_progress = {};
     return s.clear_irq_status(mask);
@@ -463,7 +453,7 @@ result<void> arm_stream_receive(
                 return e;
             }
         }
-        uint16_t stale_irqs = reception_irqs;
+        internal::irq_flags stale_irqs = reception_irqs;
         if (drain) {
             // A pending packet goes into the receive FIFO, because the new listen
             // would overwrite it in the chip.
@@ -471,13 +461,13 @@ result<void> arm_stream_receive(
                 return e;
             }
             // An IRQ that stays set would hold DIO1 high and wake the host.
-            stale_irqs = 0xFFFF;
+            stale_irqs = internal::all_irqs;
         }
         if (leave_pending) {
             // Only a packet may wake the host. An IRQ of a chip that then goes back
             // to a sleep window would hold DIO1 high, and nothing would clear it.
             s.dio1_rx_done_only = true;
-            if (auto e = write_irq_params(s, internal::irq_bit_rx_done); !e) {
+            if (auto e = write_irq_params(s, sx126x::irq_flag::rx_done); !e) {
                 return e;
             }
         } else {
@@ -1092,7 +1082,7 @@ namespace {
 
 // GetIrqStatus (§13.3.3): the 16-bit IRQ register (table 13-29). Requires
 // `spi_mu` held and BUSY low.
-result<uint16_t> read_irq_ready(sx126x::state& s) {
+result<internal::irq_flags> read_irq_ready(sx126x::state& s) {
     std::array<uint8_t, 2> r{};
     if (auto e = s.read_command_ready(internal::op_get_irq_status, r); !e) {
         return error(e.error());
@@ -1133,14 +1123,15 @@ read_command_if_awake(sx126x::state& s, uint8_t opcode, byte_span response) {
 
 // ClearIrqStatus (§13.3.4). Requires `spi_mu` held and BUSY low. A clear of
 // IRQs that are on DIO1 forgets the DIO1 edge time.
-result<void> clear_irq_ready(sx126x::state& s, uint16_t mask) {
+result<void> clear_irq_ready(sx126x::state& s, internal::irq_flags mask) {
+    const uint16_t bits = to_underlying(mask);
     const std::array<uint8_t, 3> frame{
-        internal::op_clear_irq_status, static_cast<uint8_t>(mask >> 8), static_cast<uint8_t>(mask)
+        internal::op_clear_irq_status, static_cast<uint8_t>(bits >> 8), static_cast<uint8_t>(bits)
     };
     auto r = s.device.try_polling_transmit(frame);
     if (r) {
-        s.uncleared &= ~mask;
-        if ((mask & s.dio1_mask()) != 0) {
+        s.uncleared -= mask;
+        if (mask.contains_any(s.dio1_mask())) {
             s.forget_dio1_edge();
         }
     }
@@ -1149,7 +1140,7 @@ result<void> clear_irq_ready(sx126x::state& s, uint16_t mask) {
 
 } // namespace
 
-result<void> sx126x::state::clear_irq_status(uint16_t mask) {
+result<void> sx126x::state::clear_irq_status(internal::irq_flags mask) {
     std::lock_guard guard(spi_mu);
     if (auto e = wait_busy_waking(); !e) {
         return e;
@@ -1162,7 +1153,7 @@ bool sx126x::state::wait_awake(std::chrono::microseconds limit) {
 }
 
 result<std::optional<sx126x::state::irq_observation>>
-sx126x::state::observe_irqs(uint16_t clear_mask, std::chrono::microseconds limit) {
+sx126x::state::observe_irqs(internal::irq_flags clear_mask, std::chrono::microseconds limit) {
     std::unique_lock spi(spi_mu);
     if (!wait_awake(limit)) {
         return std::optional<irq_observation>{};
@@ -1180,17 +1171,17 @@ sx126x::state::observe_irqs(uint16_t clear_mask, std::chrono::microseconds limit
         // receive window finds them.
         return std::optional<irq_observation>{};
     }
-    const uint16_t bits = internal::decode_irq_status(reply);
-    irq_observation seen{.fresh = static_cast<uint16_t>(bits & ~uncleared)};
-    if (internal::edge_ends_packet(edge_us, bits, dio1_mask())) {
+    const internal::irq_flags irqs = internal::decode_irq_status(reply);
+    irq_observation seen{.fresh = irqs - uncleared};
+    if (internal::edge_ends_packet(edge_us, irqs, dio1_mask())) {
         seen.rx_edge_us = edge_us;
     }
 
     // Clear in the same hold of `spi_mu`, so that no other command comes
     // between the read and the clear.
-    const uint16_t handled = bits & clear_mask;
-    uint16_t cleared = 0;
-    if (handled != 0) {
+    const internal::irq_flags handled = irqs & clear_mask;
+    internal::irq_flags cleared;
+    if (!handled.empty()) {
         if (!wait_awake(internal::observe_busy_limit)) {
             ESP_LOGD(TAG, "IRQ clear skipped: BUSY high");
         } else if (auto e = clear_irq_ready(*this, handled); !e) {
@@ -1202,26 +1193,25 @@ sx126x::state::observe_irqs(uint16_t clear_mask, std::chrono::microseconds limit
     // A bit that an earlier caller handled stays in `uncleared` while it is
     // still set. A bit that this caller handled goes in if its clear did not
     // happen.
-    uncleared = (uncleared & bits & ~clear_mask) | (handled & ~cleared);
-    seen.clear_pending = uncleared != 0;
+    uncleared = ((uncleared & irqs) - clear_mask) | (handled - cleared);
+    seen.clear_pending = !uncleared.empty();
     spi.unlock();
-    advance_reception(bits, cleared);
+    advance_reception(irqs, cleared);
     return std::optional<irq_observation>{seen};
 }
 
-void sx126x::state::advance_reception(uint16_t bits, uint16_t cleared) {
+void sx126x::state::advance_reception(internal::irq_flags irqs, internal::irq_flags cleared) {
     // Until the driver sets the modulation, a preamble stage does not expire. The
     // window is used only for that stage.
     std::optional<std::chrono::microseconds> window;
     if (last_modulation &&
-        (rx_progress.stage == reception::preamble ||
-         (bits & internal::irq_bit_preamble_detected) != 0)) {
+        (rx_progress.stage == reception::preamble || irqs.contains(irq_flag::preamble_detected))) {
         window = internal::preamble_window(
             *last_modulation, last_packet_params, cfg.longest_preamble.value_or(0)
         );
     }
     rx_progress = internal::next_reception_progress(
-        rx_progress, bits, cleared, std::chrono::steady_clock::now(), window
+        rx_progress, irqs, cleared, std::chrono::steady_clock::now(), window
     );
 }
 
@@ -1474,7 +1464,7 @@ result<void> stop_chip(sx126x::state& s, uint8_t clock) {
         // Clear all chip IRQs (ClearIrqStatus, §13.3.4) so that an operation
         // canceled while in flight can't leave a stale DIO1 edge for the next
         // operation to misread.
-        cmd = s.clear_irq_status(0xFFFF);
+        cmd = s.clear_irq_status(internal::all_irqs);
         auto restored = restore_dio1_mask(s);
         if (cmd) {
             cmd = restored;
@@ -1966,7 +1956,7 @@ result<reception> sx126x::do_reception_state() {
     // another task, and the call returns the state that it already tracks.
     // In a leave_pending listen, the worker clears no IRQ and only rx_done is on
     // DIO1.
-    const uint16_t stale = internal::reception_clear_mask(s.routed_dio1_mask());
+    const internal::irq_flags stale = internal::reception_clear_mask(s.routed_dio1_mask());
     if (auto r = s.observe_irqs(stale, internal::observe_busy_limit); !r) {
         return error(r.error());
     }
@@ -2000,22 +1990,20 @@ result<std::optional<rx_info>> sx126x::try_adopt_pending() {
 
     // Read and clear the IRQs as the worker does. A chip that holds a received
     // packet is in standby, so a chip that stays busy has nothing to adopt.
-    uint16_t mask = 0;
+    flags<irq_flag> irqs;
     {
         std::lock_guard g(s.mu);
-        auto seen = s.observe_irqs(0xFFFF, internal::observe_busy_limit);
+        auto seen = s.observe_irqs(internal::all_irqs, internal::observe_busy_limit);
         if (!seen) {
             return error(seen.error());
         }
         if (*seen) {
-            mask = (*seen)->fresh;
+            irqs = (*seen)->fresh;
         }
     }
-    if (mask == 0) {
+    if (irqs.empty()) {
         return std::optional<rx_info>{};
     }
-
-    const flags<irq_flag> irqs{static_cast<irq_flag>(mask)};
 
     if (irqs.contains(irq_flag::rx_done)) {
         // After a latched rx_done, the chip has already returned to standby
@@ -2070,7 +2058,7 @@ result<flags<sx126x::irq_flag>> sx126x::try_irq_status() {
     if (auto e = _state->read_command(internal::op_get_irq_status, r); !e) {
         return error(e.error());
     }
-    return flags<irq_flag>{static_cast<irq_flag>(internal::decode_irq_status(r))};
+    return internal::decode_irq_status(r);
 }
 
 result<void> sx126x::try_clear_irq_status(flags<irq_flag> mask) {
@@ -2079,11 +2067,10 @@ result<void> sx126x::try_clear_irq_status(flags<irq_flag> mask) {
         return error(awake.error());
     }
     auto& s = *_state;
-    const uint16_t bits = idfxx::to_underlying(mask);
     // Read and clear in one hold of `spi_mu`, so that the call knows which of
     // the bits were set. `mu` is not held, because the wait can last a sleep
     // window of a duty-cycled listen.
-    uint16_t read_bits = 0;
+    flags<irq_flag> irqs;
     {
         std::lock_guard spi(s.spi_mu);
         if (auto e = s.wait_busy_waking(); !e) {
@@ -2096,15 +2083,15 @@ result<void> sx126x::try_clear_irq_status(flags<irq_flag> mask) {
         if (auto e = s.wait_busy(); !e) {
             return e;
         }
-        if (auto e = clear_irq_ready(s, bits); !e) {
+        if (auto e = clear_irq_ready(s, mask); !e) {
             return e;
         }
-        read_bits = *read;
+        irqs = *read;
     }
     // The call takes the IRQs that it clears from the worker and from
     // reception_state(), so the reception state follows its read and clear.
     std::lock_guard g(s.mu);
-    s.advance_reception(read_bits, bits);
+    s.advance_reception(irqs, mask);
     return {};
 }
 

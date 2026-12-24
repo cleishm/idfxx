@@ -211,10 +211,10 @@ void queue_event(sx126x::state& s, const internal::pending_event& event) {
 // reads a received packet out of the chip, then queues their events for the
 // worker to post. Fails if the packet could not be read. Requires `mu` not held.
 result<void> handle_irqs(sx126x::state& s, const sx126x::state::irq_observation& seen) {
-    const flags<sx126x::irq_flag> irqs{static_cast<sx126x::irq_flag>(seen.fresh)};
+    const internal::irq_flags irqs = seen.fresh;
     const bool crc_failed = irqs.contains(sx126x::irq_flag::crc_err);
     // The IRQs that raised DIO1 when the chip recorded them.
-    const uint16_t on_dio1 = seen.fresh & s.routed_dio1_mask();
+    const internal::irq_flags on_dio1 = irqs & s.routed_dio1_mask();
 
     // TX done: complete the operation latch, which wakes any futures.
     if (irqs.contains(sx126x::irq_flag::tx_done)) {
@@ -253,7 +253,7 @@ result<void> handle_irqs(sx126x::state& s, const sx126x::state::irq_observation&
             } else {
                 queue_event(s, {.what = kind::rx_done, .received = *received});
             }
-        } else if ((on_dio1 & (internal::irq_bit_crc_err | internal::irq_bit_header_err)) != 0) {
+        } else if (on_dio1.contains_any(sx126x::irq_flag::crc_err | sx126x::irq_flag::header_err)) {
             // CRC or header error without rx_done: post it as an event. A header
             // error also fires when an explicit-header packet's received length
             // exceeds the programmed payload_length. As for preamble_detected
@@ -266,7 +266,7 @@ result<void> handle_irqs(sx126x::state& s, const sx126x::state::irq_observation&
         // Preamble detected (continuous RX only). The chip records the IRQ even
         // when it is not routed to DIO1. Post the event only when it is, because
         // otherwise the poll finds it up to a second late.
-        if ((on_dio1 & internal::irq_bit_preamble_detected) != 0) {
+        if (on_dio1.contains(sx126x::irq_flag::preamble_detected)) {
             queue_event(s, {.what = kind::preamble_detected});
         }
     }
@@ -335,7 +335,7 @@ result<void> sx126x_stop_servicing(sx126x::state& s) {
     sx126x::state::irq_observation seen;
     {
         std::lock_guard g(s.mu);
-        auto read = s.observe_irqs(0xFFFF, s.awake_busy_limit());
+        auto read = s.observe_irqs(internal::all_irqs, s.awake_busy_limit());
         if (!read) {
             return error(read.error());
         }
@@ -344,7 +344,7 @@ result<void> sx126x_stop_servicing(sx126x::state& s) {
         }
         seen = **read;
     }
-    if (seen.fresh != 0) {
+    if (!seen.fresh.empty()) {
         auto handled = handle_irqs(s, seen);
         s.worker->try_notify();
         return handled;
@@ -495,7 +495,7 @@ void sx126x_worker_fn(task::self& self, sx126x::state& s) {
             sx126x::state::irq_observation seen;
             {
                 std::lock_guard g(s.mu);
-                auto read = s.observe_irqs(0xFFFF, internal::observe_busy_limit);
+                auto read = s.observe_irqs(internal::all_irqs, internal::observe_busy_limit);
                 if (!read) {
                     ESP_LOGW(TAG, "IRQ drain failed: %s", read.error().message().c_str());
                     next_wait = retry_period;
@@ -515,7 +515,7 @@ void sx126x_worker_fn(task::self& self, sx126x::state& s) {
             // The IRQs are cleared. Enable the interrupt before the packet is
             // read, so that the ISR takes the time of the next IRQ.
             std::ignore = s.enable_dio1_interrupt();
-            if (seen.fresh == 0) {
+            if (seen.fresh.empty()) {
                 if (clear_pending) {
                     next_wait = retry_period;
                 }

@@ -209,18 +209,15 @@ tx_power_config_for(sx126x::chip_variant v, int8_t dbm) noexcept {
 /// chip `timeout` IRQ is intentionally excluded: the driver manages tx/rx
 /// timeouts in software (SetTx/SetRx are always issued with no chip timeout),
 /// so it never fires.
-inline constexpr uint16_t default_irq_mask = idfxx::to_underlying(
-    sx126x::irq_flag::tx_done | sx126x::irq_flag::rx_done | sx126x::irq_flag::preamble_detected |
-    sx126x::irq_flag::crc_err | sx126x::irq_flag::header_err | sx126x::irq_flag::cad_done |
-    sx126x::irq_flag::cad_detected
-);
+inline constexpr irq_flags default_irq_mask = irq_flag::tx_done | irq_flag::rx_done |
+    irq_flag::preamble_detected | irq_flag::crc_err | irq_flag::header_err | irq_flag::cad_done |
+    irq_flag::cad_detected;
 
 /// IRQs that the chip records whatever config::dio1_mask routes to DIO1: every
 /// IRQ that the driver handles, plus header_valid for the reception state. The
 /// worker's poll finds a recorded IRQ that is not on DIO1, so operations
 /// complete and reception_state() stays correct with any DIO1 mask.
-inline constexpr uint16_t recorded_irq_mask =
-    default_irq_mask | std::to_underlying(sx126x::irq_flag::header_valid);
+inline constexpr irq_flags recorded_irq_mask = default_irq_mask | irq_flag::header_valid;
 
 /// Longest BUSY pulse of a chip that is receiving, such as its handling of an
 /// internal IRQ. observe_irqs() waits this long while `mu` is held, and
@@ -332,7 +329,7 @@ struct sx126x::state {
     // IRQs that a caller of observe_irqs() handled but could not clear.
     // Guarded by `spi_mu`. observe_irqs() leaves them out of the bits that it
     // reports as new, and every clear of a bit removes it.
-    uint16_t uncleared = 0;
+    sx126x_internal::irq_flags uncleared;
 
     // Held across a whole start of an operation or a listen, and across every
     // other call that sends a command to the chip, so that none of them can come
@@ -420,15 +417,14 @@ struct sx126x::state {
     /// IRQs that raise DIO1: config::dio1_mask, or the driver default. The
     /// worker posts the preamble_detected event only when that IRQ is in this
     /// mask.
-    [[nodiscard]] uint16_t dio1_mask() const noexcept {
-        return cfg.dio1_mask ? idfxx::to_underlying(*cfg.dio1_mask)
-                             : sx126x_internal::default_irq_mask;
+    [[nodiscard]] sx126x_internal::irq_flags dio1_mask() const noexcept {
+        return cfg.dio1_mask.value_or(sx126x_internal::default_irq_mask);
     }
 
     /// IRQs that raise DIO1 now: only rx_done in a leave_pending listen, and
     /// otherwise the IRQs in dio1_mask().
-    [[nodiscard]] uint16_t routed_dio1_mask() const noexcept {
-        return dio1_rx_done_only ? sx126x_internal::irq_bit_rx_done : dio1_mask();
+    [[nodiscard]] sx126x_internal::irq_flags routed_dio1_mask() const noexcept {
+        return dio1_rx_done_only ? irq_flag::rx_done : dio1_mask();
     }
 
     // Time of the latest DIO1 rising edge since the IRQs on DIO1 were last
@@ -482,8 +478,8 @@ struct sx126x::state {
     std::optional<lora_modulation> last_modulation;
 
     /// Updates `rx_progress` after a read of the IRQ register that found the
-    /// bits `bits` set and cleared the bits `cleared`. Requires `mu` held.
-    void advance_reception(uint16_t bits, uint16_t cleared);
+    /// bits `irqs` set and cleared the bits `cleared`. Requires `mu` held.
+    void advance_reception(sx126x_internal::irq_flags irqs, sx126x_internal::irq_flags cleared);
 
     // Band of the most recent CalibrateImage, so retuning within the same band
     // (e.g. frequency hopping) skips the redundant recalibration. Cleared on
@@ -585,7 +581,7 @@ struct sx126x::state {
     [[nodiscard]] result<uint8_t> read_command_held(uint8_t opcode, byte_span response);
 
     /// Clears the given chip IRQ bits.
-    [[nodiscard]] result<void> clear_irq_status(uint16_t mask);
+    [[nodiscard]] result<void> clear_irq_status(sx126x_internal::irq_flags mask);
     /// Longest time that an awake chip holds BUSY high: the longest processing
     /// time plus any TCXO start-up. BUSY that stays high longer means that
     /// the chip is asleep.
@@ -601,7 +597,7 @@ struct sx126x::state {
     struct irq_observation {
         /// The IRQ bits that the chip recorded and that no earlier caller
         /// handled: the bits read without the bits in `uncleared`.
-        uint16_t fresh = 0;
+        sx126x_internal::irq_flags fresh;
         /// Whether bits that a caller handled are still set, because their
         /// clear did not happen. The caller tries again later.
         bool clear_pending = false;
@@ -621,7 +617,7 @@ struct sx126x::state {
     /// in a duty-cycled listen, the reply holds no valid bits: the call
     /// discards them and returns std::nullopt.
     [[nodiscard]] result<std::optional<irq_observation>>
-    observe_irqs(uint16_t clear_mask, std::chrono::microseconds limit);
+    observe_irqs(sx126x_internal::irq_flags clear_mask, std::chrono::microseconds limit);
 
     /// Whether the chip has started a receive: BUSY stays high for longer than
     /// awake_busy_limit() (a sleep window of a duty-cycled listen), or the

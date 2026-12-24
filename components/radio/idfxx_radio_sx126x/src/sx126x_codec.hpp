@@ -4,13 +4,15 @@
 #pragma once
 
 // Pure, side-effect-free SX126x register encoders. This header intentionally
-// depends only on the chip-agnostic LoRa types. It uses no SPI, task, or chip
+// depends only on the public radio types. It uses no SPI, task, or chip
 // state, so the encodings can be unit-tested in isolation (the test #includes this
 // header by relative path). All register encodings are taken from the Semtech
 // SX1261/2 datasheet (DS_SX1261-2_V2.2); section and table references below
 // are to that revision.
 
+#include <idfxx/flags>
 #include <idfxx/radio/airtime.hpp>
+#include <idfxx/radio/sx126x.hpp>
 #include <idfxx/radio/types.hpp>
 
 #include <algorithm>
@@ -325,32 +327,31 @@ struct rf_switch_state {
 // §13.3.3, table 13-29)
 // =============================================================================
 
-// IRQ-register bits that the reception state follows. They match the
-// sx126x_irq_flag values, which sx126x.cpp checks with static_asserts.
-inline constexpr uint16_t irq_bit_rx_done = 1u << 1;
-inline constexpr uint16_t irq_bit_preamble_detected = 1u << 2;
-inline constexpr uint16_t irq_bit_header_valid = 1u << 4;
-inline constexpr uint16_t irq_bit_header_err = 1u << 5;
-inline constexpr uint16_t irq_bit_crc_err = 1u << 6;
-inline constexpr uint16_t irq_bit_timeout = 1u << 9;
+using irq_flag = sx126x_irq_flag;
 
-/// IRQ bits that end a packet: it was received, or it failed its header or
+/// A set of IRQs, as the bits of the IRQ register.
+using irq_flags = flags<irq_flag>;
+
+/// Every bit of the IRQ register.
+inline constexpr irq_flags all_irqs{uint16_t{0xFFFF}};
+
+/// IRQs that end a packet: it was received, or it failed its header or
 /// payload CRC, or the receive timed out.
-inline constexpr uint16_t irq_bits_packet_end =
-    irq_bit_rx_done | irq_bit_header_err | irq_bit_crc_err | irq_bit_timeout;
+inline constexpr irq_flags packet_end_irqs =
+    irq_flag::rx_done | irq_flag::header_err | irq_flag::crc_err | irq_flag::timeout;
 
 /// Returns the IRQ bits that a read of the reception state clears, when the
 /// IRQs in `dio1_mask` raise DIO1. They are the bits that only the reception
 /// state uses, and the bits that end a packet without rx_done. A bit that stays
 /// set would hide or repeat the state of a later packet. The bits on DIO1
 /// belong to the worker. crc_err belongs to rx_done, so the call leaves it set.
-[[nodiscard]] constexpr uint16_t reception_clear_mask(uint16_t dio1_mask) noexcept {
-    constexpr uint16_t bits =
-        irq_bit_preamble_detected | irq_bit_header_valid | irq_bit_header_err | irq_bit_timeout;
-    return static_cast<uint16_t>(bits & ~dio1_mask);
+[[nodiscard]] constexpr irq_flags reception_clear_mask(irq_flags dio1_mask) noexcept {
+    constexpr irq_flags irqs = irq_flag::preamble_detected | irq_flag::header_valid |
+        irq_flag::header_err | irq_flag::timeout;
+    return irqs - dio1_mask;
 }
 
-/// Returns the reception state after the IRQ bits in `irq_bits` are seen in
+/// Returns the reception state after the IRQ bits in `irqs` are seen in
 /// state `current`. The chip keeps a bit set until it is cleared, so one read
 /// can hold the start and the end of a packet. When a read holds a bit that
 /// ends a packet, the state is none, whatever start bits the read also holds.
@@ -366,14 +367,14 @@ inline constexpr uint16_t irq_bits_packet_end =
 /// A valid header moves the state to `header`. A preamble moves it to
 /// `preamble`, but not back from `header`, because a packet with a valid
 /// header is already past its preamble.
-[[nodiscard]] constexpr reception next_reception(reception current, uint16_t irq_bits) noexcept {
-    if ((irq_bits & irq_bits_packet_end) != 0) {
+[[nodiscard]] constexpr reception next_reception(reception current, irq_flags irqs) noexcept {
+    if (irqs.contains_any(packet_end_irqs)) {
         return reception::none;
     }
-    if ((irq_bits & irq_bit_header_valid) != 0) {
+    if (irqs.contains(irq_flag::header_valid)) {
         return reception::header;
     }
-    if ((irq_bits & irq_bit_preamble_detected) != 0 && current != reception::header) {
+    if (irqs.contains(irq_flag::preamble_detected) && current != reception::header) {
         return reception::preamble;
     }
     return current;
@@ -415,8 +416,8 @@ struct reception_progress {
 };
 
 /// Returns the reception progress after a read of the IRQ register at time
-/// `now`. The read found the bits `irq_bits` set and then cleared the bits
-/// `cleared_bits`. The stage follows next_reception() with `irq_bits`.
+/// `now`. The read found the bits `irqs` set and then cleared the bits
+/// `cleared`. The stage follows next_reception() with `irqs`.
 ///
 /// The chip raises no IRQ when a detected preamble is noise, so the stage
 /// could stay at `preamble` until the next packet ends. To prevent this, a
@@ -433,16 +434,16 @@ struct reception_progress {
 /// driver does not know the modulation, and the stage does not expire.
 [[nodiscard]] constexpr reception_progress next_reception_progress(
     reception_progress current,
-    uint16_t irq_bits,
-    uint16_t cleared_bits,
+    irq_flags irqs,
+    irq_flags cleared,
     std::chrono::steady_clock::time_point now,
     std::optional<std::chrono::microseconds> window
 ) noexcept {
-    const bool preamble_set = (irq_bits & irq_bit_preamble_detected) != 0;
+    const bool preamble_set = irqs.contains(irq_flag::preamble_detected);
     reception_progress next{
-        .stage = next_reception(current.stage, irq_bits),
+        .stage = next_reception(current.stage, irqs),
         .preamble_deadline = current.preamble_deadline,
-        .preamble_seen = preamble_set && (cleared_bits & irq_bit_preamble_detected) == 0,
+        .preamble_seen = preamble_set && !cleared.contains(irq_flag::preamble_detected),
     };
     if (next.stage != reception::preamble || !window) {
         return next;
@@ -464,7 +465,7 @@ inline constexpr int64_t no_edge = -1;
 /// - `edge_us` is the time of the latest DIO1 rising edge since the last
 ///   reset of the IRQs on DIO1, taken before the read, or `no_edge`. An IRQ
 ///   that the read holds raised it.
-/// - `bits` are the IRQ bits that the read holds.
+/// - `irqs` are the IRQs that the read holds.
 /// - `dio1_mask` holds the IRQs that raise DIO1.
 ///
 /// DIO1 rises when the first IRQ on DIO1 is set after a reset. If the read
@@ -472,8 +473,8 @@ inline constexpr int64_t no_edge = -1;
 /// with it), rx_done raised the edge. An earlier IRQ on DIO1, such as a
 /// preamble, raises the edge itself, and rx_done then raises none.
 [[nodiscard]] constexpr bool
-edge_ends_packet(int64_t edge_us, uint16_t bits, uint16_t dio1_mask) noexcept {
-    return edge_us != no_edge && (bits & dio1_mask & ~irq_bit_crc_err) == irq_bit_rx_done;
+edge_ends_packet(int64_t edge_us, irq_flags irqs, irq_flags dio1_mask) noexcept {
+    return edge_us != no_edge && ((irqs & dio1_mask) - irq_flag::crc_err) == irq_flag::rx_done;
 }
 
 /// Shortest time on air of a packet of `length` bytes that the chip receives
@@ -514,8 +515,8 @@ min_time_on_air(lora_modulation mod, size_t length) noexcept {
 
 /// Decodes the GetIrqStatus reply (§13.3.3): the 16-bit IRQ register (table
 /// 13-29), MSB first.
-[[nodiscard]] constexpr uint16_t decode_irq_status(const std::array<uint8_t, 2>& r) noexcept {
-    return static_cast<uint16_t>((r[0] << 8) | r[1]);
+[[nodiscard]] constexpr irq_flags decode_irq_status(const std::array<uint8_t, 2>& r) noexcept {
+    return irq_flags{static_cast<uint16_t>((r[0] << 8) | r[1])};
 }
 
 /// Packs the eight SetDioIrqParams bytes (§13.3.1, table 13-25): IrqMask,
@@ -524,13 +525,14 @@ min_time_on_air(lora_modulation mod, size_t length) noexcept {
 /// (§13.3.2.1), so IrqMask is `recorded` plus `dio1_mask`. DIO1Mask is
 /// `dio1_mask`.
 [[nodiscard]] constexpr std::array<uint8_t, 8>
-pack_dio_irq_params(uint16_t recorded, uint16_t dio1_mask) noexcept {
-    const uint16_t irq_mask = recorded | dio1_mask;
+pack_dio_irq_params(irq_flags recorded, irq_flags dio1_mask) noexcept {
+    const uint16_t irq_bits = to_underlying(recorded | dio1_mask);
+    const uint16_t dio1_bits = to_underlying(dio1_mask);
     return {
-        static_cast<uint8_t>(irq_mask >> 8),
-        static_cast<uint8_t>(irq_mask),
-        static_cast<uint8_t>(dio1_mask >> 8),
-        static_cast<uint8_t>(dio1_mask),
+        static_cast<uint8_t>(irq_bits >> 8),
+        static_cast<uint8_t>(irq_bits),
+        static_cast<uint8_t>(dio1_bits >> 8),
+        static_cast<uint8_t>(dio1_bits),
         0x00,
         0x00,
         0x00,

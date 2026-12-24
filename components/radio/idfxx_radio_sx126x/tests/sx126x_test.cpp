@@ -142,7 +142,13 @@ static_assert(!command_array_readable<260>);
 // irq_flag has the documented bit layout.
 static_assert(std::to_underlying(sx126x::irq_flag::tx_done) == (1 << 0));
 static_assert(std::to_underlying(sx126x::irq_flag::rx_done) == (1 << 1));
+static_assert(std::to_underlying(sx126x::irq_flag::preamble_detected) == (1 << 2));
+static_assert(std::to_underlying(sx126x::irq_flag::sync_word_valid) == (1 << 3));
+static_assert(std::to_underlying(sx126x::irq_flag::header_valid) == (1 << 4));
+static_assert(std::to_underlying(sx126x::irq_flag::header_err) == (1 << 5));
 static_assert(std::to_underlying(sx126x::irq_flag::crc_err) == (1 << 6));
+static_assert(std::to_underlying(sx126x::irq_flag::cad_done) == (1 << 7));
+static_assert(std::to_underlying(sx126x::irq_flag::cad_detected) == (1 << 8));
 static_assert(std::to_underlying(sx126x::irq_flag::timeout) == (1 << 9));
 
 // =============================================================================
@@ -364,12 +370,16 @@ TEST_CASE("duty_cycle_windows allows for the time between the windows", "[idfxx]
 
 TEST_CASE("reception_clear_mask leaves the IRQs of the worker", "[idfxx][radio][sx126x]") {
     // Only rx_done is on DIO1, as in a leave_pending listen.
-    const auto pending = codec::reception_clear_mask(codec::irq_bit_rx_done);
-    TEST_ASSERT_BITS_HIGH(codec::irq_bit_header_err | codec::irq_bit_preamble_detected, pending);
-    TEST_ASSERT_BITS_LOW(codec::irq_bit_rx_done | codec::irq_bit_crc_err, pending);
+    const auto pending = codec::reception_clear_mask(codec::irq_flag::rx_done);
+    TEST_ASSERT_TRUE(
+        pending.contains(codec::irq_flag::header_err | codec::irq_flag::preamble_detected)
+    );
+    TEST_ASSERT_FALSE(
+        pending.contains_any(codec::irq_flag::rx_done | codec::irq_flag::crc_err)
+    );
     // A header error on DIO1 belongs to the worker, which posts its event.
-    const auto routed = codec::reception_clear_mask(codec::irq_bit_header_err);
-    TEST_ASSERT_BITS_LOW(codec::irq_bit_header_err, routed);
+    const auto routed = codec::reception_clear_mask(codec::irq_flag::header_err);
+    TEST_ASSERT_FALSE(routed.contains(codec::irq_flag::header_err));
 }
 
 TEST_CASE("rf_switch_for drives and holds the RF-switch pins for each mode", "[idfxx][radio][sx126x]") {
@@ -392,24 +402,23 @@ TEST_CASE("rf_switch_for drives and holds the RF-switch pins for each mode", "[i
 }
 
 TEST_CASE("next_reception follows a packet from preamble to its end", "[idfxx][radio][sx126x]") {
-    constexpr uint16_t preamble = codec::irq_bit_preamble_detected;
-    constexpr uint16_t header = codec::irq_bit_header_valid;
-    constexpr std::array<uint16_t, 4> ends{
-        codec::irq_bit_rx_done,
-        codec::irq_bit_crc_err,
-        codec::irq_bit_header_err,
-        codec::irq_bit_timeout,
+    constexpr codec::irq_flags preamble = codec::irq_flag::preamble_detected;
+    constexpr codec::irq_flags header = codec::irq_flag::header_valid;
+    constexpr std::array<codec::irq_flags, 4> ends{
+        codec::irq_flag::rx_done,
+        codec::irq_flag::crc_err,
+        codec::irq_flag::header_err,
+        codec::irq_flag::timeout,
     };
-    constexpr uint16_t rx_done = codec::irq_bit_rx_done;
+    constexpr codec::irq_flags rx_done = codec::irq_flag::rx_done;
 
     // No bits leave the state unchanged.
     for (auto r : {reception::none, reception::preamble, reception::header}) {
-        TEST_ASSERT_TRUE(codec::next_reception(r, 0) == r);
+        TEST_ASSERT_TRUE(codec::next_reception(r, {}) == r);
     }
     // Bits that the state does not follow leave it unchanged.
-    constexpr uint16_t tx_and_cad = std::to_underlying(sx126x::irq_flag::tx_done) |
-                                    std::to_underlying(sx126x::irq_flag::cad_done) |
-                                    std::to_underlying(sx126x::irq_flag::cad_detected);
+    constexpr codec::irq_flags tx_and_cad = codec::irq_flag::tx_done | codec::irq_flag::cad_done |
+                                            codec::irq_flag::cad_detected;
     TEST_ASSERT_TRUE(
         codec::next_reception(reception::preamble, tx_and_cad) == reception::preamble
     );
@@ -484,9 +493,9 @@ TEST_CASE(
 ) {
     using std::chrono::microseconds;
     using progress = codec::reception_progress;
-    constexpr uint16_t preamble = codec::irq_bit_preamble_detected;
-    constexpr uint16_t header = codec::irq_bit_header_valid;
-    constexpr uint16_t rx_done = codec::irq_bit_rx_done;
+    constexpr codec::irq_flags preamble = codec::irq_flag::preamble_detected;
+    constexpr codec::irq_flags header = codec::irq_flag::header_valid;
+    constexpr codec::irq_flags rx_done = codec::irq_flag::rx_done;
     constexpr std::optional<microseconds> window{microseconds{1'000}};
     // A time point `us` microseconds after the clock's epoch.
     constexpr auto at = [](int64_t us) {
@@ -494,23 +503,23 @@ TEST_CASE(
     };
 
     // A new preamble starts the deadline at the read.
-    auto p = codec::next_reception_progress({}, preamble, 0, at(5'000), window);
+    auto p = codec::next_reception_progress({}, preamble, {}, at(5'000), window);
     TEST_ASSERT_TRUE(p == (progress{reception::preamble, at(6'000), true}));
 
     // Reads that find the same uncleared IRQ keep the deadline, then the stage returns to none.
-    p = codec::next_reception_progress(p, preamble, 0, at(5'999), window);
+    p = codec::next_reception_progress(p, preamble, {}, at(5'999), window);
     TEST_ASSERT_TRUE(p == (progress{reception::preamble, at(6'000), true}));
-    p = codec::next_reception_progress(p, preamble, 0, at(6'000), window);
+    p = codec::next_reception_progress(p, preamble, {}, at(6'000), window);
     TEST_ASSERT_TRUE(p.stage == reception::none);
     // The same IRQ does not bring the stage back.
-    p = codec::next_reception_progress(p, preamble, 0, at(7'000), window);
+    p = codec::next_reception_progress(p, preamble, {}, at(7'000), window);
     TEST_ASSERT_TRUE(p.stage == reception::none);
 
     // An IRQ that the previous read cleared and that is set again is a new detection, and it
     // starts the deadline again.
     p = codec::next_reception_progress({}, preamble, preamble, at(0), window);
     TEST_ASSERT_TRUE(p == (progress{reception::preamble, at(1'000), false}));
-    p = codec::next_reception_progress(p, 0, 0, at(500), window);
+    p = codec::next_reception_progress(p, {}, {}, at(500), window);
     TEST_ASSERT_TRUE(p == (progress{reception::preamble, at(1'000), false}));
     p = codec::next_reception_progress(p, preamble, preamble, at(900), window);
     TEST_ASSERT_TRUE(p == (progress{reception::preamble, at(1'900), false}));
@@ -520,14 +529,14 @@ TEST_CASE(
     p = codec::next_reception_progress({}, preamble, preamble, at(0), window);
     p = codec::next_reception_progress(p, header, header, at(5'000), window);
     TEST_ASSERT_TRUE(p.stage == reception::header);
-    p = codec::next_reception_progress(p, 0, 0, at(9'000), window);
+    p = codec::next_reception_progress(p, {}, {}, at(9'000), window);
     TEST_ASSERT_TRUE(p.stage == reception::header);
     p = codec::next_reception_progress(p, rx_done, rx_done, at(9'500), window);
     TEST_ASSERT_TRUE(p.stage == reception::none);
 
     // Without a window, the driver does not know the modulation, and the stage does not expire.
     p = codec::next_reception_progress({}, preamble, preamble, at(0), std::nullopt);
-    p = codec::next_reception_progress(p, 0, 0, at(60'000'000), std::nullopt);
+    p = codec::next_reception_progress(p, {}, {}, at(60'000'000), std::nullopt);
     TEST_ASSERT_TRUE(p.stage == reception::preamble);
 }
 
@@ -544,15 +553,16 @@ TEST_CASE("status_is_rx reads the chip mode from a status byte", "[idfxx][radio]
 }
 
 TEST_CASE("decode_irq_status reads the IRQ register, MSB first", "[idfxx][radio][sx126x]") {
-    TEST_ASSERT_EQUAL_HEX16(0x0243, codec::decode_irq_status({0x02, 0x43}));
+    TEST_ASSERT_EQUAL_HEX16(0x0243, idfxx::to_underlying(codec::decode_irq_status({0x02, 0x43})));
 }
 
 TEST_CASE("edge_ends_packet takes an edge only for rx_done alone on DIO1", "[idfxx][radio][sx126x]") {
-    constexpr uint16_t rx_done = codec::irq_bit_rx_done;
-    constexpr uint16_t crc_err = codec::irq_bit_crc_err;
-    constexpr uint16_t preamble = codec::irq_bit_preamble_detected;
-    constexpr uint16_t header = codec::irq_bit_header_valid;
-    constexpr uint16_t on_dio1 = rx_done | crc_err | preamble | header | codec::irq_bit_timeout;
+    constexpr codec::irq_flags rx_done = codec::irq_flag::rx_done;
+    constexpr codec::irq_flags crc_err = codec::irq_flag::crc_err;
+    constexpr codec::irq_flags preamble = codec::irq_flag::preamble_detected;
+    constexpr codec::irq_flags header = codec::irq_flag::header_valid;
+    constexpr codec::irq_flags on_dio1 =
+        rx_done | crc_err | preamble | header | codec::irq_flag::timeout;
 
     // rx_done alone raised the edge.
     TEST_ASSERT_TRUE(codec::edge_ends_packet(200, rx_done, on_dio1));
@@ -570,7 +580,7 @@ TEST_CASE("edge_ends_packet takes an edge only for rx_done alone on DIO1", "[idf
     TEST_ASSERT_FALSE(codec::edge_ends_packet(200, rx_done, preamble | header));
     // The read holds no rx_done.
     TEST_ASSERT_FALSE(codec::edge_ends_packet(200, preamble, on_dio1));
-    TEST_ASSERT_FALSE(codec::edge_ends_packet(200, 0, on_dio1));
+    TEST_ASSERT_FALSE(codec::edge_ends_packet(200, {}, on_dio1));
 }
 
 TEST_CASE(
@@ -611,7 +621,7 @@ TEST_CASE(
 TEST_CASE(
     "pack_dio_irq_params lays out the IRQ and DIO1 masks, MSB first", "[idfxx][radio][sx126x]"
 ) {
-    auto p = codec::pack_dio_irq_params(0x0257, 0x0243);
+    auto p = codec::pack_dio_irq_params(codec::irq_flags{0x0257}, codec::irq_flags{0x0243});
     const std::array<uint8_t, 8> expected{0x02, 0x57, 0x02, 0x43, 0x00, 0x00, 0x00, 0x00};
     TEST_ASSERT_EQUAL_UINT8_ARRAY(expected.data(), p.data(), expected.size());
 }
@@ -620,8 +630,8 @@ TEST_CASE(
     "the chip records every IRQ that the driver handles, whatever the DIO1 mask",
     "[idfxx][radio][sx126x]"
 ) {
-    constexpr uint16_t preamble = codec::irq_bit_preamble_detected;
-    constexpr uint16_t header = codec::irq_bit_header_valid;
+    constexpr codec::irq_flags preamble = codec::irq_flag::preamble_detected;
+    constexpr codec::irq_flags header = codec::irq_flag::header_valid;
     auto irq_mask = [](const std::array<uint8_t, 8>& p) {
         return codec::decode_irq_status({p[0], p[1]});
     };
@@ -630,27 +640,27 @@ TEST_CASE(
     };
 
     // The recorded IRQs are the DIO1 default plus header_valid.
-    TEST_ASSERT_EQUAL_HEX16(codec::default_irq_mask | header, codec::recorded_irq_mask);
+    TEST_ASSERT_TRUE(codec::recorded_irq_mask == (codec::default_irq_mask | header));
 
     // Default DIO1 mask: the chip records the default plus header_valid, and DIO1 rises for the
     // default only.
     auto def = codec::pack_dio_irq_params(codec::recorded_irq_mask, codec::default_irq_mask);
-    TEST_ASSERT_EQUAL_HEX16(codec::recorded_irq_mask, irq_mask(def));
-    TEST_ASSERT_EQUAL_HEX16(codec::default_irq_mask, dio1_mask(def));
+    TEST_ASSERT_TRUE(irq_mask(def) == codec::recorded_irq_mask);
+    TEST_ASSERT_TRUE(dio1_mask(def) == codec::default_irq_mask);
 
     // Wake-on-radio: preamble_detected off DIO1 is still recorded.
-    constexpr uint16_t wake_on_radio = codec::default_irq_mask & ~preamble;
+    constexpr codec::irq_flags wake_on_radio = codec::default_irq_mask - preamble;
     auto wor = codec::pack_dio_irq_params(codec::recorded_irq_mask, wake_on_radio);
-    TEST_ASSERT_EQUAL_HEX16(codec::recorded_irq_mask, irq_mask(wor));
-    TEST_ASSERT_EQUAL_HEX16(wake_on_radio, dio1_mask(wor));
-    TEST_ASSERT_EQUAL_HEX16(0, dio1_mask(wor) & preamble);
+    TEST_ASSERT_TRUE(irq_mask(wor) == codec::recorded_irq_mask);
+    TEST_ASSERT_TRUE(dio1_mask(wor) == wake_on_radio);
+    TEST_ASSERT_FALSE(dio1_mask(wor).contains(preamble));
 
     // A DIO1 mask with an IRQ that the driver does not handle: the chip records it too, so that
     // DIO1 rises for it.
-    constexpr uint16_t with_timeout = codec::default_irq_mask | codec::irq_bit_timeout;
+    constexpr codec::irq_flags with_timeout = codec::default_irq_mask | codec::irq_flag::timeout;
     auto tmo = codec::pack_dio_irq_params(codec::recorded_irq_mask, with_timeout);
-    TEST_ASSERT_EQUAL_HEX16(codec::recorded_irq_mask | codec::irq_bit_timeout, irq_mask(tmo));
-    TEST_ASSERT_EQUAL_HEX16(with_timeout, dio1_mask(tmo));
+    TEST_ASSERT_TRUE(irq_mask(tmo) == (codec::recorded_irq_mask | codec::irq_flag::timeout));
+    TEST_ASSERT_TRUE(dio1_mask(tmo) == with_timeout);
 }
 
 // =============================================================================
