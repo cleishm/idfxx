@@ -8,7 +8,7 @@ environment themselves when `idf.py` is not already on `PATH`.
 
 ```bash
 just build [group...] [target]         # default config
-just build-noexc [group...] [target]   # exceptions disabled (exercises the try_*-only API surface)
+just build-noexc [group...] [target]   # exceptions and RTTI disabled (the try_*-only API surface)
 just build-noipv6 [group...] [target]  # IPv6 disabled
 ```
 
@@ -136,6 +136,15 @@ GitHub Actions (`.github/workflows/build.yml`) runs on every push and pull reque
 - The software test suite in QEMU, with one job for each test group
 
 Each build job builds every test group's app, one after another. The jobs run at the same time.
+
+The full matrix workflow (`.github/workflows/full-matrix.yml`) builds for esp32s2, esp32c3, esp32c5,
+esp32c61 and esp32h2, each with exceptions enabled and with exceptions disabled. It runs weekly on
+`main` and on demand, not on pull requests.
+
+Components are published to the ESP Component Registry only if both workflows have passed on exactly
+the source tree of the release. Before a release, start the full matrix workflow on the commit to
+release. If a workflow has not passed, the upload fails and names it. Run that workflow on the
+release's tag, then run the upload again.
 
 ## Code Style
 

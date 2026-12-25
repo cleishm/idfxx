@@ -46,8 +46,9 @@ just flash-test <comp...> [target] [port]   # only those components' tests, buil
 ### Config Matrix Builds
 
 CI builds a matrix of configs, each building every group. The no-exceptions config is the only one
-that exercises the `try_*`-only API surface. Each uses an isolated build dir with its own
-`SDKCONFIG` (a plain `-D SDKCONFIG_DEFAULTS` on an existing build dir does not switch configs):
+that exercises the `try_*`-only API surface. It also turns RTTI off. Each uses an isolated build dir
+with its own `SDKCONFIG` (a plain `-D SDKCONFIG_DEFAULTS` on an existing build dir does not switch
+configs):
 
 ```bash
 just build-noexc [group...] [target]        # config/sdkconfig.defaults;config/sdkconfig.no-exceptions
@@ -103,6 +104,24 @@ default event loop) rather than rely on an earlier test having done so.
 
 CI runs a matrix of builds: with-exceptions, no-exceptions, no-ipv6, and qemu-test configurations.
 
+### Full Matrix and Release Gate
+
+`.github/workflows/full-matrix.yml` builds every test group for the supported chips that pull
+requests do not build, each with and without exceptions. It runs weekly on `main` and on demand. It
+adds no jobs to pull requests.
+
+`upload_components.yml` publishes only a source tree that has passed both `build.yml` and
+`full-matrix.yml`. Each workflow records a tree that passes as an artifact named after the tree, and
+the `gate` job looks for both records. A record expires after 30 days. Before a release, start both
+workflows on the commit to release if it has no records:
+
+```bash
+gh workflow run full-matrix.yml --ref main
+gh workflow run build.yml --ref main
+```
+
+A dry run of `upload_components.yml` shows a warning for each missing record.
+
 ### Dependency Floors
 
 Every idfxx dependency in a component manifest has a floor (`version: "^1.2.0"`) and an
@@ -131,8 +150,11 @@ Each public header `include/idfxx/<name>.hpp` has a header without an extension,
 that the short header provides the symbols of the `.hpp`. Without it, clangd reports the short
 header as unused.
 
-Supported targets: esp32, esp32s2, esp32s3, esp32c3, esp32c6, esp32h2, esp32p4. CI builds esp32,
-esp32s3, esp32c6 and esp32p4.
+Supported targets: esp32, esp32s2, esp32s3, esp32c3, esp32c5, esp32c6, esp32c61, esp32h2, esp32p4.
+CI builds esp32, esp32s3, esp32c6 and esp32p4 on every pull request. The full matrix workflow builds
+the others (see [Full Matrix and Release Gate](#full-matrix-and-release-gate)). A component that
+needs hardware that some chips do not have lists its chips under `targets` in its manifest and in
+`tests/targets.cmake`.
 
 ### Core Patterns
 

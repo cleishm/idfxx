@@ -1,8 +1,9 @@
-# Build configuration without C++ exceptions
-# This verifies that all result-based APIs compile correctly
+# Build configuration without C++ exceptions and without RTTI
+# This verifies that all result-based APIs compile correctly, and that no component needs RTTI.
+# config/sdkconfig.defaults turns both on.
 
 # Disable C++ exceptions
 CONFIG_COMPILER_CXX_EXCEPTIONS=n
 
-# Keep other C++ features enabled
-CONFIG_COMPILER_CXX_RTTI=y
+# Disable run-time type information (typeid and dynamic_cast)
+CONFIG_COMPILER_CXX_RTTI=n

@@ -43,8 +43,8 @@ env:
 
 jobs:
   # Decides whether this run can skip the build. all-checks records each tree
-  # that passes on a pull request, and a push to main whose tree matches one of
-  # those (the PR merged without main moving underneath it) would only rebuild
+  # that passes, and a push to main whose tree matches one of those (usually a
+  # PR that merged without main moving underneath it) would only rebuild
   # identical sources, so it skips. Trees are compared rather than commits
   # because the commit that lands is never the one the PR tested, even when
   # their contents are identical. Any other event, or a lookup that fails,
@@ -78,9 +78,9 @@ jobs:
             if [ -n "$match" ]; then
               skip=true
               read -r artifact_id run_id head_branch <<< "$match"
-              # The record holds the number of the PR that passed. If it can't
-              # be read, or holds anything other than a number, the notice
-              # names the branch instead.
+              # The record of a pull request's run holds the PR's number. If it
+              # can't be read, or holds anything other than a number, the
+              # notice names the branch instead.
               pr=
               if gh api "repos/$REPO/actions/artifacts/$artifact_id/zip" > "$RUNNER_TEMP/record.zip"; then
                 pr=$(unzip -p "$RUNNER_TEMP/record.zip" tested-tree) || pr=
@@ -162,29 +162,10 @@ jobs:
           restore-keys: ccache-${{ matrix.target }}-${{ matrix.config.name }}-
 
       - name: Build
-        run: |
-          . $IDF_PATH/export.sh
-          groups=$(sed -n 's/^set(IDFXX_TEST_GROUPS \(.*\))$/\1/p' tests/groups.cmake)
-          [ -n "$groups" ] || { echo "::error::no groups found in tests/groups.cmake"; exit 1; }
-          start=$(date +%s)
-          ccache -z
-          failed=
-          for group in $groups; do
-            echo "::group::Build test group $group"
-            if ! { idf.py -B build-$group -D IDFXX_TEST_GROUP=$group \
-                     -D SDKCONFIG_DEFAULTS="${{ matrix.config.defaults }}" \
-                     set-target ${{ matrix.target }} &&
-                   idf.py -B build-$group build; }; then
-              failed="$failed $group"
-            fi
-            echo "::endgroup::"
-          done
-          ccache --evict-older-than "$(( $(date +%s) - start + 60 ))s"
-          ccache -sv
-          if [ -n "$failed" ]; then
-            echo "::error::build failed for test groups:$failed"
-            exit 1
-          fi
+        uses: ./.github/actions/test-build
+        with:
+          target: ${{ matrix.target }}
+          defaults: ${{ matrix.config.defaults }}
 
       - name: Save ccache
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
@@ -615,9 +596,10 @@ jobs:
   # job above one stable name to gate on. build-canary is deliberately absent —
   # it tracks an unreleased branch and is allowed to fail.
   #
-  # On a pull request that passes, it also records the tested tree for the
-  # tested job above. The record expires after 30 days, after which a merge
-  # simply builds again.
+  # When every job passes, it also records the tested tree, for the tested job
+  # above and for the release gate in upload_components.yml. The record expires
+  # after 30 days, after which a merge simply builds again. The weekly run
+  # renews the record of main's tree.
   all-checks:
     if: always() && needs.tested.outputs.skip != 'true'
     needs: [tested, format-check, build, build-compat, discover, build-example, qemu-test]
@@ -639,13 +621,13 @@ jobs:
           echo "all required jobs succeeded"
 
       - name: Write the tested-tree record
-        if: github.event_name == 'pull_request' && needs.tested.outputs.tree != ''
+        if: needs.tested.outputs.tree != ''
         env:
           PR: ${{ github.event.pull_request.number }}
         run: echo "$PR" > tested-tree
 
       - name: Record the tree as tested
-        if: github.event_name == 'pull_request' && needs.tested.outputs.tree != ''
+        if: needs.tested.outputs.tree != ''
         uses: actions/upload-artifact@v7
         with:
           name: tested-tree-${{ needs.tested.outputs.tree }}
