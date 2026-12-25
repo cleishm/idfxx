@@ -216,7 +216,7 @@ TEST_CASE("master_bus::make with config custom settings succeeds", "[idfxx][i2c]
             .scl = TEST_SCL,
             .frequency = 100_kHz,
             .glitch_ignore_cnt = 5,
-            .enable_internal_pullup = false,
+            .internal_pullup = false,
         }));
         if (result.has_value()) {
             created = true;

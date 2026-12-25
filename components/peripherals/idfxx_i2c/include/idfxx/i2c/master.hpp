@@ -190,7 +190,7 @@ public:
      *     .scl = idfxx::gpio_22,
      *     .frequency = 400_kHz,
      *     .glitch_ignore_cnt = 5,
-     *     .enable_internal_pullup = false,
+     *     .internal_pullup = false,
      * });
      * @endcode
      */
@@ -217,7 +217,7 @@ public:
         ///       still chooses any level from 1 to 3.
         std::optional<idfxx::intr_level> intr_level = {};
         /// Enable internal pull-up resistors on SDA and SCL.
-        bool enable_internal_pullup = true;
+        bool internal_pullup = true;
         /// Allow powering down the bus during light sleep.
         bool allow_pd = false;
     };
@@ -238,7 +238,7 @@ public:
      *     .sda = idfxx::gpio_21,
      *     .scl = idfxx::gpio_22,
      *     .frequency = 400_kHz,
-     *     .enable_internal_pullup = false,
+     *     .internal_pullup = false,
      * });
      * @endcode
      */
@@ -290,7 +290,7 @@ public:
      *     .sda = idfxx::gpio_21,
      *     .scl = idfxx::gpio_22,
      *     .frequency = 400_kHz,
-     *     .enable_internal_pullup = false,
+     *     .internal_pullup = false,
      * });
      * @endcode
      */

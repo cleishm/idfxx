@@ -386,11 +386,11 @@ static sta_config from_idf_sta_config(const wifi_sta_config_t& s) {
     if (s.listen_interval != 0) { // 0 means the driver default
         cfg.listen_interval = s.listen_interval;
     }
-    cfg.rm_enabled = s.rm_enabled;
-    cfg.btm_enabled = s.btm_enabled;
-    cfg.mbo_enabled = s.mbo_enabled;
-    cfg.ft_enabled = s.ft_enabled;
-    cfg.owe_enabled = s.owe_enabled;
+    cfg.radio_measurement = s.rm_enabled;
+    cfg.bss_transition_management = s.btm_enabled;
+    cfg.mbo = s.mbo_enabled;
+    cfg.fast_transition = s.ft_enabled;
+    cfg.owe = s.owe_enabled;
     cfg.transition_disable = s.transition_disable;
     cfg.sae_pwe_h2e = flags<sae_pwe_method>(static_cast<int>(s.sae_pwe_h2e));
     cfg.sae_pk_mode = static_cast<enum sae_pk_mode>(s.sae_pk_mode);
@@ -510,14 +510,14 @@ result<void> try_init(const init_config& cfg) {
         return error(r.error());
     }
 
-    if (cfg.ampdu_rx_enable) {
-        init_cfg.ampdu_rx_enable = *cfg.ampdu_rx_enable;
+    if (cfg.ampdu_rx) {
+        init_cfg.ampdu_rx_enable = *cfg.ampdu_rx;
     }
-    if (cfg.ampdu_tx_enable) {
-        init_cfg.ampdu_tx_enable = *cfg.ampdu_tx_enable;
+    if (cfg.ampdu_tx) {
+        init_cfg.ampdu_tx_enable = *cfg.ampdu_tx;
     }
-    if (cfg.nvs_enable) {
-        init_cfg.nvs_enable = *cfg.nvs_enable;
+    if (cfg.nvs_storage) {
+        init_cfg.nvs_enable = *cfg.nvs_storage;
     }
 
     if (cfg.wifi_task_core_id) {
@@ -640,11 +640,11 @@ result<void> try_set_sta_config(const sta_config& cfg) {
     wifi_cfg.sta.pmf_cfg.capable = cfg.pmf.capable;
     wifi_cfg.sta.pmf_cfg.required = cfg.pmf.required;
     wifi_cfg.sta.listen_interval = cfg.listen_interval.value_or(0); // 0 selects the driver default
-    wifi_cfg.sta.rm_enabled = cfg.rm_enabled;
-    wifi_cfg.sta.btm_enabled = cfg.btm_enabled;
-    wifi_cfg.sta.mbo_enabled = cfg.mbo_enabled;
-    wifi_cfg.sta.ft_enabled = cfg.ft_enabled;
-    wifi_cfg.sta.owe_enabled = cfg.owe_enabled;
+    wifi_cfg.sta.rm_enabled = cfg.radio_measurement;
+    wifi_cfg.sta.btm_enabled = cfg.bss_transition_management;
+    wifi_cfg.sta.mbo_enabled = cfg.mbo;
+    wifi_cfg.sta.ft_enabled = cfg.fast_transition;
+    wifi_cfg.sta.owe_enabled = cfg.owe;
     wifi_cfg.sta.transition_disable = cfg.transition_disable;
     wifi_cfg.sta.sae_pwe_h2e = static_cast<wifi_sae_pwe_method_t>(cfg.sae_pwe_h2e.bits);
     wifi_cfg.sta.sae_pk_mode = static_cast<wifi_sae_pk_mode_t>(cfg.sae_pk_mode);

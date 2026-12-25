@@ -857,8 +857,8 @@ struct ftm_report_entry {
  * @code
  * idfxx::wifi::init({
  *     .static_rx_buf_num = 8,
- *     .ampdu_rx_enable = true,
- *     .nvs_enable = false,
+ *     .ampdu_rx = true,
+ *     .nvs_storage = false,
  * });
  * @endcode
  */
@@ -869,10 +869,10 @@ struct init_config {
     std::optional<unsigned int> dynamic_tx_buf_num; /*!< Dynamic TX buffer count. */
     std::optional<unsigned int> cache_tx_buf_num;   /*!< TX cache buffer count. */
     std::optional<unsigned int> rx_ba_win;          /*!< Block Ack RX window size. */
-    std::optional<bool> ampdu_rx_enable;            /*!< AMPDU RX feature enable. */
-    std::optional<bool> ampdu_tx_enable;            /*!< AMPDU TX feature enable. */
-    std::optional<bool> nvs_enable;                 /*!< NVS flash for Wi-Fi config persistence. */
-    std::optional<core_id> wifi_task_core_id;       /*!< Wi-Fi task core ID. */
+    std::optional<bool> ampdu_rx;             /*!< Whether to use AMPDU for received frames. */
+    std::optional<bool> ampdu_tx;             /*!< Whether to use AMPDU for sent frames. */
+    std::optional<bool> nvs_storage;          /*!< Whether the driver keeps its config in NVS. */
+    std::optional<core_id> wifi_task_core_id; /*!< Wi-Fi task core ID. */
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0) || defined(__DOXYGEN__)
     /**
      * @brief Privacy enhancements for the station interface.
@@ -939,16 +939,17 @@ struct sta_config {
      * when the configuration is applied.
      */
     std::optional<uint16_t> listen_interval = std::nullopt;
-    /// Radio Measurement enabled.
-    bool rm_enabled = false;
-    /// BSS Transition Management enabled.
-    bool btm_enabled = false;
-    /// MBO (Multi-Band Operation) enabled.
-    bool mbo_enabled = false;
-    /// Fast BSS Transition (802.11r) enabled.
-    bool ft_enabled = false;
-    /// OWE Transition mode enabled.
-    bool owe_enabled = false;
+    /// Use Radio Measurement (802.11k).
+    bool radio_measurement = false;
+    /// Use BSS Transition Management (802.11v).
+    bool bss_transition_management = false;
+    /// Use MBO (Multi-Band Operation). The driver then also uses Radio Measurement and BSS
+    /// Transition Management.
+    bool mbo = false;
+    /// Use Fast BSS Transition (802.11r).
+    bool fast_transition = false;
+    /// Use OWE (Opportunistic Wireless Encryption).
+    bool owe = false;
     /// Transition Disable indication.
     bool transition_disable = false;
     /// SAE PWE derivation methods (empty = auto).

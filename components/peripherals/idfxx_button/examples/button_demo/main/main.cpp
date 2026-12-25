@@ -31,7 +31,7 @@ extern "C" void app_main() {
     idfxx::button btn({
         .pin = button_pin,
         .pressed_level = idfxx::gpio::level::low,
-        .enable_pull = true,
+        .internal_pull = true,
         .callback = [](idfxx::button::event_type event) {
             switch (event) {
             case idfxx::button::event_type::pressed:
@@ -52,7 +52,7 @@ extern "C" void app_main() {
 
     logger.info("Button created with config:");
     logger.info("  pressed_level: low (active-low BOOT button)");
-    logger.info("  enable_pull: true (internal pullup)");
+    logger.info("  internal_pull: true (internal pullup)");
     logger.info("  dead_time: 50ms (debounce)");
     logger.info("  long_press_time: 1000ms");
 

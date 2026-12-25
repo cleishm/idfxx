@@ -117,7 +117,8 @@ Key configuration options:
 - `pin` - GPIO pin (required)
 - `mode` - Detection mode (default: poll)
 - `pressed_level` - GPIO level when pressed (default: low)
-- `enable_pull` - Enable internal pull resistor (default: true)
+- `internal_pull` - Use the internal pull resistor: pull-up if `pressed_level` is low, pull-down if
+  it is high (default: true)
 - `autorepeat` - Enable autorepeat mode (default: false, mutually exclusive with long press)
 - `dead_time` - Debounce dead time (default: 50ms)
 - `long_press_time` - Long press threshold (default: 1000ms)

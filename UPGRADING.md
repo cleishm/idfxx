@@ -8,6 +8,10 @@ not yet released are under Unreleased.
 
 ## Unreleased
 
+### idfxx_button 2.0.2 → 3.0.0
+
+- `config::enable_pull` is renamed to `internal_pull`.
+
 ### idfxx_core 1.4.0 → 2.0.0
 
 - `tick_clock::rep` is `int64_t`, so `tick_clock::duration` is signed. In 1.x, `rep` was
@@ -97,6 +101,7 @@ not yet released are under Unreleased.
 
 ### idfxx_i2c 3.0.1 → 4.0.0
 
+- `master_bus::config::enable_internal_pullup` is renamed to `internal_pullup`.
 - `master_bus::scan_devices()` returns a `std::vector<uint16_t>`, the address type that the other
   I2C APIs take. In 3.x, it returned a `std::vector<uint8_t>`.
 - `master_device::config::scl_wait_us` is replaced by `scl_wait`, a
@@ -372,6 +377,15 @@ See also idfxx_radio 4.0.0.
 
 ### idfxx_wifi 4.1.0 → 5.0.0
 
+- These config fields are renamed:
+  - `init_config::ampdu_rx_enable` to `ampdu_rx`
+  - `init_config::ampdu_tx_enable` to `ampdu_tx`
+  - `init_config::nvs_enable` to `nvs_storage`
+  - `sta_config::rm_enabled` to `radio_measurement`
+  - `sta_config::btm_enabled` to `bss_transition_management`
+  - `sta_config::mbo_enabled` to `mbo`
+  - `sta_config::ft_enabled` to `fast_transition`
+  - `sta_config::owe_enabled` to `owe`
 - `ftm_get_report()` and `try_ftm_get_report()` take `max_entries` as a `uint8_t`. In 4.x, they took
   a `size_t` and kept only its low 8 bits.
 - `set_csi_config()` and `try_set_csi_config()` fail with `idfxx::errc::invalid_arg` for a field

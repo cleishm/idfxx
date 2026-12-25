@@ -104,8 +104,9 @@ public:
         enum mode mode = mode::poll;
         /// GPIO level when pressed
         gpio::level pressed_level = gpio::level::low;
-        /// Enable internal pull resistor
-        bool enable_pull = true;
+        /// Use the internal pull resistor of the pin: pull-up if pressed_level is low, pull-down if
+        /// it is high. If false, the pull mode of the pin does not change.
+        bool internal_pull = true;
         /// Enable autorepeat (disables long press)
         bool autorepeat = false;
         /// Debounce dead time

@@ -103,7 +103,7 @@ static result<i2c_master_bus_handle_t> make_bus(enum port port, const master_bus
         .intr_priority = *intr_priority,
         .trans_queue_depth = 0, // Transfers finish before the driver call returns
         .flags = {
-            .enable_internal_pullup = cfg.enable_internal_pullup ? 1u : 0u,
+            .enable_internal_pullup = cfg.internal_pullup ? 1u : 0u,
             .allow_pd = cfg.allow_pd ? 1u : 0u,
         },
     };

@@ -100,7 +100,7 @@ try {
     idfxx::wifi::init();
 
     // Or customize initialization parameters
-    // idfxx::wifi::init({.static_rx_buf_num = 8, .nvs_enable = false});
+    // idfxx::wifi::init({.static_rx_buf_num = 8, .nvs_storage = false});
 
     idfxx::wifi::set_roles(idfxx::wifi::role::sta);
     idfxx::wifi::set_sta_config({
