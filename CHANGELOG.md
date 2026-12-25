@@ -6,6 +6,15 @@ The repository follows [calendar versioning](https://calver.org/); individual co
 [semantic versioning](https://semver.org/) independently. A component's version only bumps when that
 component changes.
 
+## Unreleased
+
+### New components
+
+- `idfxx_mdns` `1.0.0` — advertises the device's hostname and its DNS-SD services, with TXT records,
+  subtypes and delegated hosts. It runs one-shot PTR, SRV, TXT, A and AAAA queries, which block or
+  return a future. A browser follows the instances of a service type. Local lookups return the
+  services that the device advertises.
+
 ## v2026.12.06
 
 A new component, idfxx_persistent_log, keeps log lines and faults in flash across resets. idfxx_log
