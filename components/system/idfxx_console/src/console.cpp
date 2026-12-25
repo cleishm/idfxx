@@ -98,7 +98,9 @@ start_repl(const repl::config& cfg, esp_console_repl_config_t& idf_cfg, Create c
     auto history_path = cfg.history_save_path.string();
     // ESP-IDF copies the prompt
     std::string prompt{cfg.prompt.value_or(std::string_view{})};
-    // If the console is in use, the creation fails, but it also deinitializes the console
+    // If the console is in use, the creation fails, but it also deinitializes the console.
+    // espressif/esp-idf#19774 is a pending fix for this. The claim must stay with the fix, because
+    // it also protects the history path.
     if (!claim_console(console_owner::repl)) {
         return error(errc::invalid_state);
     }
@@ -108,7 +110,8 @@ start_repl(const repl::config& cfg, esp_console_repl_config_t& idf_cfg, Create c
     idf_cfg.prompt = cfg.prompt ? prompt.c_str() : nullptr;
 
     // The creation registers the help command, which leaks its arguments if it is registered
-    // already
+    // already. espressif/esp-idf#19774 is a pending fix for this. When every supported version has
+    // the fix, only call exchange_help_registered(false) here.
     release_help_command();
     esp_console_repl_t* handle = nullptr;
     auto err = create(&handle);
@@ -193,7 +196,9 @@ result<void> try_register_command(const command& cmd, handler callback) {
     idf_cmd.func_w_context = command_trampoline;
     idf_cmd.context = ctx.get();
 
-    // ESP-IDF would keep the function of a command that is replaced, and call both functions
+    // ESP-IDF would keep the function of a command that is replaced, and call both functions.
+    // espressif/esp-idf#19774 is a pending fix for this. When every supported version has the fix,
+    // only a command with the name "help" needs this call, because it clears help_registered.
     std::ignore = try_deregister_command(*cmd.name);
     auto err = esp_console_cmd_register(&idf_cmd);
     if (err != ESP_OK) {
@@ -226,7 +231,8 @@ result<void> try_deregister_command(std::string_view name) {
 
 result<void> try_register_help_command() {
     // ESP-IDF would keep the function of a command that is replaced, and leak the arguments of its
-    // own help command
+    // own help command. espressif/esp-idf#19774 is a pending fix for this. The call must stay with
+    // the fix, because it also releases the context of a command that is replaced.
     std::ignore = try_deregister_command("help");
     auto err = esp_console_register_help_command();
     if (err != ESP_OK) {
