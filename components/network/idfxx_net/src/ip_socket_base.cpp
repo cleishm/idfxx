@@ -3,6 +3,7 @@
 
 #include "detail/error.hpp"
 #include "detail/half_close.hpp"
+#include "detail/linger.hpp"
 #include "detail/select.hpp"
 #include "detail/sockaddr.hpp"
 #include "detail/sockopt.hpp"
@@ -46,6 +47,7 @@ ip_socket_base& ip_socket_base::operator=(ip_socket_base&& other) noexcept {
 
 void ip_socket_base::close() noexcept {
     if (_fd >= 0) {
+        disable_blocking_linger(_fd);
         if (lwip_close(_fd) != 0) {
             ESP_LOGW(TAG, "close(fd=%d) failed: errno=%d", _fd, errno);
         }

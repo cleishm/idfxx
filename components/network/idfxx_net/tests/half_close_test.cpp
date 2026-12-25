@@ -653,3 +653,77 @@ TEST_CASE("tcp half-close: the peer closes while the queue of a netconn channel 
         TEST_ASSERT_TRUE(channel.try_close().has_value());
     }
 }
+
+#if LWIP_SO_LINGER
+TEST_CASE("tcp linger: a non-blocking socket closes at once and still sends the data", "[net]") {
+    // Closes the socket, or first shuts down both sides in one of three ways.
+    for (int variant = 0; variant < 4; ++variant) {
+        auto [client, server] = make_connection();
+        const int fd = client.idf_handle();
+        const ::linger on{.l_onoff = 1, .l_linger = 5};
+        TEST_ASSERT_EQUAL(0, lwip_setsockopt(fd, SOL_SOCKET, SO_LINGER, &on, sizeof(on)));
+        client.set_non_blocking(true);
+
+        // The receive window of the server is full, so the last data is not acknowledged.
+        const std::vector<std::byte> data(
+            CONFIG_LWIP_TCP_WND_DEFAULT + CONFIG_LWIP_TCP_SND_BUF_DEFAULT / 2
+        );
+        size_t sent = 0;
+        for (int i = 0; i < 200 && sent < data.size(); ++i) {
+            sent += client.try_send(idfxx::byte_view(data).subspan(sent)).value_or(0);
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        TEST_ASSERT_EQUAL_size_t(data.size(), sent);
+
+        if (variant == 1) {
+            TEST_ASSERT_TRUE(client.try_shutdown().has_value());
+        } else if (variant == 2) {
+            TEST_ASSERT_TRUE(client.try_shutdown(direction::send).has_value());
+            TEST_ASSERT_TRUE(client.try_shutdown(direction::receive).has_value());
+        } else if (variant == 3) {
+            TEST_ASSERT_TRUE(client.try_shutdown(direction::receive).has_value());
+            TEST_ASSERT_TRUE(client.try_shutdown(direction::send).has_value());
+        }
+        if (variant != 0) {
+            TEST_ASSERT_NULL(conn_of(client)->pcb.tcp);
+        }
+        client.close();
+        TEST_ASSERT_NULL(lwip_socket_dbg_get_socket(fd)->conn);
+
+        auto [received, end] = recv_all(server);
+        TEST_ASSERT_EQUAL_size_t(data.size(), received);
+        TEST_ASSERT_FALSE(static_cast<bool>(end));
+    }
+}
+
+TEST_CASE("tcp linger: a linger time of 0 resets the connection of a non-blocking socket", "[net]") {
+    auto [client, server] = make_connection();
+    const ::linger on{.l_onoff = 1, .l_linger = 0};
+    TEST_ASSERT_EQUAL(
+        0, lwip_setsockopt(client.idf_handle(), SOL_SOCKET, SO_LINGER, &on, sizeof(on))
+    );
+    client.set_non_blocking(true);
+    // While the interface is down, the data is not acknowledged.
+    set_loopback_up(false);
+    std::ignore = client.try_send("x");
+    set_loopback_up(true);
+    client.close();
+    auto [received, end] = recv_all(server, 1);
+    TEST_ASSERT_TRUE(static_cast<bool>(end));
+}
+
+TEST_CASE("tcp linger: a shutdown of one side keeps the linger time", "[net]") {
+    for (direction dir : {direction::send, direction::receive}) {
+        auto [client, server] = make_connection();
+        ::linger value{.l_onoff = 1, .l_linger = 5};
+        socklen_t len = sizeof(value);
+        const int fd = client.idf_handle();
+        TEST_ASSERT_EQUAL(0, lwip_setsockopt(fd, SOL_SOCKET, SO_LINGER, &value, len));
+        client.set_non_blocking(true);
+        TEST_ASSERT_TRUE(client.try_shutdown(dir).has_value());
+        value = {};
+        TEST_ASSERT_EQUAL(0, lwip_getsockopt(fd, SOL_SOCKET, SO_LINGER, &value, &len));
+        TEST_ASSERT_EQUAL(5, value.l_linger);
+    }
+}
+#endif

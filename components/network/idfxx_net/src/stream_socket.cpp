@@ -3,6 +3,7 @@
 
 #include "detail/error.hpp"
 #include "detail/half_close.hpp"
+#include "detail/linger.hpp"
 #include "detail/select.hpp"
 #include "detail/sockaddr.hpp"
 #include "detail/sockopt.hpp"
@@ -372,6 +373,7 @@ result<void> stream_socket::try_shutdown() {
     if (_fd < 0) {
         return error(errc::invalid_state);
     }
+    detail::disable_blocking_linger(_fd);
     return _end_receive([](int fd) { return lwip_shutdown(fd, SHUT_RDWR); }).transform([this] {
         _send_shut = true;
     });
@@ -384,6 +386,10 @@ result<void> stream_socket::try_shutdown(direction dir) {
     if (dir == direction::receive) {
         return _send_shut ? try_shutdown()
                           : _end_receive([](int fd) { return detail::shutdown_recv(fd); });
+    }
+    if (_eof) {
+        // The receive side is shut down already, so lwIP closes the connection.
+        detail::disable_blocking_linger(_fd);
     }
     if (detail::shutdown_send(_fd) != 0 && !is_ended(_fd, errno, _send_shut)) {
         return error(errno_to_error_code(errno));
