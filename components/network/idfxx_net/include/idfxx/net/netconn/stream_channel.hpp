@@ -456,8 +456,9 @@ private:
     // was smaller than the segment that lwIP delivered. lwIP has no way to
     // consume only part of the netbuf that the netbuf-returning `try_recv`
     // receives. When the segment does not fit, we keep the netbuf alive here
-    // and copy the remainder out on subsequent buffer-recv calls. Cleared on
-    // close/shutdown and moved along with the channel.
+    // and copy the remainder out on subsequent buffer-recv calls, or return it
+    // from the netbuf-returning `try_recv`. Cleared on close/shutdown and moved
+    // along with the channel.
     buffer _pending;
     size_t _pending_offset = 0;
 };

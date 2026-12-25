@@ -13,6 +13,7 @@
 #include <lwip/ip_addr.h>
 #include <lwip/netbuf.h>
 #include <lwip/opt.h>
+#include <lwip/pbuf.h>
 #include <tuple>
 #include <utility>
 
@@ -96,6 +97,14 @@ result<size_t> stream_channel::try_send(std::string_view data, idfxx::flags<writ
 result<buffer> stream_channel::try_recv() {
     if (_conn == nullptr) {
         return error(errc::invalid_state);
+    }
+    if (_pending.is_open()) {
+        // Return the rest of the segment that try_recv(byte_span) has started to read.
+        ::netbuf* rest = _pending.idf_handle();
+        rest->p = pbuf_free_header(rest->p, static_cast<u16_t>(_pending_offset));
+        rest->ptr = rest->p;
+        _pending_offset = 0;
+        return std::exchange(_pending, buffer{});
     }
     if (_eof) {
         return buffer{};
