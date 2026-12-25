@@ -14,16 +14,16 @@ endforeach()
 list(REMOVE_DUPLICATES _idfxx_area_dirs)
 set(EXTRA_COMPONENT_DIRS ${_idfxx_area_dirs} "${CMAKE_SOURCE_DIR}/tests")
 
-# idfxx_wifi is restricted to chips that have Wi-Fi (see its idf_component.yml).
-# Exclude it from the build on other targets, or the component manager rejects
-# the whole project. Before project() runs, IDF_TARGET is set in the cache
-# (set-target) or in the environment (idf.py).
+# Some components build only for chips that have the hardware that they need
+# (tests/targets.cmake). Exclude them from the build on other targets. Before
+# project() runs, IDF_TARGET is set in the cache (set-target) or in the
+# environment (idf.py).
 if(NOT DEFINED IDF_TARGET AND DEFINED ENV{IDF_TARGET})
     set(IDF_TARGET $ENV{IDF_TARGET})
 endif()
-set(IDFXX_WIFI_TARGETS esp32 esp32s2 esp32s3 esp32c2 esp32c3 esp32c5 esp32c6 esp32c61)
-if(IDF_TARGET AND NOT IDF_TARGET IN_LIST IDFXX_WIFI_TARGETS)
-    set(EXCLUDE_COMPONENTS idfxx_wifi)
+include("${CMAKE_SOURCE_DIR}/tests/targets.cmake")
+if(IDF_TARGET)
+    idfxx_unavailable_components(EXCLUDE_COMPONENTS ${IDF_TARGET})
 endif()
 
 if(NOT DEFINED ENV{IDF_PATH} OR "$ENV{IDF_PATH}" STREQUAL "")

@@ -1,0 +1,6 @@
+# Target-specific overrides for esp32s2.
+# Place the heap functions in flash. On the esp32s2, static data and the code in IRAM share 168 KiB
+# of RAM. Each Unity test has a descriptor in static data. The system group's app does not link with
+# the heap functions in IRAM.
+# This option also turns off CONFIG_SPI_MASTER_ISR_IN_IRAM, which depends on it.
+CONFIG_HEAP_PLACE_FUNCTION_INTO_FLASH=y

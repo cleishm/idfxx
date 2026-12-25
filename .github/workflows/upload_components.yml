@@ -15,7 +15,44 @@ permissions:
   id-token: write
 
 jobs:
+  # Publishing can't be undone, so it needs proof that this exact source tree
+  # passed both build.yml and full-matrix.yml. Each records the trees that pass
+  # as artifacts named after the tree. A dry run publishes nothing, so there a
+  # missing record is only a warning.
+  gate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Check that this tree passed every build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LEVEL: ${{ inputs.dry_run && 'warning' || 'error' }}
+        run: |
+          tree=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$GITHUB_SHA" --jq .tree.sha)
+          missing=0
+          check() {
+            local record=$1 workflow=$2 run
+            # Records from fork PRs are ignored: a fork's run uses the fork's
+            # copy of the workflow, so its record proves nothing.
+            run=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$record-$tree" \
+              --jq '[.artifacts[] | select(.expired | not)
+                     | select(.workflow_run.head_repository_id == .workflow_run.repository_id)
+                     | .workflow_run.id][0] // empty')
+            if [ -n "$run" ]; then
+              echo "$workflow passed: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run"
+            else
+              echo "::$LEVEL::no passing $workflow run for tree $tree. Run the workflow on $GITHUB_REF_NAME, then re-run this job."
+              missing=1
+            fi
+          }
+          check tested-tree build.yml
+          check full-matrix-tree full-matrix.yml
+          [ "$missing" = 0 ] || [ "$LEVEL" = warning ]
+
   upload:
+    needs: gate
     runs-on: ubuntu-latest
     steps:
       - name: Checkout

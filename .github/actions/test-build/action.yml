@@ -1,0 +1,43 @@
+name: Build test apps
+description: Builds every test group's app for one target and config
+
+inputs:
+  target:
+    description: The chip to build for
+    required: true
+  defaults:
+    description: The sdkconfig defaults files, separated by semicolons
+    required: true
+
+# The test suite is split into groups, one Unity app each (tests/groups.cmake). Each app builds in
+# its own build directory, one after another. A group that fails doesn't stop the rest.
+runs:
+  using: composite
+  steps:
+    - name: Build
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+        DEFAULTS: ${{ inputs.defaults }}
+      run: |
+        . $IDF_PATH/export.sh
+        groups=$(sed -n 's/^set(IDFXX_TEST_GROUPS \(.*\))$/\1/p' tests/groups.cmake)
+        [ -n "$groups" ] || { echo "::error::no groups found in tests/groups.cmake"; exit 1; }
+        start=$(date +%s)
+        ccache -z
+        failed=
+        for group in $groups; do
+          echo "::group::Build test group $group"
+          if ! { idf.py -B build-$group -D IDFXX_TEST_GROUP=$group \
+                   -D SDKCONFIG_DEFAULTS="$DEFAULTS" set-target "$TARGET" &&
+                 idf.py -B build-$group build; }; then
+            failed="$failed $group"
+          fi
+          echo "::endgroup::"
+        done
+        ccache --evict-older-than "$(( $(date +%s) - start + 60 ))s"
+        ccache -sv
+        if [ -n "$failed" ]; then
+          echo "::error::build failed for test groups:$failed"
+          exit 1
+        fi

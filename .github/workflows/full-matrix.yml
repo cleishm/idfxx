@@ -1,0 +1,63 @@
+name: Full matrix
+
+# Builds the test apps for the supported chips that build.yml leaves out, each with and without
+# exceptions. The weekly run finds a break while its cause is recent. Before a release, start a run
+# on the commit to release: upload_components.yml publishes only a tree that has passed both this
+# workflow and build.yml.
+on:
+  workflow_dispatch:
+  # Sunday night, apart from build.yml's weekly run, so that the two don't compete for runners.
+  schedule:
+    - cron: '30 20 * * 0'
+
+permissions:
+  contents: read
+
+jobs:
+  # These builds save no ccache caches. The repository's cache storage is limited, and more caches
+  # could evict the ones that pull requests restore.
+  build:
+    runs-on: ubuntu-latest
+    container: espressif/idf:v6.1.1
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [esp32s2, esp32c3, esp32c5, esp32c61, esp32h2]
+        config:
+          - name: with-exceptions
+            defaults: config/sdkconfig.defaults
+          - name: no-exceptions
+            defaults: "config/sdkconfig.defaults;config/sdkconfig.no-exceptions"
+    name: build (${{ matrix.target }}, ${{ matrix.config.name }})
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Build
+        uses: ./.github/actions/test-build
+        with:
+          target: ${{ matrix.target }}
+          defaults: ${{ matrix.config.defaults }}
+
+  # Records the tree that passed, for the release gate in upload_components.yml. The weekly run
+  # renews the record of main's tree before it expires.
+  record:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Find the tree
+        id: tree
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tree=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$GITHUB_SHA" --jq .tree.sha)
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+          echo "$GITHUB_SHA" > full-matrix-tree
+
+      - name: Record the tree as tested
+        uses: actions/upload-artifact@v7
+        with:
+          name: full-matrix-tree-${{ steps.tree.outputs.tree }}
+          path: full-matrix-tree
+          retention-days: 30
+          overwrite: true

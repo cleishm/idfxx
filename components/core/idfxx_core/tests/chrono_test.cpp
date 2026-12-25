@@ -15,6 +15,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <limits>
+#include <soc/soc_caps.h>
 #include <type_traits>
 #include <utility>
 
@@ -256,8 +257,10 @@ static_assert(rtc_clock::is_steady);
 static_assert(std::is_same_v<decltype(rtc_clock::now()), rtc_clock::time_point>);
 static_assert(noexcept(rtc_clock::now()));
 
+#if SOC_RTC_MEM_SUPPORTED
 // A time_point is constant-initialized, so it can be stored in RTC memory and survive deep sleep
 RTC_DATA_ATTR constinit static rtc_clock::time_point rtc_saved_time_point;
+#endif
 
 TEST_CASE("rtc_clock::now() has advanced since power-on", "[idfxx][chrono]") {
     TEST_ASSERT_TRUE(rtc_clock::now().time_since_epoch() > rtc_clock::duration::zero());
@@ -288,12 +291,14 @@ TEST_CASE("rtc_clock tracks steady_clock", "[idfxx][chrono]") {
     TEST_ASSERT_INT32_WITHIN(steady_us / 4, steady_us, rtc_us);
 }
 
+#if SOC_RTC_MEM_SUPPORTED
 TEST_CASE("rtc_clock time_point round-trips through RTC memory", "[idfxx][chrono]") {
     auto now = rtc_clock::now();
     rtc_saved_time_point = now;
     TEST_ASSERT_TRUE(rtc_saved_time_point == now);
     TEST_ASSERT_TRUE(rtc_clock::now() - rtc_saved_time_point >= rtc_clock::duration::zero());
 }
+#endif
 
 // =============================================================================
 // System time

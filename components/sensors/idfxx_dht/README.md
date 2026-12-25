@@ -19,6 +19,7 @@ interfaces.
 
 - ESP-IDF 5.5 or later
 - C++23 compiler support
+- A chip with the RMT peripheral. The ESP32-C2 and ESP32-C61 do not have it.
 - Components: `idfxx_core`, `idfxx_gpio`, `idfxx_rmt`, `quanta`
 
 ## Installation

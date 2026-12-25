@@ -27,6 +27,7 @@
 #include <esp_memory_utils.h>
 #include <optional>
 #include <soc/soc.h>
+#include <soc/soc_caps.h>
 #include <system_error>
 #include <type_traits>
 #include <utility>
@@ -189,7 +190,8 @@ constexpr gpio spare_pin_b = gpio_22;
 #elif CONFIG_IDF_TARGET_ESP32S2 || CONFIG_IDF_TARGET_ESP32S3
 constexpr gpio spare_pin_a = gpio_4;
 constexpr gpio spare_pin_b = gpio_5;
-#elif CONFIG_IDF_TARGET_ESP32C3 || CONFIG_IDF_TARGET_ESP32C6 || CONFIG_IDF_TARGET_ESP32H2 || CONFIG_IDF_TARGET_ESP32P4
+#elif CONFIG_IDF_TARGET_ESP32C3 || CONFIG_IDF_TARGET_ESP32C5 || CONFIG_IDF_TARGET_ESP32C6 || \
+    CONFIG_IDF_TARGET_ESP32C61 || CONFIG_IDF_TARGET_ESP32H2 || CONFIG_IDF_TARGET_ESP32P4
 constexpr gpio spare_pin_a = gpio_0;
 constexpr gpio spare_pin_b = gpio_1;
 #else
@@ -453,8 +455,10 @@ namespace dma = idfxx::sdcard::internal;
 // In flash, which DMA can't access. Initialized so that it is kept in .rodata.
 const uint8_t rodata_sector[512] = {1, 2, 3, 4};
 
+#if SOC_RTC_MEM_SUPPORTED
 // In RTC memory, which DMA can't access.
 RTC_DATA_ATTR uint8_t rtc_buffer[64];
+#endif
 
 #if SOC_DIRAM_IRAM_LOW != SOC_DIRAM_DRAM_LOW
 // In IRAM, which DMA can't access on targets where IRAM has addresses of its own.
@@ -503,8 +507,10 @@ TEST_CASE("sdcard SDMMC I/O copies buffers that DMA can't reach", "[idfxx][sdcar
     TEST_ASSERT_TRUE(esp_ptr_in_drom(rodata_sector));
     TEST_ASSERT_TRUE(dma::sdmmc_needs_dma_copy(rodata_sector, sizeof(rodata_sector)));
 
+#if SOC_RTC_MEM_SUPPORTED
     TEST_ASSERT_TRUE(esp_ptr_in_rtc_slow(rtc_buffer) || esp_ptr_in_rtc_dram_fast(rtc_buffer));
     TEST_ASSERT_TRUE(dma::sdmmc_needs_dma_copy(rtc_buffer, sizeof(rtc_buffer)));
+#endif
 
 #if SOC_DIRAM_IRAM_LOW != SOC_DIRAM_DRAM_LOW
     const void* iram = reinterpret_cast<const void*>(&iram_function);

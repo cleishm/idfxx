@@ -20,3 +20,13 @@ dependencies:
   cleishm/quanta:
     version: "^0.2.0"
     public: true
+# Only these chips have the RMT peripheral.
+targets:
+  - esp32
+  - esp32s2
+  - esp32s3
+  - esp32c3
+  - esp32c5
+  - esp32c6
+  - esp32h2
+  - esp32p4

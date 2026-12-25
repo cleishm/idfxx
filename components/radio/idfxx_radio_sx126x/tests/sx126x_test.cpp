@@ -1580,12 +1580,27 @@ TEST_CASE("sx126x services the chip again after a leave_pending listen", "[idfxx
     lower_dio1();
 }
 
+namespace {
+
+// The interrupt type of a pin. ESP-IDF names the pin registers `pin` on some targets and `pinn` on
+// others, such as the ESP32-C61.
+template<typename Dev>
+uint32_t interrupt_type(const volatile Dev& dev, unsigned num) {
+    if constexpr (requires { dev.pin[num].int_type; }) {
+        return dev.pin[num].int_type;
+    } else {
+        return dev.pinn[num].pinn_int_type;
+    }
+}
+
+} // namespace
+
 TEST_CASE("sx126x keeps a GPIO wake on DIO1 armed", "[idfxx][radio][sx126x][hw]") {
     auto& radio = make_warm_radio();
     lower_dio1();
     idfxx::gpio dio1 = idfxx::gpio_5;
     // A GPIO wake uses the interrupt type of the pin, and wakes the host only on a level.
-    auto wakes_on_high = [&] { return GPIO.pin[dio1.num()].int_type == GPIO_INTR_HIGH_LEVEL; };
+    auto wakes_on_high = [&] { return interrupt_type(GPIO, dio1.num()) == GPIO_INTR_HIGH_LEVEL; };
 
     TEST_ASSERT_TRUE(dio1.try_wakeup_enable(idfxx::gpio::intr_type::high_level).has_value());
     const bool leave_pending =
