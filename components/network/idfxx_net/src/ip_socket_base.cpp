@@ -2,6 +2,7 @@
 // Copyright 2026 Chris Leishman
 
 #include "detail/error.hpp"
+#include "detail/half_close.hpp"
 #include "detail/select.hpp"
 #include "detail/sockaddr.hpp"
 #include "detail/sockopt.hpp"
@@ -161,8 +162,7 @@ int ip_socket_base::idf_last_error() const noexcept {
     if (_fd < 0) {
         return 0;
     }
-    auto r = get_int_option(_fd, SOL_SOCKET, SO_ERROR);
-    return r.value_or(0);
+    return take_last_error(_fd);
 }
 
 } // namespace idfxx::net::detail

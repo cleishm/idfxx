@@ -176,6 +176,19 @@ not yet released are under Unreleased.
   wrapped to a very long time.
 - `netconn` channels' `get_recv_timeout()` returns a `std::chrono::milliseconds`. In 3.x, it
   returned an `int` count of milliseconds.
+- After `shutdown(direction::send)`, the connection of a `stream_socket` or a
+  `netconn::stream_channel` ends when the peer closes too. The endpoints are then not available. Get
+  the endpoints earlier if the code needs them after the end. A later `close()` or `shutdown()`
+  succeeds. Later errors in the delivery of sent data are not reported. In 3.x, the endpoints stayed
+  available for some time, and these calls could use memory that was already freed.
+- A read from a `stream_socket` after the end of the stream returns the end again. In 3.x, it failed
+  with `errc::not_connected`. A loop that reads until an error must stop at the end of the stream.
+- After `shutdown(direction::receive)` or `shutdown()`, reads from a `stream_socket` or a
+  `netconn::stream_channel` return the end of the stream, also a read that is blocked in another
+  task. The same applies after `close()` of a `netconn::stream_channel`. In 3.x, these reads failed
+  with `errc::not_connected`.
+- `get_last_error()` and `idf_last_error()` of a socket do not report the normal end of a
+  connection. In 3.x, they returned `errc::not_connected` and `ENOTCONN` for it.
 
 ### idfxx_onewire 2.0.1 → 3.0.0
 

@@ -72,11 +72,11 @@ TEST_CASE("tcp loopback: try_read reads the stream until the peer closes", "[net
     TEST_ASSERT_EQUAL_size_t(payload.size(), out.size());
     TEST_ASSERT_EQUAL_MEMORY(payload.data(), out.data(), payload.size());
 
-    // Once end of stream has been reported, further reads fail with not_connected
+    // Once end of stream has been reported, further reads return it again
     std::array<uint8_t, 8> buf{};
     auto after = server_side->try_read(buf);
-    TEST_ASSERT_FALSE(after.has_value());
-    TEST_ASSERT_TRUE(after.error() == errc::not_connected);
+    TEST_ASSERT_TRUE(after.has_value());
+    TEST_ASSERT_EQUAL_size_t(0, *after);
 }
 
 TEST_CASE("tcp loopback: try_read passes a receive timeout through unchanged", "[net]") {

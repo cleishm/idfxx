@@ -5,7 +5,7 @@
 
 // Internal base class shared by `datagram_socket` and `raw_socket`. Adds the
 // per-message send/receive and disconnect operations that connectionless
-// sockets share. Stream sockets use the `ip_io_socket_base` API directly.
+// sockets share. `stream_socket` derives from `ip_io_socket_base` directly.
 
 #include "sdkconfig.h"
 

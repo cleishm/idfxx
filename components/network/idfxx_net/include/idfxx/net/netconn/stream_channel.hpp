@@ -181,9 +181,16 @@ public:
      *
      * The two directions are independent:
      * - After `shutdown(direction::send)`, the peer sees end-of-stream. `recv`
-     *   continues to return data that the peer sends until the peer closes.
+     *   continues to return data that the peer sends until the peer closes. The
+     *   connection then ends, and the endpoints of the channel are no longer
+     *   available. The channel does not report later errors in the delivery of sent
+     *   data.
+     *   If the receive queue has no space for the last data, that data can be lost.
+     *   `recv` then returns an error after the data in the queue.
      * - After `shutdown(direction::receive)`, further reads return the empty
-     *   buffer that indicates a close. Sends still succeed.
+     *   buffer that indicates a close. Sends still succeed. If the peer sends more
+     *   data, the connection is reset. If received data was not read, a later close
+     *   or shutdown also resets the connection.
      *
      * @param dir Direction to shut down.
      *
@@ -198,9 +205,16 @@ public:
      *
      * The two directions are independent:
      * - After `shutdown(direction::send)`, the peer sees end-of-stream. `recv`
-     *   continues to return data that the peer sends until the peer closes.
+     *   continues to return data that the peer sends until the peer closes. The
+     *   connection then ends, and the endpoints of the channel are no longer
+     *   available. The channel does not report later errors in the delivery of sent
+     *   data.
+     *   If the receive queue has no space for the last data, that data can be lost.
+     *   `recv` then returns an error after the data in the queue.
      * - After `shutdown(direction::receive)`, further reads return the empty
-     *   buffer that indicates a close. Sends still succeed.
+     *   buffer that indicates a close. Sends still succeed. If the peer sends more
+     *   data, the connection is reset. If received data was not read, a later close
+     *   or shutdown also resets the connection.
      *
      * @param dir Direction to shut down.
      * @return Success, or an error.
@@ -423,11 +437,20 @@ private:
     stream_channel(::netconn* conn, address_family fam) noexcept
         : base_channel(conn, fam) {}
 
+    // Runs op, which closes the netconn or shuts down the receive side or both sides.
+    template<typename F>
+    result<void> _end_receive(F op);
+
     // Once the peer closes the receive direction (ERR_CLSD), lwIP only
     // signals that condition on the first `netconn_recv`. Subsequent calls
     // return ERR_CONN. Track the close locally so that `try_recv` continues to
     // report the BSD-style empty-buffer EOF instead of returning the stale error.
+    // A shutdown of the receive direction and a close also set it.
     bool _eof = false;
+
+    // The send side was shut down. A connection that ended after that is not an error for a close
+    // or another shutdown.
+    bool _send_shut = false;
 
     // Data left over from a previous `try_recv(byte_span)` whose caller buffer
     // was smaller than the segment that lwIP delivered. lwIP has no way to

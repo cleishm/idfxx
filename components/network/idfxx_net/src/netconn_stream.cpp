@@ -2,6 +2,7 @@
 // Copyright 2026 Chris Leishman
 
 #include "detail/error.hpp"
+#include "detail/half_close.hpp"
 #include "detail/ip_addr.hpp"
 #include "detail/netconn.hpp"
 
@@ -12,6 +13,7 @@
 #include <lwip/ip_addr.h>
 #include <lwip/netbuf.h>
 #include <lwip/opt.h>
+#include <tuple>
 #include <utility>
 
 // Verify the protocol tag for TCP and TCP+IPv6 matches lwIP.
@@ -76,6 +78,9 @@ result<size_t> stream_channel::try_send(byte_view data, idfxx::flags<write_flag>
     if (flags.contains(write_flag::dont_block)) {
         apiflags |= NETCONN_DONTBLOCK;
     }
+    // A failed send can clear the state that shows the normal end of the connection. This call
+    // records the end first, for the next receive.
+    std::ignore = net::detail::ended_normally(_conn);
     size_t written = 0;
     auto rc = ::netconn_write_partly(_conn, data.data(), data.size(), apiflags, &written);
     if (rc != ERR_OK) {
@@ -97,7 +102,9 @@ result<buffer> stream_channel::try_recv() {
     }
     ::netbuf* buf = nullptr;
     auto rc = ::netconn_recv(_conn, &buf);
-    if (rc == ERR_CLSD) {
+    // A shutdown or a close in another task sets _eof before it ends a blocked receive.
+    if (rc == ERR_CLSD || (rc != ERR_OK && _eof) ||
+        ((rc == ERR_RST || rc == ERR_CONN) && net::detail::ended_normally(_conn))) {
         // Graceful peer close: return a non-owning buffer so callers can detect
         // EOF via `is_open() == false` rather than catching an exception.
         _eof = true;
@@ -158,30 +165,41 @@ result<size_t> stream_channel::try_read(byte_span buf) {
     return try_recv(buf).transform([](byte_span r) { return r.size(); });
 }
 
+// Returns whether a shutdown or a close failed only because the connection has ended normally.
+static bool is_ended(::netconn* conn, err_t err, bool send_shut) noexcept {
+    return err == ERR_CONN && (send_shut || net::detail::ended_normally(conn));
+}
+
+template<typename F>
+result<void> stream_channel::_end_receive(F op) {
+    _pending = buffer{};
+    _pending_offset = 0;
+    // A receive that is blocked in another task must see this when op ends it.
+    const bool was_eof = std::exchange(_eof, true);
+    const err_t rc = op(_conn);
+    if (rc != ERR_OK && !is_ended(_conn, rc, _send_shut)) {
+        _eof = was_eof;
+        return error(lwip_err_to_error_code(rc));
+    }
+    return {};
+}
+
 result<void> stream_channel::try_close() {
     if (_conn == nullptr) {
         return error(errc::invalid_state);
     }
-    _pending = buffer{};
-    _pending_offset = 0;
-    auto rc = ::netconn_close(_conn);
-    if (rc != ERR_OK) {
-        return error(lwip_err_to_error_code(rc));
-    }
-    return {};
+    return _end_receive([](::netconn* conn) { return ::netconn_close(conn); }).transform([this] {
+        _send_shut = true;
+    });
 }
 
 result<void> stream_channel::try_shutdown() {
     if (_conn == nullptr) {
         return error(errc::invalid_state);
     }
-    _pending = buffer{};
-    _pending_offset = 0;
-    auto rc = ::netconn_shutdown(_conn, 1, 1);
-    if (rc != ERR_OK) {
-        return error(lwip_err_to_error_code(rc));
-    }
-    return {};
+    return _end_receive(
+               [](::netconn* conn) { return ::netconn_shutdown(conn, 1, 1); }
+    ).transform([this] { _send_shut = true; });
 }
 
 result<void> stream_channel::try_shutdown(direction dir) {
@@ -189,15 +207,15 @@ result<void> stream_channel::try_shutdown(direction dir) {
         return error(errc::invalid_state);
     }
     if (dir == direction::receive) {
-        _pending = buffer{};
-        _pending_offset = 0;
+        return _send_shut
+            ? try_shutdown()
+            : _end_receive([](::netconn* conn) { return net::detail::shutdown_recv(conn); });
     }
-    const uint8_t shut_rx = (dir == direction::receive) ? 1 : 0;
-    const uint8_t shut_tx = (dir == direction::send) ? 1 : 0;
-    auto rc = ::netconn_shutdown(_conn, shut_rx, shut_tx);
-    if (rc != ERR_OK) {
+    const err_t rc = net::detail::shutdown_send(_conn);
+    if (rc != ERR_OK && !is_ended(_conn, rc, _send_shut)) {
         return error(lwip_err_to_error_code(rc));
     }
+    _send_shut = true;
     return {};
 }
 
