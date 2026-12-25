@@ -453,6 +453,8 @@ std::optional<enum clk_source> shared_clock(ledc_mode_t mode, enum clk_source sr
 
 // Returns true if the timer's divider can make `freq_hz` from `src`. The driver has the same check,
 // but its 32-bit arithmetic wraps for a high frequency at a high resolution.
+// espressif/esp-idf#19758 is a pending fix for this. The selection of a clock source needs this
+// function also with the fix.
 bool can_make(enum clk_source src, int64_t freq_hz, uint8_t resolution_bits) {
     // The divider has 10 integer bits and 8 fractional bits, and is at least 1.
     constexpr unsigned int fractional_bits = 8;
@@ -558,6 +560,8 @@ esp_err_t change_clk_source(const ledc_timer_config_t& cfg, enum clk_source sour
     // While the driver keeps a clock running in light sleep, it does not do the same for a new
     // shared clock. An output with sleep_mode::keep_alive would then stop in light sleep. The
     // driver releases the old clock when the configuration of the timer is removed.
+    // espressif/esp-idf#19776 is a pending fix for this and for the lost record described below.
+    // When every supported version has the fix, call only ledc_timer_config() for the new clock.
     if (auto err = remove_timer(mode, cfg.timer_num); err != ESP_OK) {
         return err;
     }
@@ -734,7 +738,8 @@ _deconfigure_timer(std::unique_lock<std::mutex>& config_lock, const timer& tmr) 
 
     // The driver then lets the shared clock stop in light sleep, even if an output with
     // sleep_mode::keep_alive on another timer needs it. Make the driver keep the clock running
-    // again.
+    // again. espressif/esp-idf#19776 is a pending fix for this. When every supported version has
+    // the fix, remove this block.
     if (ledc_mode == LEDC_LOW_SPEED_MODE) {
         for (int c = 0; c < SOC_LEDC_CHANNEL_NUM; ++c) {
             auto& ch_state = channels[ledc_mode][c];
