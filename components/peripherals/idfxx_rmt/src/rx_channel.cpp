@@ -34,14 +34,13 @@ struct rx_channel::cell : internal::internal_ram {
 // In internal RAM: the interrupt handler uses the lock, the cell pointer and the wait list.
 struct rx_channel::state : internal::internal_ram {
     explicit state(const config& c)
-        : pin(c.pin.get())
-        , resolution(c.resolution.get()) {}
+        : pin(c.pin.get()) {}
 
     state(const state&) = delete;
     state& operator=(const state&) = delete;
 
     idfxx::gpio pin;
-    quanta::frequency::hertz resolution;
+    quanta::frequency::hertz resolution{}; // the rate that the driver set
     internal::channel_core core;
     portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
     cell* current = nullptr; // guarded by lock: the cell of the reception in progress
@@ -180,6 +179,11 @@ result<rx_channel> rx_channel::make(config cfg) {
         ESP_LOGD(TAG, "rmt_new_rx_channel failed: %s", esp_err_to_name(r.error().value()));
         return error(r.error());
     }
+    auto set_resolution = internal::channel_resolution(s->core.handle);
+    if (!set_resolution) {
+        return error(set_resolution.error());
+    }
+    s->resolution = *set_resolution;
 
     rmt_rx_event_callbacks_t cbs{};
     cbs.on_recv_done = &state::on_recv_done;

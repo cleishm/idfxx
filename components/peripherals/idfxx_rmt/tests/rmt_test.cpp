@@ -18,6 +18,7 @@
 #include <bit>
 #include <chrono>
 #include <driver/rmt_types.h>
+#include <esp_clk_tree.h>
 #include <esp_rom_sys.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -512,6 +513,44 @@ TEST_CASE("rx_channel converts ticks to durations", "[idfxx][rmt]") {
     TEST_ASSERT_TRUE(!ms && ms.error() == idfxx::errc::invalid_arg); // 1.5 ms
     auto ms_ok = rx.try_to_duration<std::chrono::milliseconds>(ticks{2000});
     TEST_ASSERT_EQUAL_INT32(2, static_cast<int32_t>(ms_ok->count()));
+}
+
+// The rate that the driver makes from the default clock source when 3 MHz is requested. No target
+// has a default source that 3 MHz divides exactly.
+static int64_t rounded_3mhz() {
+    uint32_t source = 0;
+    TEST_ASSERT_EQUAL(
+        ESP_OK,
+        esp_clk_tree_src_get_freq_hz(
+            static_cast<soc_module_clk_t>(RMT_CLK_SRC_DEFAULT),
+            ESP_CLK_TREE_SRC_FREQ_PRECISION_CACHED,
+            &source
+        )
+    );
+    const uint32_t divider = (source + 1'500'000) / 3'000'000;
+    return source / divider;
+}
+
+TEST_CASE("tx_channel reports and uses the real resolution", "[idfxx][rmt]") {
+    auto tx = tx_channel::make({.pin = loopback_pin, .resolution = 3_MHz});
+    TEST_ASSERT_TRUE(tx.has_value());
+    const int64_t real = tx->resolution().count();
+    TEST_ASSERT_NOT_EQUAL_INT32(3'000'000, static_cast<int32_t>(real));
+    TEST_ASSERT_EQUAL_INT32(static_cast<int32_t>(rounded_3mhz()), static_cast<int32_t>(real));
+    // 1 us is 3 ticks of the requested rate, but not a whole number of ticks of the real rate.
+    TEST_ASSERT_TRUE(tx->try_to_ticks(1us).error_or({}) == idfxx::errc::invalid_arg);
+}
+
+TEST_CASE("rx_channel reports and uses the real resolution", "[idfxx][rmt]") {
+    auto rx = rx_channel::make({.pin = loopback_pin, .resolution = 3_MHz});
+    TEST_ASSERT_TRUE(rx.has_value());
+    const int64_t real = rx->resolution().count();
+    TEST_ASSERT_NOT_EQUAL_INT32(3'000'000, static_cast<int32_t>(real));
+    TEST_ASSERT_EQUAL_INT32(static_cast<int32_t>(rounded_3mhz()), static_cast<int32_t>(real));
+    // 3 ticks are 1 us at the requested rate, but not a whole number of microseconds at the real
+    // rate.
+    auto us = rx->try_to_duration<std::chrono::microseconds>(ticks{3});
+    TEST_ASSERT_TRUE(us.error_or({}) == idfxx::errc::invalid_arg);
 }
 
 TEST_CASE("tx_channel enable and disable are idempotent", "[idfxx][rmt]") {

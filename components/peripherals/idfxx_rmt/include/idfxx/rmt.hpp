@@ -1352,7 +1352,7 @@ public:
         idfxx::required<idfxx::gpio> pin;
         /// The tick rate. Pick a rate that divides the clock source's frequency exactly, for
         /// example 1 MHz or 10 MHz from an 80 MHz source. Otherwise, the driver rounds the divider
-        /// and the ticks are longer or shorter than requested.
+        /// and the ticks are longer or shorter than requested. resolution() returns the real rate.
         idfxx::required<quanta::frequency::hertz> resolution;
         /// The clock that the channel divides to make its ticks.
         enum clk_source clk_source = clk_source::default_source;
@@ -1636,12 +1636,12 @@ public:
     [[nodiscard]] idfxx::gpio pin() const noexcept;
 
     /**
-     * @brief Returns the tick rate that the configuration requested.
+     * @brief Returns the channel's real tick rate.
      *
-     * The driver can't report the rate that it set. The two differ when the resolution does not
-     * divide the clock source's frequency exactly.
+     * This differs from the rate in the configuration when that rate does not divide the clock
+     * source's frequency exactly.
      *
-     * @return The requested resolution.
+     * @return The real resolution.
      */
     [[nodiscard]] quanta::frequency::hertz resolution() const noexcept;
 
@@ -2138,7 +2138,7 @@ public:
         idfxx::required<idfxx::gpio> pin;
         /// The tick rate. Pick a rate that divides the clock source's frequency exactly, for
         /// example 1 MHz or 10 MHz from an 80 MHz source. Otherwise, the driver rounds the divider
-        /// and the ticks are longer or shorter than requested.
+        /// and the ticks are longer or shorter than requested. resolution() returns the real rate.
         idfxx::required<quanta::frequency::hertz> resolution;
         /// The clock that the channel divides to make its ticks.
         enum clk_source clk_source = clk_source::default_source;
@@ -2397,12 +2397,12 @@ public:
     [[nodiscard]] idfxx::gpio pin() const noexcept;
 
     /**
-     * @brief Returns the tick rate that the configuration requested.
+     * @brief Returns the channel's real tick rate.
      *
-     * The driver can't report the rate that it set. The two differ when the resolution does not
-     * divide the clock source's frequency exactly.
+     * This differs from the rate in the configuration when that rate does not divide the clock
+     * source's frequency exactly.
      *
-     * @return The requested resolution.
+     * @return The real resolution.
      */
     [[nodiscard]] quanta::frequency::hertz resolution() const noexcept;
 

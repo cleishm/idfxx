@@ -234,8 +234,9 @@ filter) and `idle_threshold` (required: a level that lasts longer ends the recep
   reception.
 - **All channels share one clock source.** Create every channel with the same `clk_source`.
 - **The driver rounds the resolution.** Pick a resolution that divides the clock source's frequency
-  exactly, such as 1 MHz or 10 MHz from an 80 MHz source. `resolution()` returns the requested
-  value.
+  exactly, such as 1 MHz or 10 MHz from an 80 MHz source. `resolution()` returns the real rate, and
+  the channel's `to_ticks()` and `to_duration()` use it. With a rounded rate, most durations are not
+  a whole number of ticks, and these conversions fail with `invalid_arg`.
 - **Encoders run in an interrupt handler.** They must not block or throw. With
   `CONFIG_RMT_TX_ISR_CACHE_SAFE`, only `bytes_encoder` and `copy_encoder` can be used.
 - **One encoder encodes one transmission at a time.** The transmissions that one channel queues

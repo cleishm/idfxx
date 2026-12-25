@@ -72,8 +72,7 @@ struct tx_channel::state : internal::internal_ram {
 
     explicit state(const config& c)
         : pin(c.pin.get())
-        , invert(c.invert)
-        , resolution(c.resolution.get()) {}
+        , invert(c.invert) {}
 
     ~state() {
         if (copy) {
@@ -86,7 +85,7 @@ struct tx_channel::state : internal::internal_ram {
 
     idfxx::gpio pin;
     bool invert;
-    quanta::frequency::hertz resolution;
+    quanta::frequency::hertz resolution{}; // the rate that the driver set
     internal::channel_core core;
     rmt_encoder_handle_t copy = nullptr;
     dispatch_encoder dispatch;
@@ -413,6 +412,11 @@ result<tx_channel> tx_channel::make(config cfg) {
         ESP_LOGD(TAG, "rmt_new_tx_channel failed: %s", esp_err_to_name(r.error().value()));
         return error(r.error());
     }
+    auto set_resolution = internal::channel_resolution(s->core.handle);
+    if (!set_resolution) {
+        return error(set_resolution.error());
+    }
+    s->resolution = *set_resolution;
 
     rmt_tx_event_callbacks_t cbs{};
     cbs.on_trans_done = &state::on_trans_done;

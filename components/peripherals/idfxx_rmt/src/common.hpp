@@ -27,6 +27,9 @@ rmt_clock_source_t to_idf(enum clk_source src);
 // Checks a resolution and converts it to the driver's value.
 result<uint32_t> to_idf_resolution(quanta::frequency::hertz resolution);
 
+// Returns the tick rate that the driver set for a channel.
+result<quanta::frequency::hertz> channel_resolution(rmt_channel_handle_t channel);
+
 // The settings of a TX or RX carrier.
 struct carrier_fields {
     quanta::frequency::hertz frequency;
