@@ -988,6 +988,23 @@ void sx126x_set_rf_switch(sx126x::state& s, chip_mode mode) noexcept {
     drive(s.cfg.txen, sw.txen);
 }
 
+#if SOC_RTCIO_PIN_COUNT > 0
+namespace {
+
+// Whether a GPIO wake is armed on the pin. ESP-IDF names the pin registers
+// `pin` on some targets and `pinn` on others, such as the ESP32-C61.
+template<typename Dev>
+bool is_wakeup_enabled(const volatile Dev& dev, gpio_num_t num) noexcept {
+    if constexpr (requires { dev.pin[num].wakeup_enable; }) {
+        return dev.pin[num].wakeup_enable;
+    } else {
+        return dev.pinn[num].pinn_wakeup_enable;
+    }
+}
+
+} // namespace
+#endif
+
 result<void> sx126x::state::route_dio1() {
     auto dio1 = cfg.dio1.get();
 #if SOC_RTCIO_PIN_COUNT > 0
@@ -999,7 +1016,7 @@ result<void> sx126x::state::route_dio1() {
         // rtc_gpio_deinit() also disables the pulls of the pad on some targets.
         // Keep the pulls that the application has set.
         const auto pad = dio1.get_state();
-        const bool wake_armed = GPIO.pin[num].wakeup_enable;
+        const bool wake_armed = is_wakeup_enabled(GPIO, num);
         if (auto e = wrap(rtc_gpio_deinit(num)); !e) {
             return e;
         }
