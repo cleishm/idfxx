@@ -64,7 +64,7 @@ TEST_CASE("button::config default values", "[idfxx][button]") {
     TEST_ASSERT_TRUE(cfg.pin == gpio_4);
     TEST_ASSERT_EQUAL(button::mode::poll, cfg.mode);
     TEST_ASSERT_EQUAL(gpio::level::low, cfg.pressed_level);
-    TEST_ASSERT_TRUE(cfg.enable_pull);
+    TEST_ASSERT_TRUE(cfg.internal_pull);
     TEST_ASSERT_FALSE(cfg.autorepeat);
     TEST_ASSERT_EQUAL(50'000, cfg.dead_time.count());
     TEST_ASSERT_EQUAL(1'000'000, cfg.long_press_time.count());
@@ -216,7 +216,7 @@ void record_events_on_low_pin(button::mode mode, gpio::level pressed_level, even
         .pin = pin,
         .mode = mode,
         .pressed_level = pressed_level,
-        .enable_pull = false,
+        .internal_pull = false,
         .long_press_time = std::chrono::milliseconds{100},
         .callback = [&log](button::event_type event) { log.add(event); },
     });
@@ -265,7 +265,7 @@ TEST_CASE("button destruction waits for a running callback", "[idfxx][button]") 
             .pin = pin,
             .mode = button::mode::poll,
             .pressed_level = gpio::level::low,
-            .enable_pull = false,
+            .internal_pull = false,
             .callback =
                 [&](button::event_type) {
                     started.store(true);
@@ -300,7 +300,7 @@ TEST_CASE("button can be destroyed from its own callback", "[idfxx][button]") {
             .pin = pin,
             .mode = mode,
             .pressed_level = gpio::level::low,
-            .enable_pull = false,
+            .internal_pull = false,
             .long_press_time = std::chrono::milliseconds{50},
             .callback =
                 [&, count](button::event_type) {
@@ -342,7 +342,7 @@ TEST_CASE("button in interrupt mode made released reports a later press", "[idfx
             .pin = pin,
             .mode = button::mode::interrupt,
             .pressed_level = gpio::level::high,
-            .enable_pull = false,
+            .internal_pull = false,
             .callback = [&log](button::event_type event) { log.add(event); },
         });
         made = btn.has_value();

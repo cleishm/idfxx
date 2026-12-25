@@ -159,7 +159,7 @@ result<button> button::make(config cfg) {
         return error(r.error());
     }
 
-    if (cfg.enable_pull) {
+    if (cfg.internal_pull) {
         auto pull = cfg.pressed_level == gpio::level::low ? gpio::pull_mode::pullup
                                                           : gpio::pull_mode::pulldown;
         r = cfg.pin->try_set_pull_mode(pull);

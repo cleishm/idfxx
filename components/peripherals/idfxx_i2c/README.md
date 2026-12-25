@@ -136,7 +136,7 @@ idfxx::i2c::master_bus bus(idfxx::i2c::port::i2c0, {
     .scl = idfxx::gpio_22,
     .frequency = 400_kHz,
     .glitch_ignore_cnt = 5,
-    .enable_internal_pullup = false,
+    .internal_pullup = false,
 });
 
 // Device with per-device SCL speed
