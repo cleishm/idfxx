@@ -9,7 +9,7 @@
 // `wait_readable`, and the family-generic socket options that are meaningful
 // even on a listening (accept-only) socket.
 //
-// Members that imply peer-oriented I/O (`connect`, `recv`, `peer_endpoint`,
+// Members that imply peer-oriented I/O (`connect`, `peer_endpoint`,
 // `set_send_buffer`, `set_send_timeout`, `wait_writable`, `get_send_buffer`)
 // are in `ip_io_socket_base`. That class is between this class and the
 // connectable socket types in the hierarchy, so `listener` does not have these
@@ -249,8 +249,11 @@ public:
 
     /**
      * @brief Returns and clears the pending socket-level error (e.g. an asynchronous
-     *        connect failure), mapped to an `idfxx::net` error code. Reads back the
-     *        POSIX `SO_ERROR` option.
+     *        connect failure), mapped to an `idfxx::net` error code. Equivalent to
+     *        the POSIX `SO_ERROR` option.
+     *
+     * The normal end of a connection is not an error. lwIP reports it in
+     * `SO_ERROR`, but this method does not.
      *
      * @return The pending error, or an empty `std::error_code` (`{}`, testing
      *         `false`) when there is none.
@@ -259,7 +262,10 @@ public:
 
     /**
      * @brief Returns and clears the pending socket-level error as the raw platform
-     *        `errno` value. Reads back the POSIX `SO_ERROR` option.
+     *        `errno` value. Equivalent to the POSIX `SO_ERROR` option.
+     *
+     *        The normal end of a connection is not an error. lwIP reports it in
+     *        `SO_ERROR`, but this method does not.
      *
      *        Prefer `get_last_error()`, which maps the value into the type-safe
      *        `idfxx::net` error model. This accessor is for callers that need the

@@ -210,9 +210,9 @@ Key operations: `bind`, `connect`, `connect_for`, `send`, `recv`, `send_all`, `r
 `shutdown`, `wait_readable`, `wait_writable`.
 
 `read(buf)` / `try_read(buf)` receive into an `idfxx::byte_span` and return the number of bytes
-received (`size_t` / `result<size_t>`). They return 0 once the peer has closed the connection, and
-further reads then fail with `errc::not_connected`. Their errors, including receive timeouts, are
-the same as those of `recv`. These methods make `stream_socket` an `idfxx::byte_source`.
+received (`size_t` / `result<size_t>`). They return 0 once the peer has closed the connection, also
+for further reads. Their errors, including receive timeouts, are the same as those of `recv`. These
+methods make `stream_socket` an `idfxx::byte_source`.
 
 ### Datagram Socket
 
@@ -254,9 +254,8 @@ receive API:
 Every channel exposes `local_endpoint()`. Connected `stream_channel` and `datagram_channel` add
 `peer_endpoint()` / `try_peer_endpoint()`.
 
-`stream_channel` also has `read(buf)` / `try_read(buf)`. They behave as on `stream_socket`, except
-that reads after the peer has closed continue to return 0. These methods make `stream_channel` an
-`idfxx::byte_source`.
+`stream_channel` also has `read(buf)` / `try_read(buf)`. They behave as on `stream_socket`.
+These methods make `stream_channel` an `idfxx::byte_source`.
 
 ## Error Handling
 
@@ -284,8 +283,9 @@ different family (e.g. `set_multicast_interface_v4` on an IPv6 datagram socket).
 ## Important Notes
 
 - **Thread safety**: a `close()` from one task while another is blocked in `recv`/`send` is
-  supported (the blocked task receives an error). For portability, prefer `shutdown()` first. Two
-  concurrent reads or writes on the same socket are not supported.
+  supported. The blocked task receives an error. A `recv` of a `netconn::stream_channel` returns the
+  end of the stream instead. For portability, prefer `shutdown()` first. Two concurrent reads,
+  writes or shutdowns on the same socket are not supported.
 - **Move-only**: all socket and connection types are move-only. A moved-from object may only be
   destroyed, move-assigned, or queried via `is_open()` (which returns `false`) and `idf_handle()`
   (which returns the closed sentinel, `-1` for sockets or `nullptr` for netconn types). Calling any

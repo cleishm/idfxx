@@ -5,15 +5,14 @@
 
 // Internal base class shared by `stream_socket` and `connectionless_socket_base`
 // (i.e. by every socket type on which peer-oriented I/O makes sense: stream,
-// datagram, raw). Adds `connect`, `peer_endpoint`, `recv`, the send-side
-// timeout/buffer options, and `wait_writable` on top of `ip_socket_base`.
+// datagram, raw). Adds `connect`, `peer_endpoint`, the send-side timeout/buffer
+// options, and `wait_writable` on top of `ip_socket_base`.
 //
 // `listener` inherits `ip_socket_base` directly and so does not have any of
 // these members.
 
 #include "sdkconfig.h"
 
-#include <idfxx/byte_view>
 #include <idfxx/net/detail/ip_socket_base.hpp>
 #include <idfxx/net/endpoint>
 #include <idfxx/net/error>
@@ -23,7 +22,7 @@
 
 namespace idfxx::net::detail {
 
-/// @brief Connection, receive and send-side operations common to stream, datagram and raw sockets.
+/// @brief Connection and send-side operations common to stream, datagram and raw sockets.
 class ip_io_socket_base : public ip_socket_base {
 public:
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
@@ -60,53 +59,6 @@ public:
      * @return Success, or an error.
      */
     [[nodiscard]] result<void> try_connect(const endpoint& peer);
-
-#ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
-    /**
-     * @brief Receives data into the given buffer.
-     *
-     * Blocks until data is available, the peer closes the connection, or the
-     * receive timeout set by `set_recv_timeout` expires. In non-blocking mode
-     * the call returns immediately when no data is available.
-     *
-     * For an empty @p buf, the call returns an empty view at once without
-     * receiving anything. Such a call cannot detect that the peer closed the
-     * connection. Pass a non-empty buffer to detect it.
-     *
-     * @param buf Buffer to receive into.
-     *
-     * @note Only available when `CONFIG_COMPILER_CXX_EXCEPTIONS` is enabled.
-     * @throws std::system_error on failure, including `errc::timed_out` when
-     *         the receive timeout expires and `errc::operation_would_block` when
-     *         a non-blocking socket has no data available.
-     *
-     * @return View of the bytes received, at the start of @p buf. For a
-     *         non-empty @p buf, an empty view indicates the peer closed the
-     *         connection.
-     */
-    [[nodiscard]] byte_span recv(byte_span buf) { return idfxx::unwrap(try_recv(buf)); }
-#endif
-
-    /**
-     * @brief Receives data into the given buffer.
-     *
-     * Blocks until data is available, the peer closes the connection, or the
-     * receive timeout set by `set_recv_timeout` expires. In non-blocking mode
-     * the call returns immediately when no data is available.
-     *
-     * For an empty @p buf, the call returns an empty view at once without
-     * receiving anything. Such a call cannot detect that the peer closed the
-     * connection. Pass a non-empty buffer to detect it.
-     *
-     * @param buf Buffer to receive into.
-     * @return View of the bytes received, at the start of @p buf, or an error.
-     *         For a non-empty @p buf, an empty view indicates the peer closed the
-     *         connection.
-     * @retval errc::timed_out The receive timeout expired before any data arrived.
-     * @retval errc::operation_would_block The socket is non-blocking and no data
-     *         is available.
-     */
-    [[nodiscard]] result<byte_span> try_recv(byte_span buf);
 
     /**
      * @brief Sets the kernel send buffer size in bytes. Equivalent to the POSIX

@@ -614,6 +614,53 @@ public:
 
 #ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
     /**
+     * @brief Receives data into the given buffer.
+     *
+     * Blocks until data is available, the peer closes the connection, or the
+     * receive timeout set by `set_recv_timeout` expires. In non-blocking mode
+     * the call returns immediately when no data is available.
+     *
+     * For an empty @p buf, the call returns an empty view at once without
+     * receiving anything. Such a call cannot detect that the peer closed the
+     * connection. Pass a non-empty buffer to detect it.
+     *
+     * @param buf Buffer to receive into.
+     *
+     * @note Only available when `CONFIG_COMPILER_CXX_EXCEPTIONS` is enabled.
+     * @throws std::system_error on failure, including `errc::timed_out` when
+     *         the receive timeout expires and `errc::operation_would_block` when
+     *         a non-blocking socket has no data available.
+     *
+     * @return View of the bytes received, at the start of @p buf. For a
+     *         non-empty @p buf, an empty view indicates the peer closed the
+     *         connection.
+     */
+    [[nodiscard]] byte_span recv(byte_span buf) { return idfxx::unwrap(try_recv(buf)); }
+#endif
+
+    /**
+     * @brief Receives data into the given buffer.
+     *
+     * Blocks until data is available, the peer closes the connection, or the
+     * receive timeout set by `set_recv_timeout` expires. In non-blocking mode
+     * the call returns immediately when no data is available.
+     *
+     * For an empty @p buf, the call returns an empty view at once without
+     * receiving anything. Such a call cannot detect that the peer closed the
+     * connection. Pass a non-empty buffer to detect it.
+     *
+     * @param buf Buffer to receive into.
+     * @return View of the bytes received, at the start of @p buf, or an error.
+     *         For a non-empty @p buf, an empty view indicates the peer closed the
+     *         connection.
+     * @retval errc::timed_out The receive timeout expired before any data arrived.
+     * @retval errc::operation_would_block The socket is non-blocking and no data
+     *         is available.
+     */
+    [[nodiscard]] result<byte_span> try_recv(byte_span buf);
+
+#ifdef CONFIG_COMPILER_CXX_EXCEPTIONS
+    /**
      * @brief Receives until @p buf is filled, treating premature close as an error.
      *
      * On failure, including a receive timeout or the peer closing early, an
@@ -658,9 +705,8 @@ public:
      * many were received. A return of 0 for a non-empty @p buf means the peer
      * has closed the connection. For an empty @p buf, the call returns 0 without
      * waiting for data. Fewer bytes than requested may be returned before the end
-     * of the stream. Once 0 has been returned, further reads fail with
-     * `errc::not_connected`. This method and @ref try_read make the socket usable
-     * as an `idfxx::byte_source`.
+     * of the stream. Once 0 has been returned, further reads also return 0. This
+     * method and @ref try_read make the socket usable as an `idfxx::byte_source`.
      *
      * @param buf Buffer to read into.
      *
@@ -681,9 +727,8 @@ public:
      * how many were received. A return of 0 for a non-empty @p buf means the
      * peer has closed the connection. For an empty @p buf, the call returns 0
      * without waiting for data. Fewer bytes than requested may be returned before
-     * the end of the stream. Once 0 has been returned, further reads fail with
-     * `errc::not_connected`. This method makes the socket usable as an
-     * `idfxx::byte_source`.
+     * the end of the stream. Once 0 has been returned, further reads also return
+     * 0. This method makes the socket usable as an `idfxx::byte_source`.
      *
      * @param buf Buffer to read into.
      * @return Number of bytes received (0 if the peer has closed the
@@ -720,9 +765,16 @@ public:
      * The two directions are independent:
      * - After `shutdown(direction::send)`, the peer sees end-of-stream. Local
      *   `recv` continues to return any data that the peer sends until the peer
-     *   closes.
+     *   closes. The connection then ends, and the endpoints of the socket are no
+     *   longer available. The socket does not report later errors in the delivery
+     *   of sent data. If the receive queue has no space for the last data, that
+     *   data can be lost. `recv` then returns an error after the data in the
+     *   queue. A linger time (`SO_LINGER`) that is set through
+     *   `idf_handle()` has no effect after that.
      * - After `shutdown(direction::receive)`, further local reads return
-     *   end-of-stream. Sends still succeed.
+     *   end-of-stream. Sends still succeed. If the peer sends more data, the
+     *   connection is reset. If received data was not read, a later close or
+     *   shutdown also resets the connection.
      *
      * @param dir Direction to shut down.
      *
@@ -738,9 +790,16 @@ public:
      * The two directions are independent:
      * - After `shutdown(direction::send)`, the peer sees end-of-stream. Local
      *   `recv` continues to return any data that the peer sends until the peer
-     *   closes.
+     *   closes. The connection then ends, and the endpoints of the socket are no
+     *   longer available. The socket does not report later errors in the delivery
+     *   of sent data. If the receive queue has no space for the last data, that
+     *   data can be lost. `recv` then returns an error after the data in the
+     *   queue. A linger time (`SO_LINGER`) that is set through
+     *   `idf_handle()` has no effect after that.
      * - After `shutdown(direction::receive)`, further local reads return
-     *   end-of-stream. Sends still succeed.
+     *   end-of-stream. Sends still succeed. If the peer sends more data, the
+     *   connection is reset. If received data was not read, a later close or
+     *   shutdown also resets the connection.
      *
      * @param dir Direction to shut down.
      * @return Success, or an error.
@@ -841,6 +900,18 @@ private:
     );
     void _set_keep_idle(std::chrono::seconds s) noexcept;
     void _set_keep_interval(std::chrono::seconds s) noexcept;
+
+    // Runs op, which shuts down the receive side or both sides.
+    template<typename F>
+    result<void> _end_receive(F op);
+
+    // The end of the stream was reached, or the receive side was shut down. Further reads return
+    // the end of the stream. lwIP returns an error for them.
+    bool _eof = false;
+
+    // The send side was shut down. A connection that ended after that is not an error for a close
+    // or another shutdown.
+    bool _send_shut = false;
 };
 
 /** @cond INTERNAL */

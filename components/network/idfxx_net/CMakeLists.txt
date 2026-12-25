@@ -6,6 +6,7 @@ idf_component_register(
         "src/sockaddr.cpp"
         "src/sockopt.cpp"
         "src/select.cpp"
+        "src/half_close.cpp"
         "src/ip_socket_base.cpp"
         "src/ip_io_socket_base.cpp"
         "src/connectionless_socket_base.cpp"

@@ -2,6 +2,8 @@
 // Copyright 2026 Chris Leishman
 
 #include "detail/error.hpp"
+#include "detail/half_close.hpp"
+#include "detail/linger.hpp"
 #include "detail/select.hpp"
 #include "detail/sockaddr.hpp"
 #include "detail/sockopt.hpp"
@@ -272,6 +274,9 @@ result<size_t> stream_socket::try_send(byte_view buf) {
     if (_fd < 0) {
         return error(errc::invalid_state);
     }
+    // A failed send can clear the state that shows the normal end of the connection. This call
+    // records the end first, for the next receive.
+    std::ignore = detail::ended_normally(_fd);
     ssize_t n = lwip_send(_fd, buf.data(), buf.size(), 0);
     if (n < 0) {
         return error(detail::io_error_code(_fd, errno));
@@ -298,6 +303,38 @@ result<void> stream_socket::try_send_all(std::string_view buf) {
     return try_send_all(std::as_bytes(std::span<const char>(buf.data(), buf.size())));
 }
 
+result<byte_span> stream_socket::try_recv(byte_span buf) {
+    if (_fd < 0) {
+        return error(errc::invalid_state);
+    }
+    if (buf.empty()) {
+        // A zero-length TCP receive would block until data arrives and then
+        // return 0, indistinguishable from the peer closing the connection.
+        return buf;
+    }
+    if (_eof) {
+        return buf.first(0);
+    }
+    // The receive of the last data can clear the state that shows the normal end of the connection.
+    // This call records the end first, for the next receive.
+    std::ignore = detail::ended_normally(_fd);
+    ssize_t n = lwip_recv(_fd, buf.data(), buf.size(), 0);
+    if (n < 0) {
+        const int err = errno;
+        // A shutdown in another task sets _eof before it ends a blocked receive.
+        const bool at_end =
+            _eof || ((err == ENOTCONN || err == ECONNRESET) && detail::ended_normally(_fd));
+        if (!at_end) {
+            return error(detail::io_error_code(_fd, err));
+        }
+        n = 0;
+    }
+    if (n == 0) {
+        _eof = true;
+    }
+    return buf.first(static_cast<size_t>(n));
+}
+
 result<void> stream_socket::try_recv_exact(byte_span buf) {
     while (!buf.empty()) {
         auto r = try_recv(buf);
@@ -316,24 +353,48 @@ result<size_t> stream_socket::try_read(byte_span buf) {
     return try_recv(buf).transform([](byte_span r) { return r.size(); });
 }
 
+// Returns whether a shutdown failed only because the connection has ended normally.
+static bool is_ended(int fd, int err, bool send_shut) noexcept {
+    return err == ENOTCONN && (send_shut || detail::ended_normally(fd));
+}
+
+template<typename F>
+result<void> stream_socket::_end_receive(F op) {
+    // A receive that is blocked in another task must see this when op ends it.
+    const bool was_eof = std::exchange(_eof, true);
+    if (op(_fd) != 0 && !is_ended(_fd, errno, _send_shut)) {
+        _eof = was_eof;
+        return error(errno_to_error_code(errno));
+    }
+    return {};
+}
+
 result<void> stream_socket::try_shutdown() {
     if (_fd < 0) {
         return error(errc::invalid_state);
     }
-    if (lwip_shutdown(_fd, SHUT_RDWR) != 0) {
-        return error(errno_to_error_code(errno));
-    }
-    return {};
+    detail::disable_blocking_linger(_fd);
+    return _end_receive([](int fd) { return lwip_shutdown(fd, SHUT_RDWR); }).transform([this] {
+        _send_shut = true;
+    });
 }
 
 result<void> stream_socket::try_shutdown(direction dir) {
     if (_fd < 0) {
         return error(errc::invalid_state);
     }
-    int how = (dir == direction::receive) ? SHUT_RD : SHUT_WR;
-    if (lwip_shutdown(_fd, how) != 0) {
+    if (dir == direction::receive) {
+        return _send_shut ? try_shutdown()
+                          : _end_receive([](int fd) { return detail::shutdown_recv(fd); });
+    }
+    if (_eof) {
+        // The receive side is shut down already, so lwIP closes the connection.
+        detail::disable_blocking_linger(_fd);
+    }
+    if (detail::shutdown_send(_fd) != 0 && !is_ended(_fd, errno, _send_shut)) {
         return error(errno_to_error_code(errno));
     }
+    _send_shut = true;
     return {};
 }
 

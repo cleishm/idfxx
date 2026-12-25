@@ -10,6 +10,9 @@
 #include <idfxx/net/netconn/stream_channel>
 #include <idfxx/net/stream_socket>
 
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -72,11 +75,11 @@ TEST_CASE("tcp loopback: try_read reads the stream until the peer closes", "[net
     TEST_ASSERT_EQUAL_size_t(payload.size(), out.size());
     TEST_ASSERT_EQUAL_MEMORY(payload.data(), out.data(), payload.size());
 
-    // Once end of stream has been reported, further reads fail with not_connected
+    // Once end of stream has been reported, further reads return it again
     std::array<uint8_t, 8> buf{};
     auto after = server_side->try_read(buf);
-    TEST_ASSERT_FALSE(after.has_value());
-    TEST_ASSERT_TRUE(after.error() == errc::not_connected);
+    TEST_ASSERT_TRUE(after.has_value());
+    TEST_ASSERT_EQUAL_size_t(0, *after);
 }
 
 TEST_CASE("tcp loopback: try_read passes a receive timeout through unchanged", "[net]") {
@@ -206,3 +209,33 @@ TEST_CASE("netconn: tcp read throws on a receive timeout", "[net]") {
 }
 
 #endif // CONFIG_COMPILER_CXX_EXCEPTIONS
+
+TEST_CASE("netconn: tcp keeps the order of the data when both forms of recv are used", "[net]") {
+    auto srv = listener::make({ipv4_addr(127, 0, 0, 1), 0}, {.reuse_address = true});
+    TEST_ASSERT_TRUE(srv.has_value());
+    auto channel = netconn::stream_channel::make();
+    TEST_ASSERT_TRUE(channel.has_value());
+    TEST_ASSERT_TRUE(channel->try_connect(srv->local_endpoint().value()).has_value());
+    auto peer = srv->try_accept();
+    TEST_ASSERT_TRUE(peer.has_value());
+    TEST_ASSERT_TRUE(peer->try_send("0123456789").has_value());
+    vTaskDelay(pdMS_TO_TICKS(100));
+    TEST_ASSERT_TRUE(peer->try_send("abc").has_value());
+
+    std::array<std::byte, 8> buf{};
+    auto first = channel->try_recv(idfxx::byte_span(buf).first(4));
+    TEST_ASSERT_TRUE(first.has_value());
+    TEST_ASSERT_EQUAL_size_t(4, first->size());
+    TEST_ASSERT_EQUAL_MEMORY("0123", buf.data(), 4);
+
+    auto rest = channel->try_recv();
+    TEST_ASSERT_TRUE(rest.has_value());
+    TEST_ASSERT_EQUAL_size_t(6, rest->len());
+    TEST_ASSERT_EQUAL_size_t(6, rest->copy_into(buf));
+    TEST_ASSERT_EQUAL_MEMORY("456789", buf.data(), 6);
+
+    auto next = channel->try_recv(buf);
+    TEST_ASSERT_TRUE(next.has_value());
+    TEST_ASSERT_EQUAL_size_t(3, next->size());
+    TEST_ASSERT_EQUAL_MEMORY("abc", buf.data(), 3);
+}
