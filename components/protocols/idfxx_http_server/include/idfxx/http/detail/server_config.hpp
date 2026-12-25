@@ -34,10 +34,14 @@ idfxx::result<void> idfxx::http::server::_populate_httpd_config(
         return idfxx::error(idfxx::errc::invalid_arg);
     }
     if ((cfg.recv_wait_timeout.has_value() && cfg.recv_wait_timeout->count() <= 0) ||
-        (cfg.send_wait_timeout.has_value() && cfg.send_wait_timeout->count() <= 0) ||
-        cfg.linger_timeout.count() < 0) {
+        (cfg.send_wait_timeout.has_value() && cfg.send_wait_timeout->count() <= 0)) {
         return idfxx::error(idfxx::errc::invalid_arg);
     }
+#ifdef CONFIG_LWIP_SO_LINGER
+    if (cfg.linger_timeout.has_value() && cfg.linger_timeout->count() < 0) {
+        return idfxx::error(idfxx::errc::invalid_arg);
+    }
+#endif
     if ((cfg.keep_alive_idle.has_value() && cfg.keep_alive_idle->count() <= 0) ||
         (cfg.keep_alive_interval.has_value() && cfg.keep_alive_interval->count() <= 0) ||
         (cfg.keep_alive_count.has_value() && *cfg.keep_alive_count == 0)) {
@@ -65,10 +69,13 @@ idfxx::result<void> idfxx::http::server::_populate_httpd_config(
     httpd_cfg.send_wait_timeout = cfg.send_wait_timeout
         ? saturating_ceil<std::chrono::duration<uint16_t>>(*cfg.send_wait_timeout).count()
         : 0;
-    httpd_cfg.lru_purge_enable = cfg.lru_purge_enable;
-    httpd_cfg.enable_so_linger = cfg.enable_so_linger;
-    httpd_cfg.linger_timeout = idfxx::http::detail::linger_field(cfg.linger_timeout);
-    httpd_cfg.keep_alive_enable = cfg.keep_alive_enable;
+    httpd_cfg.lru_purge_enable = cfg.lru_purge;
+#ifdef CONFIG_LWIP_SO_LINGER
+    const auto linger = idfxx::http::detail::make_linger_fields(cfg.linger_timeout);
+    httpd_cfg.enable_so_linger = linger.enable;
+    httpd_cfg.linger_timeout = linger.timeout;
+#endif
+    httpd_cfg.keep_alive_enable = cfg.keep_alive;
     const auto keep_alive = idfxx::http::detail::make_keep_alive_fields(
         cfg.keep_alive_idle, cfg.keep_alive_interval, cfg.keep_alive_count
     );

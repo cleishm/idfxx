@@ -428,7 +428,7 @@ result<esp_http_client_handle_t> client::_init_client(
     esp_cfg.buffer_size = cfg.buffer_size.value_or(0);
     esp_cfg.buffer_size_tx = cfg.buffer_size_tx.value_or(0);
 
-    esp_cfg.keep_alive_enable = cfg.keep_alive_enable;
+    esp_cfg.keep_alive_enable = cfg.keep_alive;
     const auto keep_alive = detail::make_keep_alive_fields(
         cfg.keep_alive_idle, cfg.keep_alive_interval, cfg.keep_alive_count
     );

@@ -186,6 +186,12 @@ request/response API.
   any task. From a task other than the server task, the call waits until the server task has made
   the change. The server task does this between requests. As a result, the caller must not hold a
   lock or other resource that a running handler waits for. Otherwise the two tasks deadlock
+- **Lingering**: with a `linger_timeout`, the server waits for up to that time when it closes a
+  connection that has unacknowledged data. The setting is only available when
+  `CONFIG_LWIP_SO_LINGER` is enabled. The server does not handle other requests during this time.
+  Because of a [bug in ESP-IDF](https://github.com/espressif/esp-lwip/issues/84), the server can
+  wait forever if the client closes its side of the connection first. The server then stops
+  answering all requests. A `linger_timeout` of zero discards the data and resets the connection
 - **Default differences from HTTP**: Stack size is 10KB (vs 4KB). Max sockets is 4 (vs 7). LRU purge
   is enabled by default. The default port is 443
 

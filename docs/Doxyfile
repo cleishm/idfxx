@@ -315,6 +315,7 @@ PREDEFINED             += CONFIG_HEAP_HAS_EXEC_HEAP
 PREDEFINED             += CONFIG_HTTPD_WS_SUPPORT
 PREDEFINED             += CONFIG_LWIP_DHCPS
 PREDEFINED             += CONFIG_LWIP_IPV6
+PREDEFINED             += CONFIG_LWIP_SO_LINGER
 PREDEFINED             += CONFIG_NVS_ENCRYPTION
 
 # PSA Crypto algorithm and key type switches (from the mbedTLS configuration): enabled so every

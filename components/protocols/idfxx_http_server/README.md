@@ -343,6 +343,12 @@ idfxx::http::server srv({.server_port = 80, .bind_to_device = "st1"});
   to `std::nullopt` to wait without a limit. A value of zero or less is rejected with
   `invalid_arg`. A negative `linger_timeout` is also rejected with `invalid_arg`. A
   `linger_timeout` longer than 32767 seconds (about 9.1 hours) is shortened to 32767 seconds
+- **Lingering**: with a `linger_timeout`, the server waits for up to that time when it closes a
+  connection that has unacknowledged data. The setting is only available when
+  `CONFIG_LWIP_SO_LINGER` is enabled. The server does not handle other requests during this time.
+  Because of a [bug in ESP-IDF](https://github.com/espressif/esp-lwip/issues/84), the server can
+  wait forever if the client closes its side of the connection first. The server then stops
+  answering all requests. A `linger_timeout` of zero discards the data and resets the connection
 - **Interface binding**: `bind_to_device` takes the lwIP interface name (e.g. `"st1"`, from
   `esp_netif_get_netif_impl_name()`), not the esp_netif key. The interface must exist when the
   server starts. Otherwise, starting fails. Names of 6 or more characters are rejected with

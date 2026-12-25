@@ -204,7 +204,7 @@ public:
         std::optional<int> buffer_size_tx = std::nullopt;
 
         // Keep-alive
-        bool keep_alive_enable = false; ///< Enable TCP keep-alive
+        bool keep_alive = false; ///< Enable TCP keep-alive
         /// Keep-alive idle time before the first probe, or std::nullopt to let the driver choose.
         /// An explicit value of 0 or less is rejected with `errc::invalid_arg` when the client is
         /// created. The idle time plus the count times the interval is limited to `UINT32_MAX`

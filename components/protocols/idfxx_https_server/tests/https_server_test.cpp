@@ -427,7 +427,7 @@ TEST_CASE("https server rejects a zero keep_alive_count", "[idfxx][https]") {
     auto srv = ssl_server::make({
         .server_port = alloc_test_port(),
         .ctrl_port = alloc_ctrl_port(),
-        .keep_alive_enable = true,
+        .keep_alive = true,
         .keep_alive_count = 0,
         .server_cert = test_server_cert,
         .private_key = test_server_key,
