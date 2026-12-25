@@ -11,6 +11,12 @@
 #include <limits>
 #include <soc/soc_caps.h>
 
+// ESP-IDF v6.3 declares rmt_get_channel_resolution() in driver/rmt_common.h. Older versions declare
+// the same function in this private header.
+#if ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(6, 3, 0)
+#include <esp_private/rmt.h>
+#endif
+
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
 #include <hal/rmt_ll.h>
 // The public header can't include hal/rmt_ll.h, so it derives these capabilities from the target.
@@ -124,6 +130,14 @@ result<uint32_t> to_idf_resolution(quanta::frequency::hertz resolution) {
         return error(errc::invalid_arg);
     }
     return static_cast<uint32_t>(resolution.count());
+}
+
+result<quanta::frequency::hertz> channel_resolution(rmt_channel_handle_t channel) {
+    uint32_t hz = 0;
+    if (auto r = wrap(rmt_get_channel_resolution(channel, &hz)); !r) {
+        return error(r.error());
+    }
+    return quanta::frequency::hertz{hz};
 }
 
 } // namespace internal
