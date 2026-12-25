@@ -20,3 +20,13 @@ dependencies:
   cleishm/idfxx_task:
     version: "^4.0.0"
     override_path: ../../system/idfxx_task
+# Only these chips have RTC memory.
+targets:
+  - esp32
+  - esp32s2
+  - esp32s3
+  - esp32c3
+  - esp32c5
+  - esp32c6
+  - esp32h2
+  - esp32p4

@@ -62,6 +62,7 @@ don't fill the slots.
 
 - ESP-IDF 5.5 or later
 - C++23 compiler
+- A chip with RTC memory. The ESP32-C2 and ESP32-C61 do not have it.
 - A partition for the log, `log` by default (see [Important Notes](#important-notes))
 - Components: `idfxx_core`, `idfxx_partition`, `idfxx_task` and `idfxx_log`
 - `CONFIG_IDFXX_STD_FORMAT` (enabled by default) for two features:

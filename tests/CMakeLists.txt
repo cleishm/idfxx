@@ -9,16 +9,16 @@ get_property(IDFXX_TEST_SOURCES GLOBAL PROPERTY IDFXX_TEST_SOURCES)
 # because in IDF's requirements pass, the code after it never runs.
 idf_build_get_property(idfxx_tests IDFXX_TESTS)
 
-# idfxx_wifi is only available on targets that have Wi-Fi. On other targets, it is excluded from the
-# build (see the top-level CMakeLists.txt), so it and its tests are left out of the app.
+# Some components are only available on chips that have the hardware that they need
+# (tests/targets.cmake). On other targets, they are excluded from the build (see the top-level
+# CMakeLists.txt), so they and their tests are left out of the app.
 # Requirements can't depend on sdkconfig, because IDF's requirements pass runs before sdkconfig is
 # generated. Tests that depend on the config are left out by the component that registers them
 # instead. An example is idfxx_adc's tests, which are skipped under QEMU.
 idf_build_get_property(idfxx_test_target IDF_TARGET)
-set(IDFXX_WIFI_TARGETS esp32 esp32s2 esp32s3 esp32c2 esp32c3 esp32c5 esp32c6 esp32c61)
-set(_unavailable)
-if(NOT idfxx_test_target IN_LIST IDFXX_WIFI_TARGETS)
-    list(APPEND _unavailable idfxx_wifi)
+include("${CMAKE_CURRENT_LIST_DIR}/targets.cmake")
+idfxx_unavailable_components(_unavailable ${idfxx_test_target})
+if(_unavailable)
     list(REMOVE_ITEM idfxx_tests ${_unavailable})
 endif()
 
